@@ -911,3 +911,28 @@ fn niche_scan_live() {
             videos.iter().take(3).map(|v| format!("{} ({})", v["title"].as_str().unwrap_or(""), v["views"])).collect::<Vec<_>>().join(" ;; "));
     }
 }
+/// Read-only check: every short the app recorded as uploaded is really on that channel's YouTube account.
+/// `cargo test uploads_match_channels_live -- --ignored --nocapture`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn uploads_match_channels_live() {
+    let _ = crate::settings::CONFIG_DIR.set(std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("com.aiyt.studio"));
+    let _ = crate::settings::OUT_DIR.set(std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("Videos").join("AIYT"));
+    let jobs = crate::pipeline::list_jobs_all();
+    let mut wrong = 0;
+    for c in crate::settings::channels() {
+        let _pin = crate::settings::pin_channel(&c.id);
+        let s = Settings::load();
+        let on_yt: Vec<String> = match analytics(&s) {
+            Ok(a) => a["list"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str().map(String::from)).collect(),
+            Err(e) => { println!("{}: could not read ({e:#})", c.title); continue; }
+        };
+        let mine: Vec<&Value> = jobs.iter().filter(|j| j["channel_id"] == c.id.as_str() && !j["video_id"].as_str().unwrap_or("").is_empty()).collect();
+        let missing: Vec<String> = mine.iter().filter(|j| !on_yt.iter().any(|v| j["video_id"] == v.as_str())).map(|j| format!("{} ({})", j["topic"].as_str().unwrap_or(""), j["video_id"].as_str().unwrap_or(""))).collect();
+        println!("{}: {} recorded, {} of the channel's latest 50 on YouTube, {} recorded but not found there", c.title, mine.len(), on_yt.len(), missing.len());
+        for m in &missing { println!("   NOT FOUND: {m}"); }
+        wrong += missing.len();
+    }
+    println!("TOTAL NOT FOUND: {wrong}");
+}
