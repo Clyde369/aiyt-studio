@@ -1518,10 +1518,14 @@ const YT_STATE = {
 };
 function ytLine(j) {
   const y = j.video_id && ytState[j.video_id];
-  if (!y || !YT_STATE[y.state]) return '';
+  if (!y) return '';
+  // Checked on YouTube: the video really is on this channel's account.
+  const where = y.channel_ok === true ? `<span class="badge good" title="Checked on YouTube: this video is on ${esc(y.channel)}">✓ ${esc(y.channel)}</span>`
+    : y.channel_ok === false ? `<span class="badge bad" title="This video is on another YouTube account">⚠ on ${esc(y.channel || 'another channel')}</span>` : '';
+  if (!YT_STATE[y.state]) return where ? `<div class="sub">${where}</div>` : '';
   const [cls, text] = YT_STATE[y.state];
   const why = { duplicate: 'a duplicate of another upload', copyright: 'copyright claim', uploaderAccountSuspended: 'account suspended' }[y.reason] || y.reason || '';
-  return `<div class="sub"><span class="badge ${cls}">${esc(y.state)}</span> ${esc(text)}${why ? `: ${esc(why)}` : ''}</div>`;
+  return `<div class="sub">${where} <span class="badge ${cls}">${esc(y.state)}</span> ${esc(text)}${why ? `: ${esc(why)}` : ''}</div>`;
 }
 
 /* ---------- call-to-action rate: show auto-tuned values too ---------- */

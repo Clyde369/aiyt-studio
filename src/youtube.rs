@@ -791,7 +791,7 @@ pub fn monetization(s: &Settings) -> Result<Value> {
 pub fn processing_status(s: &Settings, ids: &[String]) -> Result<Value> {
     let mut out = serde_json::Map::new();
     for chunk in ids.chunks(50) {
-        let v = get(s, "videos", &[("part", "status,processingDetails"), ("id", &chunk.join(","))])?;
+        let v = get(s, "videos", &[("part", "snippet,status,processingDetails"), ("id", &chunk.join(","))])?;
         for item in v["items"].as_array().into_iter().flatten() {
             let st = &item["status"];
             let state = match st["uploadStatus"].as_str().unwrap_or("") {
@@ -804,7 +804,9 @@ pub fn processing_status(s: &Settings, ids: &[String]) -> Result<Value> {
             };
             let reason = st["failureReason"].as_str().or(st["rejectionReason"].as_str()).unwrap_or("");
             out.insert(item["id"].as_str().unwrap_or("").into(), json!({"state": state, "reason": reason, "privacy": st["privacyStatus"],
-                "progress": item["processingDetails"]["processingStatus"]}));
+                "progress": item["processingDetails"]["processingStatus"],
+                // Which YouTube account the video is really on (the badge that proves it went to the right channel).
+                "channel_ok": item["snippet"]["channelId"].as_str() == Some(crate::settings::active_channel().as_str()), "channel": item["snippet"]["channelTitle"]}));
         }
         // Videos YouTube no longer returns were removed on YouTube.
         for id in chunk {
@@ -932,6 +934,12 @@ fn uploads_match_channels_live() {
         let missing: Vec<String> = mine.iter().filter(|j| !on_yt.iter().any(|v| j["video_id"] == v.as_str())).map(|j| format!("{} ({})", j["topic"].as_str().unwrap_or(""), j["video_id"].as_str().unwrap_or(""))).collect();
         println!("{}: {} recorded, {} of the channel's latest 50 on YouTube, {} recorded but not found there", c.title, mine.len(), on_yt.len(), missing.len());
         for m in &missing { println!("   NOT FOUND: {m}"); }
+        // The Published page's badge: YouTube says which account each video is on.
+        let ids: Vec<String> = mine.iter().filter_map(|j| j["video_id"].as_str().map(String::from)).collect();
+        let st = processing_status(&s, &ids).unwrap();
+        let ok = st.as_object().unwrap().values().filter(|v| v["channel_ok"] == true).count();
+        println!("   badge: {ok} of {} show ✓ {}", ids.len(), c.title);
+        wrong += ids.len() - ok;
         wrong += missing.len();
     }
     println!("TOTAL NOT FOUND: {wrong}");
