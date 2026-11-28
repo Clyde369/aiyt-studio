@@ -910,7 +910,12 @@ async fn published_status() -> Res<Value> {
 
 fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Result<()> {
     let mut st = pipeline::load_state(&item.id)?;
-    if !st.video_id.is_empty() {
+    // A short only ever goes to the channel it was made for: its login, upload limit and history, whatever channel is
+    // picked in the app or pinned by the task that uploads it.
+    let _pin = (!st.channel_id.is_empty()).then(|| settings::pin_channel(&st.channel_id));
+    if !st.channel_id.is_empty() && !youtube::is_connected() {
+        anyhow::bail!("not uploaded: the channel this short was made for is not linked any more");
+    }    if !st.video_id.is_empty() {
         anyhow::bail!("already on YouTube (https://youtube.com/shorts/{})", st.video_id);
     }
     // Never publish the same content twice: same topic/title, or the same moment of a source video.
