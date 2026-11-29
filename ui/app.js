@@ -1333,6 +1333,33 @@ $('#btnStudio').onclick = () => {
   });
 };
 
+/* ---------- all channels strip (top of every page) ---------- */
+// Live totals for every channel side by side (3 quota units per channel, every 15 minutes). Click one to switch to it.
+async function loadStrip() {
+  const list = arr(await invoke('channels_overview', { full: false }).catch(() => null));
+  if (list.length < 1) return ($('#chanStrip').innerHTML = '');
+  const now = Date.now() / 1000;
+  $('#chanStrip').innerHTML = list.map((c) => {
+    const st = c.stats || {};
+    const stat = (v, k) => `<span><b>${v == null ? '–' : num(v)}</b> ${k}</span>`;
+    const flag = !c.connected ? '<em>not linked</em>' : c.error ? '<em title="' + esc(c.error) + '">needs attention</em>'
+      : c.blocked_until > now ? '<em title="YouTube\'s daily upload limit is used up">⏳ limit</em>' : c.autorun ? '<em class="on">🔁 auto</em>' : '';
+    return `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
+      <span class="dot${c.connected && !c.error ? ' ok' : ''}"></span><b class="name">${esc(c.title || c.id)}</b>
+      ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`;
+  }).join('') + '<button class="chan-chip more" data-ch="__an" title="Retention, 28 and 7-day views per channel">More ›</button>';
+}
+$('#chanStrip').onclick = async (e) => {
+  const b = e.target.closest('[data-ch]');
+  if (!b) return;
+  if (b.dataset.ch === '__an') return show('analytics');
+  if (b.classList.contains('sel')) return;
+  await call('switch_channel', { id: b.dataset.ch });
+  location.reload();
+};
+loadStrip();
+setInterval(loadStrip, 15 * 60 * 1000);
+
 /* ---------- all channels at a glance ---------- */
 async function loadAll() {
   const list = arr(await call('channels_overview', {}, { quiet: true }).catch(() => null));

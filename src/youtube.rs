@@ -540,16 +540,16 @@ pub fn post_comment(s: &Settings, video_id: &str, text: &str) -> Result<String> 
 /// Subscribers, views and likes right now, cheaply enough to refresh every minute: 2 quota units (the list of
 /// uploads is cached for 10 minutes). Channel totals lag behind per-video counts, so views use whichever is higher.
 pub fn live_stats(s: &Settings) -> Result<Value> {
-    static UPLOADS: std::sync::Mutex<(String, u64, Vec<String>)> = std::sync::Mutex::new((String::new(), 0, Vec::new()));
+    static UPLOADS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, Vec<String>)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
     let ch = get(s, "channels", &[("part", "statistics,contentDetails"), ("mine", "true")])?;
     let c = &ch["items"][0];
     let num = |v: &Value| v.as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
     let channel = c["id"].as_str().unwrap_or("").to_string();
     let now = now_secs();
     let ids = {
-        let cached = UPLOADS.lock().unwrap().clone();
-        if cached.0 == channel && now.saturating_sub(cached.1) < 600 {
-            cached.2
+        let cached = UPLOADS.lock().unwrap().get(&channel).cloned();
+        if let Some(ids) = cached.filter(|c| now.saturating_sub(c.0) < 600).map(|c| c.1) {
+            ids
         } else {
             let ids: Vec<String> = match c["contentDetails"]["relatedPlaylists"]["uploads"].as_str() {
                 Some(pl) => get(s, "playlistItems", &[("part", "contentDetails"), ("playlistId", pl), ("maxResults", "50")])?["items"]
@@ -560,7 +560,7 @@ pub fn live_stats(s: &Settings) -> Result<Value> {
                     .collect(),
                 None => vec![],
             };
-            *UPLOADS.lock().unwrap() = (channel, now, ids.clone());
+            UPLOADS.lock().unwrap().insert(channel, (now, ids.clone()));
             ids
         }
     };

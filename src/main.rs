@@ -940,8 +940,9 @@ fn story_unpublished() -> Option<String> {
 
 /// Every channel at a glance: live totals, the last 28 and 7 days, uploads today and what each is doing.
 #[tauri::command]
-async fn channels_overview() -> Res<Vec<Value>> {
-    blocking(|| {
+async fn channels_overview(full: Option<bool>) -> Res<Vec<Value>> {
+    let full = full.unwrap_or(true);
+    blocking(move || {
         let mut out = vec![];
         each_channel(|c| {
             let s = Settings::load();
@@ -950,7 +951,7 @@ async fn channels_overview() -> Res<Vec<Value>> {
                 "autorun": s.story.enabled && s.story.autorun, "today": uploads_last_24h().len(), "cap": cap_state()["cap"], "blocked_until": blocked_until(),
                 "selected": c.id == settings::selected_channel()});
             if connected {
-                match youtube::overview(&s) {
+                match if full { youtube::overview(&s) } else { youtube::live_stats(&s) } {
                     Ok(o) => v["stats"] = o,
                     Err(e) => v["error"] = format!("{e:#}").into(),
                 }
