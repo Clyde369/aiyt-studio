@@ -1342,14 +1342,22 @@ const SEV = { blocker: 'bad', warning: 'mid', tip: '' };
 const when = (t) => (t ? fmt(new Date(t * 1000)) : '–');
 /** Escapes `text` and underlines each issue's exact quote in it (red blocker, amber warning, dotted tip). */
 function underline(text, issues, field) {
-  let out = esc(text || '');
+  const base = esc(text || '');
+  // Find every span in the original text first (non-overlapping), then build the markup once.
+  const spans = [];
   for (const i of arr(issues)) {
     const q = i.quote && String(i.quote);
     if (!q || (field && i.field_path && i.field_path !== field)) continue;
-    const e = esc(q), at = out.indexOf(e);
-    if (at >= 0) out = `${out.slice(0, at)}<mark class="u-${esc(i.severity || i.level)}" tabindex="0" title="${esc(i.reason || i.text)}${i.fix ? ' · Fix: ' + esc(i.fix) : ''}">${e}</mark>${out.slice(at + e.length)}`;
+    const e = esc(q), at = base.indexOf(e);
+    if (at >= 0 && !spans.some((s) => at < s.end && at + e.length > s.at)) spans.push({ at, end: at + e.length, i });
   }
-  return out;
+  spans.sort((a, b) => a.at - b.at);
+  let out = '', pos = 0;
+  for (const s of spans) {
+    out += base.slice(pos, s.at) + `<mark class="u-${esc(s.i.severity || s.i.level)}" tabindex="0" title="${esc(s.i.reason || s.i.text)}${s.i.fix ? ' · Fix: ' + esc(s.i.fix) : ''}">${base.slice(s.at, s.end)}</mark>`;
+    pos = s.end;
+  }
+  return out + base.slice(pos);
 }
 function issueList(issues) {
   const list = arr(issues);
