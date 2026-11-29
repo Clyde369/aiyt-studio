@@ -173,6 +173,7 @@ pub fn enable(app: &AppHandle, on: bool) -> Result<Value> {
     // Any screen signed in with the old code is signed out.
     *SESSIONS.lock().unwrap() = None;
     *NONCES.lock().unwrap() = None;
+    SUBS.lock().unwrap().clear(); // open live-event streams end too
     if on {
         start(app.clone());
     }
@@ -251,20 +252,43 @@ fn respond(s: &mut TcpStream, origin: &str, code: u16, ctype: &str, body: &[u8])
 
 fn locked(ip: &IpAddr) -> bool {
     let now = crate::youtube::now_secs() / 60;
-    FAILS.lock().unwrap().as_ref().and_then(|m| m.get(ip)).is_some_and(|f| f.0 == now && f.1 >= 10)
+    FAILS.lock().unwrap().as_ref().and_then(|m| m.get(&computer(*ip))).is_some_and(|f| f.0 == now && f.1 >= 10)
 }
 
 fn failed(ip: IpAddr) {
     let now = crate::youtube::now_secs() / 60;
     let mut g = FAILS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    let f = m.entry(ip).or_insert((now, 0));
+    if m.len() > 10_000 {
+        m.retain(|_, f| f.0 == now);
+    }
+    let f = m.entry(computer(ip)).or_insert((now, 0));
     *f = if f.0 == now { (now, f.1 + 1) } else { (now, 1) };
 }
 
-/// A valid session token (header, or `t=` for pictures, videos and the event stream, which cannot send headers).
+/// The session token of a request (header, or `t=` for pictures, videos and the event stream, which cannot send headers).
+fn token_of(headers: &HashMap<String, String>, query: &HashMap<String, String>) -> String {
+    headers.get("authorization").and_then(|h| h.strip_prefix("Bearer ")).map(String::from).or_else(|| query.get("t").cloned()).unwrap_or_default()
+}
+
+/// "One computer" for the limits: an IPv4 address, or an IPv6 /64 (one device can hold many addresses in it).
+fn computer(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v) if v.to_ipv4_mapped().is_none() => {
+            let s = v.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        IpAddr::V6(v) => IpAddr::V4(v.to_ipv4_mapped().unwrap()),
+        v4 => v4,
+    }
+}
+
 fn session_ok(headers: &HashMap<String, String>, query: &HashMap<String, String>) -> bool {
-    let token = headers.get("authorization").and_then(|h| h.strip_prefix("Bearer ")).map(String::from).or_else(|| query.get("t").cloned()).unwrap_or_default();
+    token_valid(&token_of(headers, query))
+}
+
+/// Valid now: remote control is on, the session has not expired, and it was made with the current pairing code.
+fn token_valid(token: &str) -> bool {
     if token.len() < 32 {
         return false;
     }
@@ -277,7 +301,7 @@ fn session_ok(headers: &HashMap<String, String>, query: &HashMap<String, String>
     let mut g = SESSIONS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     m.retain(|_, (exp, made_with)| *exp > now && *made_with == code);
-    m.contains_key(&sha(&token))
+    m.contains_key(&sha(token))
 }
 
 /// Constant-time comparison (no early exit that would leak how much of a value matched).
@@ -361,12 +385,18 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
             let mut g = NONCES.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
             m.retain(|_, (exp, _)| *exp > now);
-            // At most 5 live challenges per computer: its oldest one is dropped (others are never affected).
-            let mine: Vec<(String, u64)> = m.iter().filter(|(_, (_, ip))| *ip == peer).map(|(k, (e, _))| (k.clone(), *e)).collect();
+            // At most 5 live challenges per computer (its oldest is dropped, others are never affected), and at most
+            // 1,000 in all (the oldest anywhere is dropped).
+            let me = computer(peer);
+            let mine: Vec<(String, u64)> = m.iter().filter(|(_, (_, ip))| computer(*ip) == me).map(|(k, (e, _))| (k.clone(), *e)).collect();
             if mine.len() >= 5 {
                 if let Some(oldest) = mine.iter().min_by_key(|x| x.1) {
                     m.remove(&oldest.0);
                 }
+            }
+            while m.len() >= 1000 {
+                let Some(oldest) = m.iter().min_by_key(|(_, (e, _))| *e).map(|(k, _)| k.clone()) else { break };
+                m.remove(&oldest);
             }
             m.insert(nonce.clone(), (now + 60, peer));
             respond(&mut s, &origin, 200, "application/json", json!({"nonce": nonce}).to_string().as_bytes())
@@ -401,7 +431,12 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
             let (tx, rx) = mpsc::channel::<String>();
             SUBS.lock().unwrap().push(tx);
             s.write_all(b": connected\n\n")?;
+            let token = token_of(&headers, &query);
             loop {
+                // A stream lives only as long as its session (a new code, or remote control off, ends it).
+                if !token_valid(&token) {
+                    return Ok(());
+                }
                 match rx.recv_timeout(Duration::from_secs(20)) {
                     Ok(line) => s.write_all(format!("data: {line}\n\n").as_bytes())?,
                     Err(mpsc::RecvTimeoutError::Timeout) => s.write_all(b": keep-alive\n\n")?, // also notices a closed screen
@@ -520,5 +555,8 @@ mod tests {
         // RFC 4231 test case 2.
         assert_eq!(hmac(b"Jefe", b"what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
         assert!(!ALLOWED.iter().any(|c| c.starts_with("remote_") || c.contains(':') || c.contains('|')));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(computer(ip("fd12:3456:789a:1::5")), computer(ip("fd12:3456:789a:1:ffff::9")));
+        assert_ne!(computer(ip("192.168.1.2")), computer(ip("192.168.1.3")));
     }
 }
