@@ -179,12 +179,15 @@ static LEDGER: Mutex<()> = Mutex::new(());
 
 /// Books a call before it is sent (a failed or unclear call still used its reservation). Refuses when it would go
 /// over the daily limit, so one feature cannot starve the uploads of every channel.
+/// The count is an estimate (real costs depend on the Google project), so it only steers optional work (the Director
+/// holds back discovery and extra shorts near the limit). Calls stop only once YouTube itself has said the quota is
+/// used up, until the reset.
 fn debit(kind: &str, units: u64) -> Result<()> {
     let _g = LEDGER.lock().unwrap();
     let mut v = quota();
     let used = v["units"].as_u64().unwrap_or(0);
-    if units > 0 && used + units > QUOTA_LIMIT {
-        bail!("today's YouTube API quota is used up ({used} of {QUOTA_LIMIT} units); it resets at midnight Pacific time");
+    if v["exhausted"] == true {
+        bail!("YouTube says today's API quota is used up; it resets at midnight Pacific time (10:00 in South Africa)");
     }
     v["units"] = (used + units).into();
     v[kind] = (v[kind].as_u64().unwrap_or(0) + 1).into();
@@ -195,7 +198,7 @@ fn debit(kind: &str, units: u64) -> Result<()> {
 /// YouTube refused a call for quota: everything else waits for the reset instead of failing call after call.
 fn note_quota_error(e: &anyhow::Error) {
     let m = e.to_string();
-    if m.contains("quotaExceeded") || m.contains("exceeded your") && m.contains("quota") {
+    if m.contains("quotaExceeded") || m.contains("dailyLimitExceeded") || m.contains("exceeded your") && m.contains("quota") {
         let _g = LEDGER.lock().unwrap();
         let mut v = quota();
         v["units"] = QUOTA_LIMIT.into();
@@ -1126,5 +1129,17 @@ mod quota_tests {
         assert_eq!(quota_day(at(2026, 11, 2, 7)), "2026-11-01"); // 23:00 PST (PDT would already say 2 November)
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(rfc3339(at(2024, 2, 29, 12)), "2024-02-29T12:00:00Z");
+    }
+
+    #[test]
+    fn the_estimate_never_blocks_only_youtube_does() {
+        let dir = std::env::temp_dir().join(format!("aiyt-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = crate::settings::CONFIG_DIR.set(dir);
+        let day = quota_day(now_secs());
+        crate::settings::write_atomic(&ledger_path(), &json!({"day": day, "units": QUOTA_LIMIT + 5000}).to_string()).unwrap();
+        assert!(debit("reads", 1).is_ok(), "an over-full estimate must not stop calls");
+        note_quota_error(&anyhow::anyhow!("HTTP 403: quotaExceeded"));
+        assert!(debit("reads", 1).is_err(), "YouTube's own refusal stops calls until the reset");
     }
 }

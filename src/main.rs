@@ -1946,11 +1946,53 @@ fn mac_path() {
     }
 }
 
+/// Only one AIYT Studio at a time (two copies would run the same automations twice). The first copy holds a local
+/// port; a second copy asks it to come to the front and quits. Another program on that port is never mistaken for us.
+const INSTANCE_PORT: u16 = 47821;
+
+fn single_instance() -> Option<std::net::TcpListener> {
+    use std::io::{Read, Write};
+    match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            if let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], INSTANCE_PORT).into(), std::time::Duration::from_secs(2)) {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = s.write_all(b"show\n");
+                let mut reply = [0u8; 5];
+                if s.read_exact(&mut reply).is_ok() && &reply == b"aiyt\n" {
+                    std::process::exit(0); // AIYT Studio is already open: it is now in front
+                }
+            }
+            None // something else uses the port: start normally
+        }
+    }
+}
+
 fn main() {
     mac_path();
+    let instance = single_instance();
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let _ = APP.set(app.handle().clone());
+            // Opening AIYT Studio again brings this window to the front instead of starting a second copy.
+            if let Some(lock) = instance {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    for mut s in lock.incoming().flatten() {
+                        let mut ask = [0u8; 5];
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        if s.read_exact(&mut ask).is_ok() && &ask == b"show\n" {
+                            let _ = s.write_all(b"aiyt\n");
+                            if let Some(w) = handle.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                });
+            }
             let cfg = app.path().app_config_dir()?;
             let out = app.path().video_dir()?.join("AIYT");
             std::fs::create_dir_all(&cfg)?;

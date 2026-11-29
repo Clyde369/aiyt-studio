@@ -409,7 +409,7 @@ function renderWriters() {
 async function refreshChannel() {
   info = await call('app_info');
   let name = 'YouTube not connected';
-  if (info.connected) name = await call('yt_channel', {}, { quiet: true }).catch(() => 'Reconnect YouTube');
+  if (info.connected) name = await call('yt_channel', {}, { quiet: true }).catch((e) => (/quota/i.test(String(e)) ? 'YouTube quota used up (resets 10:00)' : /reach|network|timed out|dns/i.test(String(e)) ? 'YouTube unreachable' : 'Reconnect YouTube'));
   $('#channel').classList.toggle('on', info.connected);
   $('#channelName').textContent = name;
   $('#ytStatus').textContent = info.connected ? `Connected: ${name}` : 'Not connected';
