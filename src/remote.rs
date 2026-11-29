@@ -47,8 +47,10 @@ static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 /// Failed logins per computer: (minute, count). A wrong guesser only locks out itself.
 static FAILS: Mutex<Option<HashMap<IpAddr, (u64, u32)>>> = Mutex::new(None);
 /// Login challenges (nonce -> expiry) and sessions (sha256 of token -> expiry). Kept in memory: a restart signs out.
-/// nonce -> (expiry, computer that asked); at most a few live ones per computer, so nobody can crowd others out.
-static NONCES: Mutex<Option<HashMap<String, (u64, IpAddr)>>> = Mutex::new(None);
+/// Challenges are self-checking (signed with a secret made at start-up, bound to the asking computer and the minute),
+/// so there is no shared list anyone could fill. Used ones are remembered for their last minute so none works twice.
+static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static USED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// sha256(token) -> (expiry, fingerprint of the pairing code it was made with): a new code or turning the switch off
 /// ends every earlier session.
 static SESSIONS: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
@@ -172,7 +174,7 @@ pub fn enable(app: &AppHandle, on: bool) -> Result<Value> {
     write_atomic(&conf_path(), &c.to_string())?;
     // Any screen signed in with the old code is signed out.
     *SESSIONS.lock().unwrap() = None;
-    *NONCES.lock().unwrap() = None;
+    *USED.lock().unwrap() = None;
     SUBS.lock().unwrap().clear(); // open live-event streams end too
     if on {
         start(app.clone());
@@ -271,16 +273,37 @@ fn token_of(headers: &HashMap<String, String>, query: &HashMap<String, String>) 
     headers.get("authorization").and_then(|h| h.strip_prefix("Bearer ")).map(String::from).or_else(|| query.get("t").cloned()).unwrap_or_default()
 }
 
-/// "One computer" for the limits: an IPv4 address, or an IPv6 /64 (one device can hold many addresses in it).
+/// "One computer" for the wrong-code limit: its exact address (an IPv4-mapped IPv6 address counts as the IPv4 one).
 fn computer(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v) if v.to_ipv4_mapped().is_none() => {
-            let s = v.segments();
-            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-        IpAddr::V6(v) => IpAddr::V4(v.to_ipv4_mapped().unwrap()),
+        IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     }
+}
+
+fn secret() -> &'static str {
+    SECRET.get_or_init(|| random_hex(32))
+}
+
+/// "time.random.signature", valid 60 s, only for the computer that asked.
+fn make_challenge(ip: IpAddr, now: u64) -> String {
+    let r = random_hex(12);
+    format!("{now}.{r}.{}", hmac(secret().as_bytes(), format!("{}|{now}|{r}", computer(ip)).as_bytes()))
+}
+
+fn challenge_ok(nonce: &str, ip: IpAddr, now: u64) -> bool {
+    let mut p = nonce.splitn(3, '.');
+    let (Some(ts), Some(r), Some(sig)) = (p.next(), p.next(), p.next()) else { return false };
+    let Ok(t) = ts.parse::<u64>() else { return false };
+    let want = hmac(secret().as_bytes(), format!("{}|{t}|{r}", computer(ip)).as_bytes());
+    if t > now || now > t + 60 || !eq_ct(want.as_bytes(), sig.as_bytes()) {
+        return false;
+    }
+    // Once only.
+    let mut g = USED.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, exp| *exp > now);
+    m.insert(nonce.to_string(), t + 61).is_none()
 }
 
 fn session_ok(headers: &HashMap<String, String>, query: &HashMap<String, String>) -> bool {
@@ -374,39 +397,20 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
     if method == "OPTIONS" {
         return respond(&mut s, &origin, 204, "text/plain", b"");
     }
-    if locked(&peer) {
-        return respond(&mut s, &origin, 429, "text/plain", b"too many wrong codes from this computer; wait a minute");
-    }
     let now = crate::youtube::now_secs();
     match (method.as_str(), path) {
-        // Login step 1: a one-time challenge (valid 60 s).
-        ("GET", "/challenge") => {
-            let nonce = random_hex(24);
-            let mut g = NONCES.lock().unwrap();
-            let m = g.get_or_insert_with(HashMap::new);
-            m.retain(|_, (exp, _)| *exp > now);
-            // At most 5 live challenges per computer (its oldest is dropped, others are never affected), and at most
-            // 1,000 in all (the oldest anywhere is dropped).
-            let me = computer(peer);
-            let mine: Vec<(String, u64)> = m.iter().filter(|(_, (_, ip))| computer(*ip) == me).map(|(k, (e, _))| (k.clone(), *e)).collect();
-            if mine.len() >= 5 {
-                if let Some(oldest) = mine.iter().min_by_key(|x| x.1) {
-                    m.remove(&oldest.0);
-                }
-            }
-            while m.len() >= 1000 {
-                let Some(oldest) = m.iter().min_by_key(|(_, (e, _))| *e).map(|(k, _)| k.clone()) else { break };
-                m.remove(&oldest);
-            }
-            m.insert(nonce.clone(), (now + 60, peer));
-            respond(&mut s, &origin, 200, "application/json", json!({"nonce": nonce}).to_string().as_bytes())
-        }
+        // Login step 1: a one-time challenge (valid 60 s, for this computer only).
+        ("GET", "/challenge") => respond(&mut s, &origin, 200, "application/json", json!({"nonce": make_challenge(peer, now)}).to_string().as_bytes()),
         // Login step 2: the answer proves the pairing code without sending it; a session token comes back.
         ("POST", "/login") => {
+            // Only sign-ins are limited: a computer that typed 10 wrong codes this minute waits (others are unaffected,
+            // and screens already signed in keep working).
+            if locked(&peer) {
+                return respond(&mut s, &origin, 429, "text/plain", b"too many wrong codes from this computer; wait a minute");
+            }
             let req: Value = serde_json::from_slice(&read_body(&mut r, &headers)?).unwrap_or_default();
             let nonce = req["nonce"].as_str().unwrap_or("").to_string();
-            // A challenge only works once, before it expires, and only for the computer that asked for it.
-            let fresh = NONCES.lock().unwrap().as_mut().and_then(|m| m.remove(&nonce)).is_some_and(|(exp, ip)| exp > now && ip == peer);
+            let fresh = challenge_ok(&nonce, peer, now);
             let key = conf()["code_sha256"].as_str().unwrap_or("").to_string();
             let ok = fresh && !key.is_empty() && eq_ct(hmac(key.as_bytes(), nonce.as_bytes()).as_bytes(), req["proof"].as_str().unwrap_or("").as_bytes());
             if !ok {
@@ -417,10 +421,7 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
             SESSIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sha(&token), (now + SESSION_SECS, key));
             respond(&mut s, &origin, 200, "application/json", json!({"token": token, "expires_in": SESSION_SECS}).to_string().as_bytes())
         }
-        _ if !session_ok(&headers, &query) => {
-            failed(peer);
-            respond(&mut s, &origin, 401, "text/plain", b"sign in again")
-        }
+        _ if !session_ok(&headers, &query) => respond(&mut s, &origin, 401, "text/plain", b"sign in again"),
         ("POST", "/call") => {
             let req: Value = serde_json::from_slice(&read_body(&mut r, &headers)?).unwrap_or_default();
             let (ok, value) = call(app, req["cmd"].as_str().unwrap_or(""), req["args"].clone());
@@ -556,7 +557,14 @@ mod tests {
         assert_eq!(hmac(b"Jefe", b"what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
         assert!(!ALLOWED.iter().any(|c| c.starts_with("remote_") || c.contains(':') || c.contains('|')));
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(computer(ip("fd12:3456:789a:1::5")), computer(ip("fd12:3456:789a:1:ffff::9")));
+        assert_ne!(computer(ip("fe80::1")), computer(ip("fe80::2")));
+        assert_eq!(computer(ip("::ffff:192.168.1.2")), ip("192.168.1.2"));
+        let (me, other, now) = (ip("192.168.1.2"), ip("192.168.1.3"), 1_000_000);
+        let n = make_challenge(me, now);
+        assert!(!challenge_ok(&n, other, now), "bound to the computer that asked");
+        assert!(challenge_ok(&n, me, now + 30));
+        assert!(!challenge_ok(&n, me, now + 31), "works only once");
+        assert!(!challenge_ok(&make_challenge(me, now), me, now + 61), "expires after a minute");
         assert_ne!(computer(ip("192.168.1.2")), computer(ip("192.168.1.3")));
     }
 }
