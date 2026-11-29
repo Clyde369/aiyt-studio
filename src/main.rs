@@ -8,6 +8,7 @@ mod ledger;
 mod llm;
 mod media;
 mod pipeline;
+mod remote;
 mod settings;
 mod stock;
 mod story;
@@ -184,6 +185,7 @@ fn app_info() -> Value {
         "connected": youtube::is_connected(),
         "busy": BUSY.load(Ordering::SeqCst),
         "os": std::env::consts::OS,
+        "host": std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
         "arch": std::env::consts::ARCH,
         "tools": {
             "ffmpeg": on_path("ffmpeg"), "claude": on_path("claude"), "codex": on_path("codex"),
@@ -981,6 +983,29 @@ fn story_unpublished() -> Option<String> {
     let mut recent: Vec<story::Series> = story::list().into_iter().take(2).collect();
     recent.reverse();
     recent.into_iter().flat_map(|se| se.parts).map(|p| p.job_id).find(|id| pipeline::load_state(id).is_ok_and(|st| st.video_id.is_empty() && !st.pending_upload))
+}
+
+// ---------- remote control (another computer on the home network runs these screens) ----------
+
+#[tauri::command]
+fn remote_status() -> Value {
+    remote::status()
+}
+
+#[tauri::command]
+fn remote_enable(app: AppHandle, on: bool) -> Res<Value> {
+    remote::enable(&app, on).map_err(err)
+}
+
+#[tauri::command]
+fn remote_reply(id: u64, ok: bool, value: Value) {
+    remote::reply(id, ok, value);
+}
+
+/// This computer becomes (or stops being) a remote screen; its own background automations follow.
+#[tauri::command]
+fn remote_client(on: bool) -> Res<()> {
+    remote::set_client(on).map_err(err)
 }
 
 // ---------- Growth Director ----------
@@ -1926,10 +1951,14 @@ fn main() {
             std::fs::create_dir_all(&out)?;
             let _ = settings::CONFIG_DIR.set(cfg);
             let _ = settings::OUT_DIR.set(out);
+            remote::start(app.handle().clone());
             // Engagement comments for shorts that went live (scheduled ones go live while the PC may be off).
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(30));
+                if remote::client_mode() {
+                    continue; // a remote screen: the PC runs the automations
+                }
                 each_channel(|_| {
                     post_due_comments(&Settings::load(), &logger(handle.clone()));
                     retry_pending_uploads(&handle);
@@ -1940,6 +1969,9 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(90));
+                if remote::client_mode() {
+                    continue; // a remote screen: the PC runs the automations
+                }
                 each_channel(|_| {
                     if !youtube::is_connected() {
                         return;
@@ -1960,6 +1992,9 @@ fn main() {
             // Each channel's runs in its own turn in the queue.
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
+                if remote::client_mode() {
+                    continue; // a remote screen: the PC runs the automations
+                }
                 each_channel(|_| {
                     if let Some(day) = auto::due(&Settings::load().auto) {
                         if let Err(e) = run_auto_day(&handle, day) {
@@ -1972,6 +2007,9 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(120));
+                if remote::client_mode() {
+                    continue; // a remote screen: the PC runs the automations
+                }
                 each_channel(|c| {
                     if DIRECTING.lock().unwrap().contains(&c.id) {
                         return;
@@ -1997,6 +2035,9 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(45));
+                if remote::client_mode() {
+                    continue; // a remote screen: the PC runs the automations
+                }
                 each_channel(|c| {
                     let s = Settings::load();
                     if !(s.story.enabled && s.story.autorun) || !youtube::is_connected() || youtube::now_secs() < blocked_until() || AUTORUNNING.lock().unwrap().contains(&c.id) {
@@ -2035,7 +2076,8 @@ fn main() {
             reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
-            director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make
+            director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
+            remote_status, remote_enable, remote_reply, remote_client
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

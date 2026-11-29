@@ -24,6 +24,7 @@
       <button data-page="comments"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Comments</button>
       <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>Settings</button>
     </nav>
+    <div class="remote-banner hidden" id="rmBanner" title="This app is a screen for your PC: everything runs there"></div>
     <div class="swap"><label for="chanSel">Ch.</label><select id="chanSel" title="Your YouTube channels: switch, or add a new one"></select></div>
     <div class="swap"><label for="aiSwap">AI</label><select id="aiSwap" title="Quick swap: use this AI for every job"></select></div>
     <div class="usage" id="usage" title="AI usage: click for details"></div>
@@ -342,6 +343,20 @@
               <li>Uploads from a new, unaudited Google project are locked to private by YouTube. To post public videos, request the free <a data-link="https://support.google.com/youtube/contact/yt_api_form">API audit</a>.</li>
             </ol>
           </details>
+        </div>
+        <div class="card" id="remoteCard">
+          <h3>Use on another computer <span class="hint">e.g. your Mac, on the same Wi-Fi</span></h3>
+          <p class="note" style="margin:0 0 10px">One computer runs your channels and does all the work; the other shows the same screens, live, and every button runs on the first one. Your keys and logins never leave the computer that runs the channels.</p>
+          <div class="grid2" style="align-items:start">
+            <div><b>This computer runs the channels</b>
+              <label class="row" style="margin:8px 0"><label class="switch"><input type="checkbox" id="rmOn" aria-label="Let another computer control this app" /><span></span></label><span>Let my other computer control this app</span></label>
+              <div id="rmInfo" class="muted small"></div></div>
+            <div><b>This computer is the screen</b>
+              <div id="rmClient" class="muted small" style="margin-top:8px">
+                <label class="lbl">The PC's address</label><input id="rmHost" placeholder="e.g. 192.168.1.20" />
+                <label class="lbl">Pairing code</label><input id="rmCode" placeholder="xxxxx-xxxxx-xxxxx-xxxxx" autocomplete="off" />
+                <div class="row end" style="margin-top:8px"><button class="primary" id="btnRmConnect">Connect to the PC</button></div></div></div>
+          </div>
         </div>
         <div class="card">
           <h3>API keys</h3>

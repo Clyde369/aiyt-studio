@@ -10,7 +10,7 @@
       { "label": "main", "title": "AIYT Studio", "width": 1280, "height": 840, "minWidth": 1000, "minHeight": 660, "center": true }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data: https://i.ytimg.com https://static-cdn.jtvnw.net https://clips-media-assets2.twitch.tv; media-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'",
+      "csp": "default-src 'self' ipc: http://ipc.localhost; connect-src 'self' ipc: http://ipc.localhost http://*:47820; img-src 'self' asset: http://asset.localhost data: https://i.ytimg.com https://static-cdn.jtvnw.net https://clips-media-assets2.twitch.tv http://*:47820; media-src 'self' asset: http://asset.localhost http://*:47820; style-src 'self' 'unsafe-inline'",
       "assetProtocol": { "enable": true, "scope": ["$VIDEO/AIYT/**"] }
     }
   },

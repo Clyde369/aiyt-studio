@@ -304,3 +304,6 @@ mark.u-tip { text-decoration: underline dotted var(--muted) 2px; text-underline-
 .chat .q { align-self: flex-end; background: #7c3aed33; padding: 8px 12px; border-radius: 12px 12px 2px 12px; max-width: 80%; }
 .chat .a { align-self: flex-start; background: var(--panel2); padding: 10px 14px; border-radius: 12px 12px 12px 2px; max-width: 90%; white-space: pre-wrap; }
 .card-issues { margin-top: 6px; } .card-issues summary { list-style: none; }
+/* remote screen */
+.remote-banner { margin: 0 0 8px; padding: 8px 10px; border-radius: 10px; background: linear-gradient(135deg, #22c55e22, #7c3aed22); border: 1px solid #22c55e55; font-size: 12px; display: flex; gap: 6px; align-items: center; justify-content: space-between; }
+#rmInfo .code { font-family: "Cascadia Code", Consolas, monospace; font-size: 15px; letter-spacing: .04em; color: var(--text); user-select: all; }

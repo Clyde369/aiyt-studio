@@ -1,5 +1,71 @@
-const { invoke, convertFileSrc } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+/* ---------- local app, or a remote screen for the PC ----------
+   On a remote screen (set up in Settings → Use on another computer) every call and live event goes to the PC over the
+   home network; the PC does the work. Otherwise everything runs in this app as usual. */
+const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
+const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
+const LOCAL_CMDS = new Set(['remote_status', 'remote_enable', 'remote_reply', 'remote_client']);
+const remoteBase = () => `http://${REMOTE.host}:47820`;
+async function invoke(cmd, args = {}) {
+  if (!REMOTE || LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
+  let r;
+  try {
+    r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${REMOTE.code}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }) });
+  } catch {
+    throw `Can't reach the PC at ${REMOTE.host}. Is it on, on the same Wi-Fi, with AIYT Studio open?`;
+  }
+  if (r.status === 401) throw 'The PC refused the pairing code: get a new code on the PC (Settings → Use on another computer)';
+  if (!r.ok) throw `The PC answered: ${await r.text()}`;
+  const j = await r.json();
+  if (!j.ok) throw j.value;
+  return j.value;
+}
+const convertFileSrc = (p) => (REMOTE ? `${remoteBase()}/file?t=${encodeURIComponent(REMOTE.code)}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
+const remoteHandlers = {};
+let remoteStream = null;
+function listen(name, cb) {
+  if (!REMOTE) return tauriListen(name, cb);
+  (remoteHandlers[name] ||= []).push(cb);
+  if (!remoteStream) openRemoteStream();
+  return Promise.resolve(() => {});
+}
+/** The PC's live events (log lines, queue, jobs changing…) over one long request; reconnects by itself. */
+async function openRemoteStream() {
+  remoteStream = true;
+  for (;;) {
+    try {
+      const r = await fetch(`${remoteBase()}/events?t=${encodeURIComponent(REMOTE.code)}`);
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          const data = chunk.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6)).join('');
+          if (!data) continue;
+          try {
+            const e = JSON.parse(data);
+            (remoteHandlers[e.event] || []).forEach((cb) => cb({ payload: e.payload }));
+          } catch { /* a malformed line is skipped */ }
+        }
+      }
+    } catch { /* PC asleep or restarting: try again */ }
+    await new Promise((res) => setTimeout(res, 3000));
+  }
+}
+// On the PC: calls from a remote screen run here exactly like a click in this window.
+if (!REMOTE) tauriListen('remote-call', async (e) => {
+  const { id, cmd, args } = e.payload || {};
+  try {
+    tauriInvoke('remote_reply', { id, ok: true, value: await tauriInvoke(cmd, args || {}) ?? null });
+  } catch (err) {
+    tauriInvoke('remote_reply', { id, ok: false, value: String(err) });
+  }
+});
+
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 // Everything from YouTube or an AI is untrusted: escape before it touches innerHTML.
@@ -206,6 +272,52 @@ document.addEventListener('click', (e) => {
   }
 });
 
+/* ---------- use on another computer ---------- */
+async function loadRemote() {
+  if (REMOTE) {
+    $('#rmBanner').classList.remove('hidden');
+    $('#rmBanner').innerHTML = `🔗 Screen for <b>${esc(info.host || REMOTE.host)}</b> <button class="ghost small" id="btnRmLeave">Disconnect</button>`;
+    $('#btnRmLeave').onclick = leaveRemote;
+    $('#rmOn').disabled = true;
+    $('#rmInfo').textContent = 'This app is a screen for your PC right now. Disconnect to use its own channels.';
+    $('#rmClient').innerHTML = `Connected to <b>${esc(info.host || REMOTE.host)}</b> (${esc(REMOTE.host)}). <button class="ghost small" id="btnRmLeave2">Disconnect</button>`;
+    $('#btnRmLeave2').onclick = leaveRemote;
+    return;
+  }
+  const st = await tauriInvoke('remote_status').catch(() => ({}));
+  $('#rmOn').checked = !!st.enabled;
+  $('#rmInfo').innerHTML = st.enabled
+    ? `On. On the other computer enter: address <b>${arr(st.addresses).map(esc).join(' or ') || 'this PC\'s network address'}</b> and your pairing code. ${st.running ? '' : '<br><b>Restart the app to start it.</b>'}<br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it. Turning this off and on makes a new code (the old one stops working).`
+    : 'Off. Turn it on to get a pairing code for your Mac.';
+}
+async function leaveRemote() {
+  localStorage.removeItem('aiyt-remote');
+  await tauriInvoke('remote_client', { on: false }).catch(() => {});
+  location.reload();
+}
+$('#rmOn').onchange = async (e) => {
+  const st = await tauriInvoke('remote_enable', { on: e.target.checked }).catch((err) => (toast(String(err), true), null));
+  if (st && st.code) {
+    $('#rmInfo').innerHTML = `Pairing code (shown once, type it on the other computer): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it.`;
+  } else loadRemote();
+};
+$('#btnRmConnect') && ($('#btnRmConnect').onclick = async () => {
+  const host = $('#rmHost').value.trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, ''), code = $('#rmCode').value.trim().toLowerCase();
+  if (!/^[0-9a-zA-Z.-]+$/.test(host) || !code) return toast('Enter the PC\'s address and the pairing code', true);
+  try {
+    const r = await fetch(`http://${host}:47820/call`, { method: 'POST', headers: { Authorization: `Bearer ${code}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd: 'app_info', args: {} }) });
+    if (r.status === 401) return toast('Wrong pairing code', true);
+    const j = await r.json();
+    if (!j.ok) return toast(String(j.value), true);
+    localStorage.setItem('aiyt-remote', JSON.stringify({ host, code }));
+    await tauriInvoke('remote_client', { on: true });
+    toast(`Connected to ${j.value.host || host}`);
+    setTimeout(() => location.reload(), 600);
+  } catch {
+    toast(`Can't reach ${host}. Same Wi-Fi? Is AIYT Studio open on the PC with "Let my other computer control this app" on?`, true);
+  }
+});
+
 /* ---------- platform (Windows / macOS) ---------- */
 const isMac = () => info.os === 'macos';
 /** Mac wording and options: Apple's video encoder, the Mac voice, no NVIDIA GPU pack. */
@@ -287,6 +399,7 @@ async function refreshChannel() {
   $('#outDir').textContent = `Shorts are saved in ${info.out_dir}`;
   renderWriters();
   applyPlatform();
+  loadRemote();
   if (!info.tools.ffmpeg) toast(`FFmpeg was not found. Install it with: ${isMac() ? 'brew install ffmpeg' : 'winget install Gyan.FFmpeg'}`, true);
   else if (isMac() && !info.tools.whisper) toast('For subtitles and the story voice check, also install Whisper: brew install whisper-cpp', true);
 }
