@@ -1002,6 +1002,12 @@ fn remote_reply(id: u64, ok: bool, value: Value) {
     remote::reply(id, ok, value);
 }
 
+/// The screen signs in to the PC: proves the pairing code without sending it, gets a 12-hour session token.
+#[tauri::command]
+async fn remote_login(host: String, code: String) -> Res<String> {
+    blocking(move || remote::login(&host, &code)).await
+}
+
 /// This computer becomes (or stops being) a remote screen; its own background automations follow.
 #[tauri::command]
 fn remote_client(on: bool) -> Res<()> {
@@ -2077,7 +2083,7 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            remote_status, remote_enable, remote_reply, remote_client
+            remote_status, remote_enable, remote_reply, remote_client, remote_login
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

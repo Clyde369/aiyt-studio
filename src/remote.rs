@@ -23,13 +23,32 @@ const SECRETS: [&str; 5] = ["gemini_key", "pexels_key", "pixabay_key", "google_c
 const MASK: &str = "••••••••";
 /// Events the screens listen to.
 const EVENTS: [&str; 11] = ["log", "queue", "queue-state", "jobs-changed", "usage-changed", "smart-pick", "story-changed", "director-changed", "auto-changed", "channel-changed", "remote-ping"];
-/// Commands that only make sense on the computer itself.
-const LOCAL_ONLY: [&str; 4] = ["remote_status", "remote_enable", "remote_reply", "remote_client"];
+/// The app's own commands another computer may run (everything on its screens). Anything else, including Tauri's
+/// built-in plugin commands and the remote-control settings themselves, is refused.
+pub const ALLOWED: &[&str] = &[
+    "get_settings", "save_settings", "app_info", "open_link", "yt_channel", "yt_connect", "yt_disconnect", "suggest_niches", "research", "generate",
+    "retry_job", "list_jobs", "save_job_meta", "delete_job", "open_job_folder", "upload", "autopilot", "fetch_comments", "reply_comment", "skip_comment",
+    "find_clips", "channel_clips", "twitch_clips", "make_clips", "rebrand", "brand_art", "apply_brand", "cancel_task", "usage_summary", "list_models",
+    "channel_ideas", "analytics", "preview_voice", "kokoro_voices", "piper_voices", "gpu_status", "setup_gpu_voice", "trends_now", "trend_picks",
+    "watch_video", "studio_insights", "auto_status", "auto_run_now", "smart_picks", "dismiss_pick", "check_growth", "monetization", "published_status",
+    "list_channels", "switch_channel", "pending_kit", "niche_finder", "launch_channel", "quick_batch", "flux_status", "setup_flux", "check_update",
+    "upload_status", "story_status", "story_prefs", "setup_story_tools", "story_research", "story_new", "story_make", "story_delete", "story_extend",
+    "formula_get", "formula_analyse", "formula_make", "formula_auto", "forecast", "live_stats", "queue_state", "queue_remove", "channels_overview",
+    "director_status", "director_brief", "director_discover", "director_add", "director_competitor", "director_ask", "director_set",
+    "set_auto_publish", "director_make",
+];
+/// Only this app's own screens may call (never a web page in a browser): Windows and macOS app origins.
+const ORIGINS: [&str; 3] = ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];
+const SESSION_SECS: u64 = 12 * 3600;
 
 static PENDING: Mutex<Option<HashMap<u64, mpsc::Sender<(bool, Value)>>>> = Mutex::new(None);
 static SUBS: Mutex<Vec<mpsc::Sender<String>>> = Mutex::new(Vec::new());
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static FAILS: Mutex<(u64, u32)> = Mutex::new((0, 0)); // (minute, failed attempts)
+/// Failed logins per computer: (minute, count). A wrong guesser only locks out itself.
+static FAILS: Mutex<Option<HashMap<IpAddr, (u64, u32)>>> = Mutex::new(None);
+/// Login challenges (nonce -> expiry) and sessions (sha256 of token -> expiry). Kept in memory: a restart signs out.
+static NONCES: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static SESSIONS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn conf_path() -> std::path::PathBuf {
@@ -43,6 +62,53 @@ fn conf() -> Value {
 fn sha(s: &str) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// HMAC-SHA256 (RFC 2104) as lowercase hex.
+pub fn hmac(key: &[u8], msg: &[u8]) -> String {
+    use sha2::Digest;
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha2::Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let (mut inner, mut outer) = (sha2::Sha256::new(), sha2::Sha256::new());
+    inner.update(k.map(|b| b ^ 0x36));
+    inner.update(msg);
+    outer.update(k.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_hex(n: usize) -> String {
+    let mut r = vec![0u8; n];
+    let _ = getrandom::fill(&mut r);
+    r.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The screen's side of the login, done by its own app (the code never crosses the network): asks the PC for a
+/// one-time challenge, answers it with HMAC(sha256(code), challenge), and gets a 12-hour session token.
+pub fn login(host: &str, code: &str) -> Result<String> {
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || host.is_empty() {
+        bail!("enter the PC's address, e.g. 192.168.1.20");
+    }
+    let base = format!("http://{host}:{PORT}");
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let ch: Value = agent.get(&format!("{base}/challenge")).set("Origin", "tauri://localhost").call()
+        .map_err(|e| anyhow::anyhow!("can't reach the PC at {host} ({e}). Same Wi-Fi? Is AIYT Studio open there with \"Let my other computer control this app\" on?"))?.into_json()?;
+    let nonce = ch["nonce"].as_str().unwrap_or("").to_string();
+    let proof = hmac(sha(code.trim()).as_bytes(), nonce.as_bytes());
+    let r = agent.post(&format!("{base}/login")).set("Origin", "tauri://localhost").send_json(json!({"nonce": nonce, "proof": proof}));
+    match r {
+        Ok(resp) => {
+            let v: Value = resp.into_json()?;
+            v["token"].as_str().map(String::from).ok_or_else(|| anyhow::anyhow!("the PC did not sign this screen in"))
+        }
+        Err(ureq::Error::Status(401, _)) => bail!("wrong pairing code"),
+        Err(ureq::Error::Status(429, _)) => bail!("too many wrong codes from this computer; wait a minute"),
+        Err(e) => bail!("the PC refused: {e}"),
+    }
 }
 
 /// A new pairing code: 4 groups of 5 letters/digits without look-alikes (~100 bits).
@@ -161,36 +227,49 @@ fn broadcast(name: &str, payload: &str) {
     SUBS.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
 }
 
-const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\n";
+/// CORS for this app's own screens only (a web page in a browser gets no access to the answers).
+fn cors(origin: &str) -> String {
+    if ORIGINS.contains(&origin) {
+        format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\n")
+    } else {
+        String::new()
+    }
+}
 
-fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> Result<()> {
+fn respond(s: &mut TcpStream, origin: &str, code: u16, ctype: &str, body: &[u8]) -> Result<()> {
     let reason = match code { 200 => "OK", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 429 => "Too Many Requests", _ => "Error" };
-    write!(s, "HTTP/1.1 {code} {reason}\r\n{CORS}Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+    write!(s, "HTTP/1.1 {code} {reason}\r\n{}Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", cors(origin), body.len())?;
     s.write_all(body)?;
     Ok(())
 }
 
-/// Checks the pairing code (header, or `t=` for images and the event stream, which cannot send headers). Too many
-/// wrong codes in a minute lock everyone out for that minute.
-fn authorized(headers: &HashMap<String, String>, query: &HashMap<String, String>) -> Result<bool, u16> {
-    let want = conf()["code_sha256"].as_str().unwrap_or("").to_string();
+fn locked(ip: &IpAddr) -> bool {
     let now = crate::youtube::now_secs() / 60;
-    {
-        let f = FAILS.lock().unwrap();
-        if f.0 == now && f.1 >= 20 {
-            return Err(429);
-        }
-    }
-    let given = headers.get("authorization").and_then(|h| h.strip_prefix("Bearer ")).map(String::from).or_else(|| query.get("t").cloned()).unwrap_or_default();
-    let ok = !want.is_empty() && !given.is_empty() && eq_ct(sha(given.trim()).as_bytes(), want.as_bytes());
-    if !ok {
-        let mut f = FAILS.lock().unwrap();
-        *f = if f.0 == now { (now, f.1 + 1) } else { (now, 1) };
-    }
-    Ok(ok)
+    FAILS.lock().unwrap().as_ref().and_then(|m| m.get(ip)).is_some_and(|f| f.0 == now && f.1 >= 10)
 }
 
-/// Constant-time comparison (no early exit that would leak how much of the code matched).
+fn failed(ip: IpAddr) {
+    let now = crate::youtube::now_secs() / 60;
+    let mut g = FAILS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let f = m.entry(ip).or_insert((now, 0));
+    *f = if f.0 == now { (now, f.1 + 1) } else { (now, 1) };
+}
+
+/// A valid session token (header, or `t=` for pictures, videos and the event stream, which cannot send headers).
+fn session_ok(headers: &HashMap<String, String>, query: &HashMap<String, String>) -> bool {
+    let token = headers.get("authorization").and_then(|h| h.strip_prefix("Bearer ")).map(String::from).or_else(|| query.get("t").cloned()).unwrap_or_default();
+    if token.len() < 32 {
+        return false;
+    }
+    let now = crate::youtube::now_secs();
+    let mut g = SESSIONS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    m.retain(|_, exp| *exp > now);
+    m.contains_key(&sha(&token))
+}
+
+/// Constant-time comparison (no early exit that would leak how much of a value matched).
 fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -218,11 +297,22 @@ fn decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into()
 }
+
+fn read_body(r: &mut BufReader<TcpStream>, headers: &HashMap<String, String>) -> Result<Vec<u8>> {
+    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if len > 4 << 20 {
+        bail!("too large");
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    Ok(body)
+}
+
 fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
     let peer = s.peer_addr()?.ip();
     s.set_read_timeout(Some(Duration::from_secs(20)))?;
     if !local_peer(&peer) {
-        return respond(&mut s, 403, "text/plain", b"home network only");
+        return respond(&mut s, "", 403, "text/plain", b"home network only");
     }
     let mut r = BufReader::new(s.try_clone()?);
     let mut line = String::new();
@@ -239,30 +329,59 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
+    let origin = headers.get("origin").cloned().unwrap_or_default();
+    // Browsers always send Origin on cross-site requests; a web page (any other origin) is turned away.
+    if !origin.is_empty() && !ORIGINS.contains(&origin.as_str()) {
+        return respond(&mut s, "", 403, "text/plain", b"only the AIYT Studio app can connect");
+    }
     let (path, qs) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let query: HashMap<String, String> = qs.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (decode(k), decode(v))).collect();
     if method == "OPTIONS" {
-        return respond(&mut s, 204, "text/plain", b"");
+        return respond(&mut s, &origin, 204, "text/plain", b"");
     }
-    match authorized(&headers, &query) {
-        Err(code) => return respond(&mut s, code, "text/plain", b"too many wrong codes; wait a minute"),
-        Ok(false) => return respond(&mut s, 401, "text/plain", b"wrong pairing code"),
-        Ok(true) => {}
+    if locked(&peer) {
+        return respond(&mut s, &origin, 429, "text/plain", b"too many wrong codes from this computer; wait a minute");
     }
+    let now = crate::youtube::now_secs();
     match (method.as_str(), path) {
-        ("POST", "/call") => {
-            let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-            if len > 4 << 20 {
-                return respond(&mut s, 400, "text/plain", b"too large");
+        // Login step 1: a one-time challenge (valid 60 s).
+        ("GET", "/challenge") => {
+            let nonce = random_hex(24);
+            let mut g = NONCES.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            m.retain(|_, exp| *exp > now);
+            if m.len() > 200 {
+                return respond(&mut s, &origin, 429, "text/plain", b"busy");
             }
-            let mut body = vec![0u8; len];
-            r.read_exact(&mut body)?;
-            let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+            m.insert(nonce.clone(), now + 60);
+            respond(&mut s, &origin, 200, "application/json", json!({"nonce": nonce}).to_string().as_bytes())
+        }
+        // Login step 2: the answer proves the pairing code without sending it; a session token comes back.
+        ("POST", "/login") => {
+            let req: Value = serde_json::from_slice(&read_body(&mut r, &headers)?).unwrap_or_default();
+            let nonce = req["nonce"].as_str().unwrap_or("").to_string();
+            let fresh = NONCES.lock().unwrap().as_mut().and_then(|m| m.remove(&nonce)).is_some_and(|exp| exp > now);
+            let key = conf()["code_sha256"].as_str().unwrap_or("").to_string();
+            let ok = fresh && !key.is_empty() && eq_ct(hmac(key.as_bytes(), nonce.as_bytes()).as_bytes(), req["proof"].as_str().unwrap_or("").as_bytes());
+            if !ok {
+                failed(peer);
+                return respond(&mut s, &origin, 401, "text/plain", b"wrong pairing code");
+            }
+            let token = random_hex(32);
+            SESSIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sha(&token), now + SESSION_SECS);
+            respond(&mut s, &origin, 200, "application/json", json!({"token": token, "expires_in": SESSION_SECS}).to_string().as_bytes())
+        }
+        _ if !session_ok(&headers, &query) => {
+            failed(peer);
+            respond(&mut s, &origin, 401, "text/plain", b"sign in again")
+        }
+        ("POST", "/call") => {
+            let req: Value = serde_json::from_slice(&read_body(&mut r, &headers)?).unwrap_or_default();
             let (ok, value) = call(app, req["cmd"].as_str().unwrap_or(""), req["args"].clone());
-            respond(&mut s, 200, "application/json", json!({"ok": ok, "value": value}).to_string().as_bytes())
+            respond(&mut s, &origin, 200, "application/json", json!({"ok": ok, "value": value}).to_string().as_bytes())
         }
         ("GET", "/events") => {
-            write!(s, "HTTP/1.1 200 OK\r\n{CORS}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")?;
+            write!(s, "HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n", cors(&origin))?;
             let (tx, rx) = mpsc::channel::<String>();
             SUBS.lock().unwrap().push(tx);
             s.write_all(b": connected\n\n")?;
@@ -274,14 +393,13 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
                 }
             }
         }
-        ("GET", "/file") => serve_file(&mut s, query.get("path").map(String::as_str).unwrap_or(""), headers.get("range").map(String::as_str)),
-        _ => respond(&mut s, 404, "text/plain", b"not found"),
+        ("GET", "/file") => serve_file(&mut s, &origin, query.get("path").map(String::as_str).unwrap_or(""), headers.get("range").map(String::as_str)),
+        _ => respond(&mut s, &origin, 404, "text/plain", b"not found"),
     }
 }
-
 /// Hands one call to this app's window and waits for its answer (long tasks may take hours).
 fn call(app: &AppHandle, cmd: &str, mut args: Value) -> (bool, Value) {
-    if cmd.is_empty() || LOCAL_ONLY.contains(&cmd) {
+    if !ALLOWED.contains(&cmd) {
         return (false, "not available from another computer".into());
     }
     if cmd == "save_settings" {
@@ -319,11 +437,11 @@ fn call(app: &AppHandle, cmd: &str, mut args: Value) -> (bool, Value) {
 
 /// Thumbnails and videos for the remote screens: only files inside the app's own output folder, with byte ranges so
 /// videos can be scrubbed.
-fn serve_file(s: &mut TcpStream, path: &str, range: Option<&str>) -> Result<()> {
+fn serve_file(s: &mut TcpStream, origin: &str, path: &str, range: Option<&str>) -> Result<()> {
     let root = std::fs::canonicalize(crate::settings::out_dir())?;
-    let Ok(p) = std::fs::canonicalize(path) else { return respond(s, 404, "text/plain", b"not found") };
+    let Ok(p) = std::fs::canonicalize(path) else { return respond(s, origin, 404, "text/plain", b"not found") };
     if !p.starts_with(&root) || !p.is_file() {
-        return respond(s, 403, "text/plain", b"outside the app's folder");
+        return respond(s, origin, 403, "text/plain", b"outside the app's folder");
     }
     let ctype = match p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
         "jpg" | "jpeg" => "image/jpeg",
@@ -349,7 +467,7 @@ fn serve_file(s: &mut TcpStream, path: &str, range: Option<&str>) -> Result<()> 
     };
     let len = if total == 0 { 0 } else { end - start + 1 };
     let status = if range.is_some() { "206 Partial Content" } else { "200 OK" };
-    write!(s, "HTTP/1.1 {status}\r\n{CORS}Content-Type: {ctype}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n")?;
+    write!(s, "HTTP/1.1 {status}\r\n{}Content-Type: {ctype}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n", cors(origin))?;
     if range.is_some() {
         write!(s, "Content-Range: bytes {start}-{end}/{total}\r\n")?;
     }
@@ -383,5 +501,8 @@ mod tests {
         assert!(eq_ct(sha(&c).as_bytes(), sha(&c).as_bytes()));
         assert!(!eq_ct(sha(&c).as_bytes(), sha("x").as_bytes()));
         assert_eq!(decode("a%20b+c%2Fd"), "a b c/d");
+        // RFC 4231 test case 2.
+        assert_eq!(hmac(b"Jefe", b"what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert!(!ALLOWED.iter().any(|c| c.starts_with("remote_") || c.contains(':') || c.contains('|')));
     }
 }

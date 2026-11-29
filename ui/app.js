@@ -3,23 +3,35 @@
    home network; the PC does the work. Otherwise everything runs in this app as usual. */
 const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
 const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
-const LOCAL_CMDS = new Set(['remote_status', 'remote_enable', 'remote_reply', 'remote_client']);
+const LOCAL_CMDS = new Set(['remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
+/** Signs in again (sessions last 12 hours and end when the PC app restarts); the code itself never crosses the network. */
+async function remoteSignIn() {
+  REMOTE.token = await tauriInvoke('remote_login', { host: REMOTE.host, code: REMOTE.code });
+  localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
+}
 async function invoke(cmd, args = {}) {
   if (!REMOTE || LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
-  let r;
-  try {
-    r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${REMOTE.code}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }) });
-  } catch {
-    throw `Can't reach the PC at ${REMOTE.host}. Is it on, on the same Wi-Fi, with AIYT Studio open?`;
+  for (let attempt = 0; ; attempt++) {
+    if (!REMOTE.token) await remoteSignIn();
+    let r;
+    try {
+      r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${REMOTE.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }) });
+    } catch {
+      throw `Can't reach the PC at ${REMOTE.host}. Is it on, on the same Wi-Fi, with AIYT Studio open?`;
+    }
+    if (r.status === 401 && attempt === 0) {
+      REMOTE.token = null; // expired or the PC restarted: sign in again once
+      continue;
+    }
+    if (r.status === 401) throw 'The PC refused this screen: enter a new pairing code (Settings → Use on another computer)';
+    if (!r.ok) throw `The PC answered: ${await r.text()}`;
+    const j = await r.json();
+    if (!j.ok) throw j.value;
+    return j.value;
   }
-  if (r.status === 401) throw 'The PC refused the pairing code: get a new code on the PC (Settings → Use on another computer)';
-  if (!r.ok) throw `The PC answered: ${await r.text()}`;
-  const j = await r.json();
-  if (!j.ok) throw j.value;
-  return j.value;
 }
-const convertFileSrc = (p) => (REMOTE ? `${remoteBase()}/file?t=${encodeURIComponent(REMOTE.code)}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
+const convertFileSrc = (p) => (REMOTE ? `${remoteBase()}/file?t=${encodeURIComponent(REMOTE.token || '')}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
 const remoteHandlers = {};
 let remoteStream = null;
 function listen(name, cb) {
@@ -33,7 +45,12 @@ async function openRemoteStream() {
   remoteStream = true;
   for (;;) {
     try {
-      const r = await fetch(`${remoteBase()}/events?t=${encodeURIComponent(REMOTE.code)}`);
+      if (!REMOTE.token) await remoteSignIn();
+      const r = await fetch(`${remoteBase()}/events?t=${encodeURIComponent(REMOTE.token)}`);
+      if (r.status === 401) {
+        REMOTE.token = null;
+        throw new Error('signed out');
+      }
       const reader = r.body.getReader(), dec = new TextDecoder();
       let buf = '';
       for (;;) {
@@ -59,6 +76,8 @@ async function openRemoteStream() {
 // On the PC: calls from a remote screen run here exactly like a click in this window.
 if (!REMOTE) tauriListen('remote-call', async (e) => {
   const { id, cmd, args } = e.payload || {};
+  // The PC already allows only the app's own screen commands; never plugin or remote-control commands either way.
+  if (typeof cmd !== 'string' || /[:|]/.test(cmd) || LOCAL_CMDS.has(cmd)) return tauriInvoke('remote_reply', { id, ok: false, value: 'not available' });
   try {
     tauriInvoke('remote_reply', { id, ok: true, value: await tauriInvoke(cmd, args || {}) ?? null });
   } catch (err) {
@@ -305,16 +324,16 @@ $('#btnRmConnect') && ($('#btnRmConnect').onclick = async () => {
   const host = $('#rmHost').value.trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, ''), code = $('#rmCode').value.trim().toLowerCase();
   if (!/^[0-9a-zA-Z.-]+$/.test(host) || !code) return toast('Enter the PC\'s address and the pairing code', true);
   try {
-    const r = await fetch(`http://${host}:47820/call`, { method: 'POST', headers: { Authorization: `Bearer ${code}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd: 'app_info', args: {} }) });
-    if (r.status === 401) return toast('Wrong pairing code', true);
+    const token = await tauriInvoke('remote_login', { host, code });
+    const r = await fetch(`http://${host}:47820/call`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd: 'app_info', args: {} }) });
     const j = await r.json();
     if (!j.ok) return toast(String(j.value), true);
-    localStorage.setItem('aiyt-remote', JSON.stringify({ host, code }));
+    localStorage.setItem('aiyt-remote', JSON.stringify({ host, code, token }));
     await tauriInvoke('remote_client', { on: true });
     toast(`Connected to ${j.value.host || host}`);
     setTimeout(() => location.reload(), 600);
-  } catch {
-    toast(`Can't reach ${host}. Same Wi-Fi? Is AIYT Studio open on the PC with "Let my other computer control this app" on?`, true);
+  } catch (err) {
+    toast(String(err).includes('pairing') || String(err).includes('reach') ? String(err) : `Can't connect to ${host}: ${err}`, true);
   }
 });
 
