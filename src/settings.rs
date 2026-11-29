@@ -83,6 +83,26 @@ pub struct Settings {
     /// This channel's automations (Daily automation, Auto make & publish) post by themselves. Off: they make the shorts
     /// and leave them in the Library for you to approve.
     pub auto_publish: bool,
+    /// Full autopilot for every channel (global, not per channel).
+    pub autopilot: Autopilot,
+}
+
+/// Full autopilot: every channel keeps a day's worth of shorts (`per_day`) waiting to go live; new ones are only made
+/// inside the work `hours` ("02:00-07:00, 20:00-00:00"; a range ending at or before its start runs past midnight).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Autopilot {
+    pub enabled: bool,
+    pub per_day: u32,
+    pub hours: String,
+    /// Minutes UTC is ahead of local time (JavaScript getTimezoneOffset()); South Africa until the app sets it.
+    pub tz_offset_min: i64,
+}
+
+impl Default for Autopilot {
+    fn default() -> Self {
+        Self { enabled: false, per_day: 10, hours: "02:00-07:00, 20:00-00:00".into(), tz_offset_min: -120 }
+    }
 }
 
 /// A story channel makes animated story series: "fast" = drawn with code (seconds per picture), "slow" = AI pictures.
@@ -154,6 +174,7 @@ impl Default for Settings {
             auto_comment: true,
             kokoro_pace: 1.0,
             story: StoryPrefs::default(),
+            autopilot: Autopilot::default(),
         }
     }
 }

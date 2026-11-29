@@ -175,6 +175,7 @@ fn save_settings(mut settings: Settings) -> Res<()> {
     let saved = Settings::load();
     settings.story = saved.story;
     settings.auto_publish = saved.auto_publish;
+    settings.autopilot = saved.autopilot; // its own card saves it
     settings.save().map_err(err)
 }
 
@@ -375,6 +376,258 @@ fn may_publish(s: &Settings, id: &str, log: &dyn Fn(&str)) -> bool {
     true
 }
 
+/// Up to `n` new shorts for the pinned (non-story) channel, best first: its winning formula, today's Growth Director
+/// picks (competitors' breakouts; at most `director_limit`), follow-ups to its own shorts that are blowing up, then
+/// what is trending in general, in its niche and on YouTube's most-popular chart. Returns the new job ids.
+fn find_shorts(s: &Settings, n: usize, director_limit: u64, log: &dyn Fn(&str)) -> anyhow::Result<Vec<String>> {
+    // 0) The channel chose to follow its winning formula: its suggestions go first, made exactly that way.
+    let planned = fresh_topics(&formula::auto_topics(n), log);
+    let mut ids = if planned.is_empty() { vec![] } else { formula::queue(s, &planned, log)? };
+    // 0b) Today's Growth Director picks: complete, pre-checked packages.
+    for idx in director::auto_picks(s, ((n - ids.len().min(n)) as u64).min(director_limit)) {
+        match director::claim_package(s, &idx) {
+            Ok(id) => ids.push(id),
+            Err(e) => log(&format!("  Director pick skipped: {e:#}")),
+        }
+    }
+    let n = n - ids.len().min(n);
+    // 1) A short of yours is blowing up: its follow-up goes first.
+    let smart: Vec<Value> = growth::picks().into_iter().filter(|p| p["status"] == "new").take(n).collect();
+    let mut topics: Vec<String> = smart.iter().filter_map(|p| p["topic"].as_str().map(String::from)).collect();
+    for p in &smart {
+        let _ = growth::set_status(p["video_id"].as_str().unwrap_or(""), "made");
+    }
+    // 2) Fill the rest from what is trending in general and in your niche.
+    if n > 0 && topics.len() < n {
+        let google = trends::google_trends("US").unwrap_or_default();
+        let chart = youtube::trending_chart(s, "US", "").unwrap_or_default();
+        let mut s2 = s.clone();
+        let niche = trends::niche_query(&mut s2).and_then(|q| youtube::trending(&s2, &q).map(|(v, _)| v)).unwrap_or_default();
+        // A failed trend search must not lose the shorts already set up above.
+        match trends::opportunities(s, &google, &chart, &niche) {
+            Ok(picks) => topics.extend(picks["picks"].as_array().into_iter().flatten().filter_map(|p| p["topic"].as_str().map(String::from))),
+            Err(e) if ids.is_empty() && topics.is_empty() => return Err(e),
+            Err(e) => log(&format!("  trend ideas skipped: {e:#}")),
+        }
+    }
+    let topics: Vec<String> = fresh_topics(&topics, log).into_iter().take(n).collect();
+    ids.extend(topics.iter().map(|t| pipeline::create_job(t, &[])).collect::<anyhow::Result<Vec<_>>>()?);
+    Ok(ids)
+}
+
+/// About once a day, look at which stories are popular again (in the niche last researched) so new series follow them.
+fn refresh_story_research(s: &Settings, log: &dyn Fn(&str)) {
+    let last = story::last_research();
+    if last.as_ref().and_then(|r| r["at"].as_u64()).is_none_or(|at| youtube::now_secs() > at + 86400) {
+        let niche = last.as_ref().and_then(|r| r["niche"].as_str()).unwrap_or("").to_string();
+        if let Err(e) = story::research(s, &niche, log) {
+            log(&format!("  popular stories check skipped: {e:#}"));
+        }
+    }
+}
+
+// ---------- full autopilot (every channel) ----------
+
+/// Furthest ahead the autopilot looks: a short you scheduled weeks out neither fills its buffer nor pushes it back.
+const AHEAD: u64 = 3 * 86400;
+
+/// The pinned channel's shorts waiting to go live in the next few days: scheduled, held back for YouTube's limits,
+/// or made by the autopilot and not on YouTube yet.
+fn autopilot_waiting(jobs: &[Value], todo: &[String]) -> usize {
+    let now = youtube::now_secs();
+    jobs.iter()
+        .filter(|j| {
+            j["pending_upload"] == true
+                || youtube::parse_rfc3339(j["publish_at"].as_str().unwrap_or("")).is_some_and(|t| t > now && t <= now + AHEAD)
+                || j["status"] == "draft" && todo.iter().any(|t| j["id"] == t.as_str())
+        })
+        .count()
+}
+
+fn autopilot_todo() -> Vec<String> {
+    let mut todo: Vec<String> = serde_json::from_value(auto::pilot()["todo"].clone()).unwrap_or_default();
+    todo.retain(|id| pipeline::load_state(id).is_ok_and(|j| j.video_id.is_empty() && !j.pending_upload));
+    todo
+}
+
+fn quota_out() -> bool {
+    youtube::quota()["exhausted"] == true
+}
+
+/// Why the autopilot is not making a short for the pinned channel right now (None = it can).
+fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<String> {
+    let ap = &s.autopilot;
+    let (day, minute) = auto::local_now(ap.tz_offset_min);
+    let waiting = autopilot_waiting(jobs, todo);
+    Some(if !ap.enabled {
+        "off".into()
+    } else if !youtube::is_connected() {
+        "not linked: connect it in Settings".into()
+    } else if !s.auto_publish {
+        "this channel's auto-publish is off".into()
+    } else if quota_out() {
+        "YouTube's daily API quota is used up (resets 10:00 South Africa time)".into()
+    } else if youtube::now_secs() < blocked_until() {
+        format!("YouTube's daily upload limit for this channel; resumes {} UTC", youtube::to_rfc3339(blocked_until()))
+    } else if auto::pilot()["paused_day"].as_i64() == Some(day) {
+        "paused until tomorrow after 3 failures today (see the log)".into()
+    } else if waiting >= ap.per_day as usize {
+        format!("{waiting} shorts waiting to go live: a day's worth")
+    } else if !auto::in_hours(&ap.hours, minute) {
+        "waiting for your work hours".into()
+    } else {
+        return None;
+    })
+}
+
+fn autopilot_held(s: &Settings) -> bool {
+    autopilot_hold(s, &pipeline::list_jobs(), &autopilot_todo()).is_some()
+}
+
+/// One autopilot turn for the pinned channel: make one short (finding a day's worth of ideas when it has none
+/// waiting) and schedule it at the channel's next posting time. Story channels make their next part; the autopilot
+/// first decides whether to continue a story that is catching on or start a new one.
+fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
+    if autopilot_held(&Settings::load()) {
+        return Ok(());
+    }
+    let Ok(_busy) = Busy::wait("Autopilot") else { return Ok(()) };
+    let s = Settings::load();
+    if autopilot_held(&s) {
+        return Ok(()); // the wait can be long: the hours may have ended or the switch gone off
+    }
+    let log = logger(app.clone());
+    upload_pending(&s, &log);
+    let mut todo = autopilot_todo();
+    // A story part not on YouTube yet goes first (a part is never skipped); then the oldest unfinished short.
+    let next = if s.story.enabled { story_unpublished() } else { None }.or_else(|| todo.first().cloned());
+    let id = match next {
+        Some(id) => id,
+        None => {
+            let need = (s.autopilot.per_day as usize).saturating_sub(autopilot_waiting(&pipeline::list_jobs(), &todo)).max(1);
+            let ids = if s.story.enabled {
+                log(&format!("⚙ Autopilot · {title}: writing the next story part…"));
+                refresh_story_research(&s, &log);
+                story::steer(&log);
+                story::next_parts(&s, 1, &log)?
+            } else {
+                log(&format!("⚙ Autopilot · {title}: finding {need} shorts from what is popular…"));
+                find_shorts(&s, need, director::MAX_PER_DAY, &log)?
+            };
+            let _ = app.emit("jobs-changed", ());
+            todo.extend(ids.iter().cloned());
+            let mut st = auto::pilot();
+            st["todo"] = json!(todo); // saved before anything can fail, so no new short is ever lost
+            auto::save_pilot(&st);
+            ids.into_iter().next().ok_or_else(|| anyhow::anyhow!("no new ideas found"))?
+        }
+    };
+    if !todo.contains(&id) {
+        todo.push(id.clone());
+        let mut st = auto::pilot();
+        st["todo"] = json!(todo);
+        auto::save_pilot(&st);
+    }
+    let topic = pipeline::load_state(&id).map(|j| j.topic).unwrap_or_default();
+    let story_part = story_part(&id).is_some();
+    let made = pipeline::load_state(&id).is_ok_and(|j| j.status == "draft")
+        || run_queue(app, &s, "script", std::slice::from_ref(&id), &log, |_, _| Ok(())) == 1;
+    // Ok(true) = done with this short, Ok(false) = keep it for a later turn without counting a failure.
+    let result: anyhow::Result<bool> = if llm::cancelled() {
+        Ok(false)
+    } else if !made {
+        Err(anyhow::anyhow!("“{topic}” could not be made"))
+    } else if !may_publish(&s, &id, &log) {
+        // A held-back short stays in the Library for you; a held-back story part stops its series until you look.
+        if story_part { Err(anyhow::anyhow!("story part “{topic}” is held back: check it in the Library")) } else { Ok(true) }
+    } else {
+        // The next posting time after this channel's latest one in the next few days.
+        let now = youtube::now_secs();
+        let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
+            .filter_map(youtube::parse_rfc3339).filter(|t| *t <= now + AHEAD).max();
+        let at = youtube::to_rfc3339(auto::next_post(s.autopilot.per_day, last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min));
+        match upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(at.clone()) }, &log) {
+            Ok(()) => {
+                let up = pipeline::load_state(&id).map(|j| !j.video_id.is_empty()).unwrap_or(false);
+                let mut st = auto::pilot();
+                st["last"] = if up { format!("“{topic}” scheduled for {at}") } else { format!("“{topic}” queued for YouTube's upload limit") }.into();
+                auto::save_pilot(&st);
+                Ok(true)
+            }
+            // YouTube's quota: not the short's fault. It is kept and goes up after the reset.
+            Err(e) if quota_out() => {
+                log(&format!("⏳ Autopilot · {title}: “{topic}” is made and waits for YouTube's quota reset ({e:#})"));
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    // Done, or failed twice (it stays in the Library; story parts are retried, never skipped).
+    let mut st = auto::pilot();
+    let tries = st["tries"][&id].as_u64().unwrap_or(0) + result.is_err() as u64;
+    let mut todo = autopilot_todo();
+    if matches!(result, Ok(true)) || tries >= 2 && !story_part {
+        todo.retain(|x| x != &id);
+    }
+    let mut kept = json!({});
+    for t in &todo {
+        kept[t] = if *t == id { tries.into() } else { st["tries"][t].clone() };
+    }
+    (st["todo"], st["tries"]) = (json!(todo), kept);
+    auto::save_pilot(&st);
+    let _ = app.emit("jobs-changed", ());
+    let _ = app.emit("autopilot-changed", ());
+    result.map(|_| ())
+}
+
+/// Every minute: one autopilot turn per channel, in turn, so every channel keeps up and your own tasks get turns too.
+fn autopilot_loop(app: AppHandle) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        if remote::client_mode() || !Settings::load().autopilot.enabled {
+            continue;
+        }
+        each_channel(|c| {
+            if let Err(e) = autopilot_turn(&app, &c.title) {
+                logger(app.clone())(&format!("✖ Autopilot · {}: {e:#}", c.title));
+                auto::pilot_failed(Settings::load().autopilot.tz_offset_min);
+                let _ = app.emit("autopilot-changed", ());
+            }
+        });
+    }
+}
+
+fn autopilot_report() -> Value {
+    let ap = Settings::load().autopilot;
+    let mut channels = vec![];
+    each_channel(|c| {
+        let s = Settings::load();
+        let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
+        channels.push(json!({"id": c.id, "title": c.title, "story": s.story.enabled, "waiting": autopilot_waiting(&jobs, &todo),
+            "making": todo.len(), "hold": autopilot_hold(&s, &jobs, &todo), "last": auto::pilot()["last"]}));
+    });
+    json!({"settings": ap, "open": auto::in_hours(&ap.hours, auto::local_now(ap.tz_offset_min).1), "channels": channels})
+}
+
+#[tauri::command]
+async fn autopilot_status() -> Res<Value> {
+    blocking(|| Ok(autopilot_report())).await
+}
+
+#[tauri::command]
+async fn autopilot_set(enabled: bool, per_day: u32, hours: String, tz_offset_min: i64) -> Res<Value> {
+    if auto::parse_hours(&hours).is_none_or(|r| r.is_empty()) {
+        return Err("Work hours must look like 02:00-07:00, 20:00-00:00".into());
+    }
+    blocking(move || {
+        let mut s = Settings::load();
+        s.autopilot = settings::Autopilot { enabled, per_day: per_day.clamp(1, 20), hours: hours.trim().into(), tz_offset_min };
+        s.save()?;
+        Ok(autopilot_report())
+    })
+    .await
+}
+
 /// One day of the daily automation: smart picks first, then AI trend picks (general + your niche + YouTube's
 /// most popular), make them all, publish each at its time (right away if its time already passed).
 fn run_auto_day(app: &AppHandle, day: i64) -> anyhow::Result<()> {
@@ -407,37 +660,8 @@ fn run_auto_day(app: &AppHandle, day: i64) -> anyhow::Result<()> {
         // Story channel: the next parts of the current series (a new series starts when one ends).
         story::next_parts(&s, n, &log)?
     } else {
-        // 0) The channel chose to follow its winning formula: its suggestions go first, made exactly that way.
-        let planned = fresh_topics(&formula::auto_topics(n), &log);
-        let mut ids = if planned.is_empty() { vec![] } else { formula::queue(&s, &planned, &log)? };
-        // 0b) Today's Growth Director picks: complete, pre-checked packages.
-        // Within the Director's own "makes by itself" setting (and only when it runs daily).
-        let director_limit = director::load()["auto_make"].as_u64().unwrap_or(1);
-        for idx in director::auto_picks(&s, ((n - ids.len().min(n)) as u64).min(director_limit)) {
-            match director::claim_package(&s, &idx) {
-                Ok(id) => ids.push(id),
-                Err(e) => log(&format!("  Director pick skipped: {e:#}")),
-            }
-        }
-        let n = n - ids.len().min(n);
-        // 1) A short of yours is blowing up: its follow-up goes first.
-        let smart: Vec<Value> = growth::picks().into_iter().filter(|p| p["status"] == "new").take(n).collect();
-        let mut topics: Vec<String> = smart.iter().filter_map(|p| p["topic"].as_str().map(String::from)).collect();
-        for p in &smart {
-            let _ = growth::set_status(p["video_id"].as_str().unwrap_or(""), "made");
-        }
-        // 2) Fill the rest from what is trending in general and in your niche.
-        if n > 0 && topics.len() < n {
-            let google = trends::google_trends("US").unwrap_or_default();
-            let chart = youtube::trending_chart(&s, "US", "").unwrap_or_default();
-            let mut s2 = s.clone();
-            let niche = trends::niche_query(&mut s2).and_then(|q| youtube::trending(&s2, &q).map(|(v, _)| v)).unwrap_or_default();
-            let picks = trends::opportunities(&s, &google, &chart, &niche)?;
-            topics.extend(picks["picks"].as_array().into_iter().flatten().filter_map(|p| p["topic"].as_str().map(String::from)));
-        }
-        let topics: Vec<String> = fresh_topics(&topics, &log).into_iter().take(n).collect();
-        ids.extend(topics.iter().map(|t| pipeline::create_job(t, &[])).collect::<anyhow::Result<Vec<_>>>()?);
-        ids
+        // Within the Director's own "makes by itself" setting.
+        find_shorts(&s, n, director::load()["auto_make"].as_u64().unwrap_or(1), &log)?
     };
     let _ = app.emit("jobs-changed", ());
     let slots = auto::slot_minutes(&plan, ids.len());
@@ -841,6 +1065,10 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
         let at = job["pending_at"].as_str().filter(|a| !a.is_empty()).map(String::from);
         let item = UploadItem { id: id.clone(), privacy: job["pending_privacy"].as_str().unwrap_or("public").to_string(), publish_at: at };
         if let Err(e) = upload_one(s, &item, log) {
+            if youtube::quota()["exhausted"] == true {
+                log(&format!("  ⏳ queued uploads wait for YouTube's quota reset ({e:#})"));
+                break; // stays queued: it goes up after the reset
+            }
             // Not the limit (that re-queues it): it would fail the same way every time, so stop retrying it.
             if let Ok(mut st) = pipeline::load_state(&id) {
                 (st.pending_upload, st.error) = (false, format!("{e:#}"));
@@ -855,7 +1083,7 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
 fn retry_pending_uploads(app: &AppHandle) {
     static RETRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let id = settings::active_channel();
-    if !youtube::is_connected() || youtube::now_secs() < blocked_until() || pending_uploads().is_empty() || RETRYING.lock().unwrap().contains(&id) {
+    if !youtube::is_connected() || youtube::now_secs() < blocked_until() || youtube::quota()["exhausted"] == true || pending_uploads().is_empty() || RETRYING.lock().unwrap().contains(&id) {
         return;
     }
     RETRYING.lock().unwrap().push(id.clone());
@@ -893,7 +1121,7 @@ fn story_autorun(app: &AppHandle) {
         let s = Settings::load(); // the switch can be turned off at any time, even while waiting for a turn
         // With auto-publish off, one made part waits for your approval before the next is made.
         let waiting = !s.auto_publish && story_unpublished().is_some_and(|id| pipeline::load_state(&id).is_ok_and(|st| st.status == "draft"));
-        s.story.enabled && s.story.autorun && youtube::is_connected() && youtube::now_secs() >= blocked_until() && !waiting
+        s.story.enabled && s.story.autorun && !s.autopilot.enabled && youtube::is_connected() && youtube::now_secs() >= blocked_until() && !waiting
     };
     let turn_off = |why: &str| {
         let mut s = Settings::load();
@@ -921,14 +1149,7 @@ fn story_autorun(app: &AppHandle) {
         let id = match story_unpublished() {
             Some(id) => id,
             None => {
-                // About once a day, look at what is popular again (in the niche last researched) so new series follow it.
-                let last = story::last_research();
-                if last.as_ref().and_then(|r| r["at"].as_u64()).is_none_or(|at| youtube::now_secs() > at + 86400) {
-                    let niche = last.as_ref().and_then(|r| r["niche"].as_str()).unwrap_or("").to_string();
-                    if let Err(e) = story::research(&s, &niche, &log) {
-                        log(&format!("  popular stories check skipped: {e:#}"));
-                    }
-                }
+                refresh_story_research(&s, &log);
                 match story::next_parts(&s, 1, &log) {
                     Ok(ids) if !ids.is_empty() => ids[0].clone(),
                     Ok(_) => {
@@ -1143,7 +1364,7 @@ fn director_pass(app: &AppHandle) {
     }
     // Story channels make their parts through Auto make & publish (the brief feeds it new series).
     let d = director::load();
-    if s.story.enabled || d["daily"] == false || youtube::quota_used() >= 0.9 || youtube::now_secs() < blocked_until() {
+    if s.story.enabled || s.autopilot.enabled || d["daily"] == false || youtube::quota_used() >= 0.9 || youtube::now_secs() < blocked_until() {
         return;
     }
     let limit = d["auto_make"].as_u64().unwrap_or(1);
@@ -2053,13 +2274,18 @@ fn main() {
                     continue; // a remote screen: the PC runs the automations
                 }
                 each_channel(|_| {
-                    if let Some(day) = auto::due(&Settings::load().auto) {
+                    let s = Settings::load();
+                    // Full autopilot replaces the per-channel daily batches while it is on.
+                    if let Some(day) = auto::due(&s.auto).filter(|_| !s.autopilot.enabled) {
                         if let Err(e) = run_auto_day(&handle, day) {
                             logger(handle.clone())(&format!("✖ daily automation: {e:#}"));
                         }
                     }
                 });
             });
+            // Full autopilot: every channel, inside the work hours.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || autopilot_loop(handle));
             // Growth Director: check-ins, the daily brief and today's picks, for every channel (every 10 minutes).
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -2130,7 +2356,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
