@@ -6,7 +6,26 @@ use anyhow::{bail, Context, Result};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YT_DLP_URL: &str = if cfg!(target_os = "macos") {
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+} else {
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+};
+
+/// "name.exe" on Windows, "name" elsewhere.
+pub fn exe_name(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+}
+
+/// Downloaded programs must be marked runnable on macOS/Linux.
+fn make_runnable(p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+    }
+    let _ = p;
+}
 const WHISPER_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 
 /// Lives inside the output folder so ffmpeg (run from a job folder) can reach the model as `../.aiyt-tools/…`
@@ -64,17 +83,18 @@ pub fn check_clip_url(url: &str) -> Result<&'static str> {
     })
 }
 
-fn yt_dlp(log: &dyn Fn(&str)) -> Result<String> {
+pub(crate) fn yt_dlp(log: &dyn Fn(&str)) -> Result<String> {
     if crate::on_path("yt-dlp") {
         return Ok("yt-dlp".into());
     }
-    if !cfg!(windows) {
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
         bail!("install yt-dlp first (https://github.com/yt-dlp/yt-dlp)");
     }
-    let exe = tools_dir().join("yt-dlp.exe");
+    let exe = tools_dir().join(exe_name("yt-dlp"));
     if !exe.exists() {
         log("Downloading yt-dlp (one time)…");
         download(YT_DLP_URL, &exe)?;
+        make_runnable(&exe);
     }
     Ok(exe.to_string_lossy().into())
 }
@@ -97,7 +117,8 @@ pub fn download_video(url: &str, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
 }
 
 // Pinned to the last 1.x release: sherpa-onnx 2.x dropped the built-in phonemizer Piper voices need.
-const SHERPA: &str = "sherpa-onnx-v1.13.8-win-x64-shared-MT-Release";
+// macOS: one self-contained program for both Apple Silicon and Intel Macs.
+const SHERPA: &str = if cfg!(target_os = "macos") { "sherpa-onnx-v1.13.8-osx-universal2-static" } else { "sherpa-onnx-v1.13.8-win-x64-shared-MT-Release" };
 /// NVIDIA build: bundles the CUDA 12 + cuDNN 9 runtime, so only a normal NVIDIA driver is needed (~600 MB).
 const SHERPA_GPU: &str = "sherpa-onnx-v1.13.8-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-win-x64-cuda";
 const SHERPA_RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8";
@@ -143,17 +164,20 @@ fn fetch_archive(name: &str, url: &str) -> Result<()> {
 }
 
 fn tar_exe() -> String {
+    // Windows 10+ and macOS both ship bsdtar, which also unpacks .zip and .7z.
     let tar = Path::new(r"C:\Windows\System32\tar.exe");
-    if tar.exists() { tar.to_string_lossy().to_string() } else { "tar".into() }
+    if cfg!(windows) && tar.exists() { tar.to_string_lossy().to_string() } else { "tar".into() }
 }
 
 /// The sherpa-onnx TTS program (CPU build, or the CUDA build for NVIDIA GPUs). Downloads once.
 pub fn tts_engine(log: &dyn Fn(&str), gpu: bool) -> Result<PathBuf> {
-    if !cfg!(windows) {
-        bail!("local voices are set up automatically on Windows only");
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
+        bail!("local voices are set up automatically on Windows and macOS only");
     }
+    // The NVIDIA build exists for Windows only; Macs always use the (fast, multi-core) CPU engine.
+    let gpu = gpu && cfg!(windows);
     let engine = if gpu { SHERPA_GPU } else { SHERPA };
-    let exe = tools_dir().join(engine).join("bin").join("sherpa-onnx-offline-tts.exe");
+    let exe = tools_dir().join(engine).join("bin").join(exe_name("sherpa-onnx-offline-tts"));
     if !exe.exists() && gpu {
         log("Downloading the GPU voice engine (~600 MB, one time)…");
         fetch_archive(SHERPA_GPU, &format!("{SHERPA_RELEASE}/{SHERPA_GPU}.tar.bz2"))?;
@@ -164,6 +188,7 @@ pub fn tts_engine(log: &dyn Fn(&str), gpu: bool) -> Result<PathBuf> {
     if !exe.exists() {
         bail!("the voice engine did not install correctly; delete {} and try again", tools_dir().display());
     }
+    make_runnable(&exe);
     // Engines from sherpa-onnx 2.x cannot run Piper and are no longer used; free their space (the GPU one is ~1.1 GB).
     for e in fs::read_dir(tools_dir()).into_iter().flatten().flatten() {
         if e.file_name().to_string_lossy().starts_with("sherpa-onnx-v2.") {
@@ -343,7 +368,12 @@ mod tests {
 }
 
 // ---------- Local FLUX images (stable-diffusion.cpp, Vulkan: runs on any modern GPU without CUDA) ----------
-const SD_ZIP: &str = "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1141-e637c7b/sd-master-e637c7b-bin-win-vulkan-x64.zip";
+const SD_ZIP: &str = if cfg!(target_os = "macos") {
+    // Apple Silicon (Metal). There is no Intel Mac build.
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1141-e637c7b/sd-master-e637c7b-bin-Darwin-macOS-26.7.2-arm64.zip"
+} else {
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1141-e637c7b/sd-master-e637c7b-bin-win-vulkan-x64.zip"
+};
 const FLUX_REPO: &str = "https://huggingface.co/second-state/FLUX.1-schnell-GGUF/resolve/main"; // Apache 2.0, ungated
 const FLUX_FILES: [(&str, &str); 4] = [
     ("flux1-schnell-Q4_0.gguf", "FLUX.1-schnell model (~6.7 GB)"),
@@ -364,7 +394,7 @@ pub fn flux_exe() -> Option<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.file_name().is_some_and(|n| n == "sd.exe" || n == "sd-cli.exe") {
+            } else if p.file_name().is_some_and(|n| n == "sd.exe" || n == "sd-cli.exe" || (!cfg!(windows) && (n == "sd" || n == "sd-cli"))) {
                 return Some(p);
             }
         }
@@ -378,17 +408,8 @@ pub fn flux_ready() -> bool {
 
 /// One-time download of the engine and FLUX.1-schnell (~10 GB, with progress). Safe to run again: skips what is there.
 pub fn setup_flux(log: &dyn Fn(&str)) -> Result<()> {
+    flux_engine(log)?;
     let dir = flux_dir();
-    fs::create_dir_all(dir.join("engine"))?;
-    if flux_exe().is_none() {
-        log("FLUX 1/5: downloading the image engine (~31 MB)…");
-        download_progress(SD_ZIP, &dir.join("engine").join("sd.zip"), log)?;
-        let out = command(&tar_exe()).current_dir(dir.join("engine")).args(["-xf", "sd.zip"]).output()?;
-        let _ = fs::remove_file(dir.join("engine").join("sd.zip"));
-        if !out.status.success() || flux_exe().is_none() {
-            bail!("could not unpack the image engine");
-        }
-    }
     for (i, (file, label)) in FLUX_FILES.iter().enumerate() {
         if dir.join(file).is_file() {
             continue;
@@ -398,6 +419,27 @@ pub fn setup_flux(log: &dyn Fn(&str)) -> Result<()> {
     }
     log("FLUX ready ✔ Images are now made on your GPU, free and unlimited.");
     Ok(())
+}
+
+/// The stable-diffusion.cpp program alone (~31 MB).
+pub fn flux_engine(log: &dyn Fn(&str)) -> Result<PathBuf> {
+    let dir = flux_dir();
+    fs::create_dir_all(dir.join("engine"))?;
+    if cfg!(target_os = "macos") && std::env::consts::ARCH != "aarch64" {
+        bail!("local FLUX needs an Apple Silicon Mac (M1 or newer); use Gemini images on this Mac");
+    }
+    if flux_exe().is_none() {
+        log("FLUX 1/5: downloading the image engine (~31 MB)…");
+        download_progress(SD_ZIP, &dir.join("engine").join("sd.zip"), log)?;
+        let out = command(&tar_exe()).current_dir(dir.join("engine")).args(["-xf", "sd.zip"]).output()?;
+        let _ = fs::remove_file(dir.join("engine").join("sd.zip"));
+        if !out.status.success() || flux_exe().is_none() {
+            bail!("could not unpack the image engine");
+        }
+    }
+    let exe = flux_exe().context("the image engine is missing")?;
+    make_runnable(&exe);
+    Ok(exe)
 }
 
 /// Paths for one FLUX run: (exe, [model args]).
@@ -430,11 +472,70 @@ static COMFY_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 fn comfy_root() -> PathBuf {
     tools_dir().join("comfyui")
 }
+/// Windows: the official portable build. macOS: ComfyUI's source in `mac/ComfyUI` with its own Python in `mac/.venv`
+/// (PyTorch uses the Mac's GPU through Metal).
 fn comfy_base() -> PathBuf {
-    comfy_root().join("ComfyUI_windows_portable")
+    if cfg!(target_os = "macos") { comfy_root().join("mac") } else { comfy_root().join("ComfyUI_windows_portable") }
 }
 fn comfy_python() -> PathBuf {
-    comfy_base().join("python_embeded").join("python.exe")
+    if cfg!(target_os = "macos") { comfy_base().join(".venv").join("bin").join("python") } else { comfy_base().join("python_embeded").join("python.exe") }
+}
+const COMFY_SRC: &str = "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.46.0.zip";
+
+/// uv (Astral, MIT): installs Python and ComfyUI's packages into the tools folder, nothing system-wide.
+fn uv_exe(log: &dyn Fn(&str)) -> Result<PathBuf> {
+    let arch = if std::env::consts::ARCH == "aarch64" { "aarch64" } else { "x86_64" };
+    let dir = tools_dir().join("uv");
+    let exe = dir.join(format!("uv-{arch}-apple-darwin")).join("uv");
+    if !exe.exists() {
+        log("Downloading uv, the Python installer (~20 MB, one time)…");
+        let tgz = dir.join("uv.tar.gz");
+        download(&format!("https://github.com/astral-sh/uv/releases/latest/download/uv-{arch}-apple-darwin.tar.gz"), &tgz)?;
+        let r = run(command(&tar_exe()).current_dir(&dir).args(["-xzf", "uv.tar.gz"]), "tar");
+        let _ = fs::remove_file(&tgz);
+        r?;
+        make_runnable(&exe);
+    }
+    Ok(exe)
+}
+
+/// macOS: ComfyUI's source plus a private Python 3.12 with PyTorch (Metal) and ComfyUI's requirements (~3 GB).
+fn setup_comfy_mac(log: &dyn Fn(&str)) -> Result<()> {
+    let base = comfy_base();
+    fs::create_dir_all(&base)?;
+    if !base.join("ComfyUI").join("main.py").exists() {
+        log("Downloading ComfyUI, the local picture engine (one time)…");
+        let zip = base.join("comfyui.zip");
+        download_progress(COMFY_SRC, &zip, log)?;
+        let r = run(command(&tar_exe()).current_dir(&base).args(["-xf", "comfyui.zip"]), "tar");
+        let _ = fs::remove_file(&zip);
+        r?;
+        let unpacked = fs::read_dir(&base)?.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ComfyUI-")))
+            .context("ComfyUI did not unpack as expected")?;
+        let _ = fs::remove_dir_all(base.join("ComfyUI"));
+        fs::rename(unpacked, base.join("ComfyUI"))?;
+    }
+    if !comfy_python().exists() {
+        let uv = uv_exe(log)?;
+        log("Installing Python and PyTorch for ComfyUI (~3 GB, several minutes, one time)…");
+        let venv = base.join(".venv").to_string_lossy().to_string();
+        let uv_env = |c: &mut std::process::Command| { c.env("UV_PYTHON_INSTALL_DIR", tools_dir().join("python")).env("UV_CACHE_DIR", tools_dir().join("uv-cache")); };
+        let mut c = command(&uv.to_string_lossy());
+        uv_env(&mut c);
+        run(c.args(["venv", "--python", "3.12", &venv]), "uv")?;
+        let py = comfy_python().to_string_lossy().to_string();
+        let mut c = command(&uv.to_string_lossy());
+        uv_env(&mut c);
+        run(c.args(["pip", "install", "--python", &py, "torch", "torchvision", "torchaudio"]), "uv (PyTorch)")?;
+        let req = base.join("ComfyUI").join("requirements.txt").to_string_lossy().to_string();
+        let mut c = command(&uv.to_string_lossy());
+        uv_env(&mut c);
+        if let Err(e) = run(c.args(["pip", "install", "--python", &py, "-r", &req]), "uv (ComfyUI packages)") {
+            let _ = fs::remove_dir_all(base.join(".venv")); // a half-installed Python would be mistaken for a ready one
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 fn sdxl_file() -> PathBuf {
     comfy_root().join("models").join("checkpoints").join(SDXL_FILE)
@@ -447,11 +548,13 @@ pub fn comfy_ready() -> bool {
 
 /// One-time download: ComfyUI (~2 GB) + SDXL-Lightning (~6.5 GB). Safe to run again: skips what is there.
 pub fn setup_comfy(log: &dyn Fn(&str)) -> Result<()> {
-    if !cfg!(windows) {
-        bail!("local story pictures are set up automatically on Windows only");
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
+        bail!("local story pictures are set up automatically on Windows and macOS only");
     }
     fs::create_dir_all(comfy_root())?;
-    if !comfy_python().exists() {
+    if cfg!(target_os = "macos") {
+        setup_comfy_mac(log)?;
+    } else if !comfy_python().exists() {
         log("Downloading ComfyUI, the local picture engine (~2 GB, one time)…");
         let archive = comfy_root().join("comfyui.7z");
         download_progress(COMFY_7Z, &archive, log)?;
@@ -465,7 +568,7 @@ pub fn setup_comfy(log: &dyn Fn(&str)) -> Result<()> {
         download_progress(SDXL_URL, &sdxl_file(), log)?;
     }
     comfy_paths()?;
-    log("Story pictures ready ✔ About 9 seconds a picture on your GPU, free.");
+    log(if cfg!(target_os = "macos") { "Story pictures ready ✔ Made on your Mac's GPU, free (slower than a big NVIDIA card)." } else { "Story pictures ready ✔ About 9 seconds a picture on your GPU, free." });
     Ok(())
 }
 
@@ -540,11 +643,7 @@ fn comfy_start(log: &dyn Fn(&str)) -> Result<()> {
 /// Stops the ComfyUI server this app started (no-op otherwise).
 pub fn comfy_stop() {
     if let Some(mut c) = COMFY.lock().unwrap().take() {
-        if cfg!(windows) {
-            let _ = command("taskkill").args(["/T", "/F", "/PID", &c.id().to_string()]).status();
-        }
-        let _ = c.kill();
-        let _ = c.wait();
+        crate::llm::kill_tree(&mut c);
     }
 }
 
@@ -614,13 +713,22 @@ pub fn givemotion_ready() -> bool {
 /// Installs the pinned GiveMotion into the tools folder and the headless browser it records frames with.
 pub fn setup_givemotion(log: &dyn Fn(&str)) -> Result<()> {
     if !crate::on_path("node") {
-        bail!("story animation needs Node.js: install it (winget install OpenJS.NodeJS.LTS), then restart AIYT Studio");
+        bail!("{}", if cfg!(target_os = "macos") {
+            "story animation needs Node.js: install it (brew install node, or the installer from nodejs.org), then restart AIYT Studio"
+        } else {
+            "story animation needs Node.js: install it (winget install OpenJS.NodeJS.LTS), then restart AIYT Studio"
+        });
     }
     if !gm_cli().exists() {
         log("Installing GiveMotion, the story animator…");
         fs::create_dir_all(gm_dir())?;
         let prefix = gm_dir().to_string_lossy().to_string();
-        run(command("cmd").args(["/C", "npm", "install", "--prefix", &prefix, GIVEMOTION, "--no-audit", "--no-fund", "--loglevel=error"]), "npm")?;
+        let args = ["install", "--prefix", &prefix, GIVEMOTION, "--no-audit", "--no-fund", "--loglevel=error"];
+        if cfg!(windows) {
+            run(command("cmd").arg("/C").arg("npm").args(args), "npm")?;
+        } else {
+            run(command("npm").args(args), "npm")?;
+        }
     }
     log("Checking the animator's browser (downloads once if missing)…");
     run(command("node").arg(gm_cli()).arg("install"), "GiveMotion")?;
@@ -641,4 +749,78 @@ pub fn givemotion_render(dir: &Path, page: &str, out: &str) -> Result<()> {
 pub fn givemotion_still(dir: &Path, page: &str, t: f64, out: &str) -> Result<()> {
     run(command("node").current_dir(dir).arg(gm_cli()).args(["still", page, "-t", &format!("{t:.2}"), "-o", out]), "GiveMotion")?;
     Ok(())
+}
+
+/// Real-Mac checks for CI (GitHub's macOS machines): `cargo test mac_smoke -- --ignored --nocapture`.
+/// Downloads the Mac tools for real and runs them: voice engine + Kokoro, the Mac voice, video encoding, yt-dlp,
+/// the FLUX engine, and ComfyUI's install and start-up.
+#[cfg(test)]
+mod mac_smoke {
+    use super::*;
+    use crate::settings::Settings;
+
+    fn setup() -> PathBuf {
+        let out = std::env::temp_dir().join("aiyt-mac-smoke");
+        fs::create_dir_all(&out).unwrap();
+        let _ = crate::settings::OUT_DIR.set(out.clone());
+        let _ = crate::settings::CONFIG_DIR.set(out.join("cfg"));
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn mac_smoke() {
+        let out = setup();
+        let log = |m: &str| println!("{m}");
+        let speak = |voice: &str| {
+            let job = out.join(format!("job-{voice}"));
+            fs::create_dir_all(&job).unwrap();
+            fs::write(job.join("narration.txt"), "Your bank is calling. Would you stay on the line? Spot the red flag before the reveal.").unwrap();
+            let s = Settings { voice: voice.into(), kokoro_voice: "af_heart".into(), kokoro_device: "auto".into(), ..Default::default() };
+            crate::media::voice(&s, &job, &log).unwrap();
+            let d = crate::media::duration(&job.join("voice.wav")).unwrap();
+            println!("VOICE {voice}: {d:.1} s");
+            assert!(d > 2.0, "{voice} made no speech");
+        };
+        speak("kokoro");
+        if cfg!(target_os = "macos") {
+            speak("local");
+        }
+        // Encoding: VideoToolbox when available, else x264.
+        let vid = out.join("enc");
+        fs::create_dir_all(&vid).unwrap();
+        let s = Settings::default();
+        crate::media::encode(&s, &vid, ["-f", "lavfi", "-i", "testsrc=size=1080x1920:rate=30:duration=2"].iter().map(|x| x.to_string()).collect(), &["-pix_fmt", "yuv420p", "out.mp4"]).unwrap();
+        assert!(vid.join("out.mp4").exists());
+        let enc = run(command("ffmpeg").args(["-hide_banner", "-encoders"]), "ffmpeg").unwrap();
+        println!("VIDEOTOOLBOX in ffmpeg: {}", String::from_utf8_lossy(&enc).contains("h264_videotoolbox"));
+        let filters = run(command("ffmpeg").args(["-hide_banner", "-filters"]), "ffmpeg").unwrap();
+        println!("WHISPER filter in ffmpeg: {}", String::from_utf8_lossy(&filters).contains("whisper"));
+        // yt-dlp
+        let y = yt_dlp(&log).unwrap();
+        let v = run(command(&y).arg("--version"), "yt-dlp").unwrap();
+        println!("YT-DLP {}", String::from_utf8_lossy(&v).trim());
+        // FLUX engine (Apple Silicon only)
+        if std::env::consts::ARCH == "aarch64" {
+            let exe = flux_engine(&log).unwrap();
+            let h = command(&exe.to_string_lossy()).arg("--help").output().unwrap();
+            println!("FLUX engine {} -> exit {:?}, {} bytes of help", exe.display(), h.status.code(), h.stdout.len() + h.stderr.len());
+            assert!(h.stdout.len() + h.stderr.len() > 100, "the FLUX engine did not run");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn mac_comfy_smoke() {
+        setup();
+        let log = |m: &str| println!("{m}");
+        setup_comfy_mac(&log).unwrap();
+        // Boots ComfyUI far enough to load PyTorch and its nodes, then exits.
+        let o = command(&comfy_python().to_string_lossy()).current_dir(comfy_base()).args(["-s", "ComfyUI/main.py", "--quick-test-for-ci", "--cpu"]).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        println!("COMFY exit {:?}\n{}", o.status.code(), text.chars().rev().take(1500).collect::<String>().chars().rev().collect::<String>());
+        assert!(o.status.success(), "ComfyUI did not start");
+        let mps = command(&comfy_python().to_string_lossy()).args(["-c", "import torch; print(torch.backends.mps.is_built())"]).output().unwrap();
+        println!("TORCH MPS built: {}", String::from_utf8_lossy(&mps.stdout).trim());
+    }
 }

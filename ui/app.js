@@ -206,6 +206,21 @@ document.addEventListener('click', (e) => {
   }
 });
 
+/* ---------- platform (Windows / macOS) ---------- */
+const isMac = () => info.os === 'macos';
+/** Mac wording and options: Apple's video encoder, the Mac voice, no NVIDIA GPU pack. */
+function applyPlatform() {
+  if (!isMac()) return;
+  const opt = (sel, v) => $(`${sel} option[value="${v}"]`);
+  $$('[data-setting="voice"] option[value="local"]').forEach((o) => (o.textContent = 'macOS voice (basic)'));
+  if (opt('[data-setting="gpu_encode"]', 'auto')) opt('[data-setting="gpu_encode"]', 'auto').textContent = 'GPU (Apple VideoToolbox) if available';
+  if (opt('[data-setting="kokoro_device"]', 'gpu')) opt('[data-setting="kokoro_device"]', 'gpu').remove();
+  const gpuRow = $('#btnGpuSetup') && $('#btnGpuSetup').closest('div');
+  if (gpuRow) gpuRow.classList.add('hidden');
+  if (opt('#confettiPref', 'system')) opt('#confettiPref', 'system').textContent = 'Follow the system "reduce motion"';
+  $$('option').forEach((o) => (o.textContent = o.textContent.replace('on this PC', 'on this Mac')));
+}
+
 /* ---------- settings (autosave) ---------- */
 let saveTimer;
 function saveSoon() {
@@ -271,7 +286,8 @@ async function refreshChannel() {
   $('#btnConnect').textContent = info.connected ? 'Reconnect' : 'Connect YouTube';
   $('#outDir').textContent = `Shorts are saved in ${info.out_dir}`;
   renderWriters();
-  if (!info.tools.ffmpeg) toast('FFmpeg was not found. Install it with: winget install Gyan.FFmpeg', true);
+  applyPlatform();
+  if (!info.tools.ffmpeg) toast(`FFmpeg was not found. Install it with: ${isMac() ? 'brew install ffmpeg' : 'winget install Gyan.FFmpeg'}`, true);
 }
 
 $('#btnConnect').onclick = async () => {
@@ -1884,7 +1900,7 @@ function renderStoryTools() {
     ? 'Fast: characters and places are drawn with code. About 1-2 minutes a part, no picture AI needed.'
     : `Slow: one AI picture per scene (${$('#stImages').value === 'local' ? 'about 9 seconds each on your GPU' : 'Gemini, paid key'}). About 3-4 minutes a part.`;
   let html = '';
-  if (!t.node) html = 'Story videos are animated with GiveMotion, which needs <b>Node.js</b>. Install it (<code>winget install OpenJS.NodeJS.LTS</code>), then restart AIYT Studio.';
+  if (!t.node) html = `Story videos are animated with GiveMotion, which needs <b>Node.js</b>. Install it (<code>${isMac() ? 'brew install node' : 'winget install OpenJS.NodeJS.LTS'}</code>), then restart AIYT Studio.`;
   else if (!t.animator || (slowLocal && !t.pictures)) {
     const parts = [!t.animator && 'the story animator (~150 MB)', slowLocal && !t.pictures && 'local pictures for the Slow style (~8.5 GB)'].filter(Boolean);
     html = `One-time setup: ${parts.join(' and ')}. <button class="primary" id="btnStSetup">Set up now</button>`;

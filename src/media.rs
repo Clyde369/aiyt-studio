@@ -39,6 +39,11 @@ pub fn voice(s: &Settings, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
             // Gemini TTS returns raw 16-bit little-endian PCM, 24 kHz mono.
             finish_voice(dir, &["-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "voice.pcm"], "voice.pcm")?;
         }
+        "local" if cfg!(target_os = "macos") => {
+            // The Mac's built-in voice; reads narration.txt from disk so no script text touches the command line.
+            run(command("say").current_dir(dir).args(["-r", "190", "-o", "voice_raw.aiff", "-f", "narration.txt"]), "macOS speech")?;
+            finish_voice(dir, &["-i", "voice_raw.aiff"], "voice_raw.aiff")?;
+        }
         "local" => {
             if !cfg!(windows) {
                 bail!("the offline voice uses Windows speech; pick the Gemini voice on this OS");
@@ -320,6 +325,9 @@ pub(crate) fn pick_music(s: &Settings, mood: &str, style: &str) -> Option<(PathB
     Some((std::path::absolute(track).ok()?, info[name(track)]["credit"].as_str().unwrap_or("").to_string()))
 }
 
+/// Second font for small text: Segoe UI ships with Windows, Helvetica Neue with macOS.
+const SMALL_FONT: &str = if cfg!(target_os = "macos") { "Helvetica Neue" } else { "Segoe UI Semibold" };
+
 /// House look for every short (AI or clip): a hook banner pinned to the top and big 1-3 word captions that pop in,
 /// alternating white and the accent colour. Colours come from Settings → Look.
 /// ponytail: caption timing is spread over the audio by character count (fine for steady TTS);
@@ -478,7 +486,7 @@ pub fn brand_images(dir: &Path, name: &str, tagline: &str, initials: &str, c0: &
             "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nWrapStyle: 2\n\n[V4+ Styles]\n\
              Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
              Style: Big,Arial Black,{size},&H00FFFFFF,&H000000FF,&H00101010,&H96000000,-1,-1,0,0,100,100,0,0,1,8,9,5,0,0,0,1\n\
-             Style: Small,Segoe UI Semibold,{},&H00FFFFFF,&H000000FF,&H00101010,&H96000000,-1,0,0,0,100,100,3,0,1,3,4,5,0,0,0,1\n\n\
+             Style: Small,{SMALL_FONT},{},&H00FFFFFF,&H000000FF,&H00101010,&H96000000,-1,0,0,0,100,100,3,0,1,3,4,5,0,0,0,1\n\n\
              [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n{}\n",
             (size as f64 * 0.36).max(40.0).round(),
             events.join("\n")
@@ -559,6 +567,14 @@ pub fn encode(s: &Settings, dir: &Path, pre: Vec<String>, post: &[&str]) -> Resu
             Ok(()) => return Ok(()),
             Err(_) if crate::llm::cancelled() => crate::llm::check_cancel()?,
             Err(_) => {} // fall through to the CPU
+        }
+    }
+    // Macs: Apple's hardware encoder (VideoToolbox) when this ffmpeg has it.
+    if cfg!(target_os = "macos") && s.gpu_encode != "off" {
+        match attempt(&["-c:v", "h264_videotoolbox", "-b:v", "10M", "-maxrate", "14M", "-bufsize", "20M"]) {
+            Ok(()) => return Ok(()),
+            Err(_) if crate::llm::cancelled() => crate::llm::check_cancel()?,
+            Err(_) => {}
         }
     }
     attempt(&cpu)

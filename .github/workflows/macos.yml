@@ -1,0 +1,68 @@
+# AIYT Studio for macOS: tested and built on GitHub's Mac machines (a Mac app can only be built on a Mac).
+# - Every push to the mac-support branch, and on demand: tests + real-Mac tool checks + a Universal .dmg (artifact).
+# - Every published release: the same, and the .dmg is attached to the release.
+name: macOS
+
+on:
+  push:
+    branches: [mac-support]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: write # attach the .dmg to the release
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest # Apple Silicon
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: FFmpeg (as users install it)
+        run: brew install ffmpeg
+      - name: Unit tests
+        run: cargo test
+      - name: Real Mac tools (voice engine, Kokoro, Mac voice, encoding, yt-dlp, FLUX engine)
+        run: cargo test -- --ignored --exact tools::mac_smoke::mac_smoke --nocapture
+      - name: ComfyUI on Mac (Python, PyTorch with Metal, start-up)
+        run: cargo test -- --ignored --exact tools::mac_smoke::mac_comfy_smoke --nocapture
+
+  build:
+    needs: test
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the Universal app (Apple Silicon + Intel)
+        run: npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin --bundles app,dmg
+      - name: Name the download
+        id: dmg
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          src=$(ls target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -1)
+          dst="AIYT-Studio-${version}-mac-universal.dmg"
+          cp "$src" "$dst"
+          echo "file=$dst" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aiyt-studio-mac
+          path: ${{ steps.dmg.outputs.file }}
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.dmg.outputs.file }}" --clobber

@@ -206,7 +206,8 @@ pub fn extract_json(s: &str) -> Option<Value> {
     serde_json::from_str(s.get(start..=end)?).ok()
 }
 
-/// A Command that never flashes a console window (we are a GUI app).
+/// A Command that never flashes a console window (we are a GUI app). On macOS/Linux each program starts its own
+/// process group, so Cancel can stop it together with everything it started.
 pub fn command(program: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(program);
@@ -215,7 +216,25 @@ pub fn command(program: &str) -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
     c
+}
+
+/// Stops a program and everything it started (CLI shims start node as a grandchild; ComfyUI starts workers).
+pub fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    if cfg!(windows) {
+        let _ = command("taskkill").args(["/T", "/F", "/PID", &pid]).status();
+    } else {
+        // The child leads its own process group (see `command`), so the negative id reaches the whole group.
+        let _ = Command::new("kill").args(["-9", &format!("-{pid}")]).status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Set by the Cancel button. Every external program and every pipeline step checks it.
@@ -252,11 +271,7 @@ fn wait(mut child: std::process::Child, what: &str, timeout: std::time::Duration
         let timed_out = started.elapsed() > timeout;
         if cancelled() || timed_out {
             // .cmd shims start node as a grandchild, so kill the whole tree.
-            if cfg!(windows) {
-                let _ = command("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).status();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             if timed_out {
                 bail!("{what} did not finish within {} minutes", timeout.as_secs() / 60);
             }

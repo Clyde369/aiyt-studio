@@ -183,6 +183,8 @@ fn app_info() -> Value {
         "out_dir": out_dir(),
         "connected": youtube::is_connected(),
         "busy": BUSY.load(Ordering::SeqCst),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "tools": {
             "ffmpeg": on_path("ffmpeg"), "claude": on_path("claude"), "codex": on_path("codex"),
             "opencode": on_path("opencode"), "ollama": on_path("ollama")
@@ -1882,7 +1884,38 @@ fn story_delete(id: String) -> Res<()> {
     story::delete(&id).map_err(err)
 }
 
+/// Apps opened from Finder get a bare PATH (no Homebrew, no npm globals), so ffmpeg, node, codex and claude would
+/// look missing. Add the usual install folders, as a terminal would have them.
+fn mac_path() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"].iter().map(Into::into).collect();
+    for d in [".local/bin", ".npm-global/bin", ".cargo/bin", ".bun/bin", ".volta/bin", ".opencode/bin"] {
+        dirs.push(std::path::Path::new(&home).join(d));
+    }
+    // nvm: the newest installed Node.
+    if let Ok(rd) = std::fs::read_dir(std::path::Path::new(&home).join(".nvm/versions/node")) {
+        let mut v: Vec<_> = rd.flatten().map(|e| e.path().join("bin")).collect();
+        v.sort();
+        dirs.extend(v.pop());
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut all: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    for d in dirs.into_iter().rev() {
+        if d.is_dir() && !all.contains(&d) {
+            all.insert(0, d);
+        }
+    }
+    if let Ok(p) = std::env::join_paths(all) {
+        // Set once at startup, before any other thread exists.
+        unsafe { std::env::set_var("PATH", p) };
+    }
+}
+
 fn main() {
+    mac_path();
     tauri::Builder::default()
         .setup(|app| {
             let _ = APP.set(app.handle().clone());

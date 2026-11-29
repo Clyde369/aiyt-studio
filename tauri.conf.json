@@ -17,7 +17,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "icon": ["icons/icon.png", "icons/icon.ico"],
-    "shortDescription": "AI YouTube Shorts studio"
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
+    "shortDescription": "AI YouTube Shorts studio",
+    "category": "Video",
+    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" }
   }
 }
