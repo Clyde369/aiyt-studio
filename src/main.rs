@@ -1989,6 +1989,15 @@ fn main() {
                                 let _ = w.show();
                                 let _ = w.set_focus();
                             }
+                        } else if &ask == b"quit\n" {
+                            // A clean exit for updates (only from this computer; refused while shorts are being
+                            // made or uploaded). Windows' "close window" message could leave the app half-closed.
+                            if BUSY.load(Ordering::SeqCst) || !QUEUE.lock().unwrap().is_empty() {
+                                let _ = s.write_all(b"busy\n");
+                            } else {
+                                let _ = s.write_all(b"bye!\n");
+                                handle.exit(0);
+                            }
                         }
                     }
                 });
