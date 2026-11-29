@@ -1259,7 +1259,8 @@ pub fn tick(s: &Settings, log: &dyn Fn(&str)) -> bool {
         }
     }
     let d = load();
-    if d["daily"] == false {
+    // Outside the autopilot's making hours the PC stays light: research and briefs wait for those hours.
+    if d["daily"] == false || crate::auto::quiet(&s.autopilot) {
         return false;
     }
     if minute >= 6 * 60 && used < 0.8 && claim_step("scan", day) && !active(&d).is_empty() {

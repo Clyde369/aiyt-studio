@@ -35,7 +35,7 @@ pub const ALLOWED: &[&str] = &[
     "upload_status", "story_status", "story_prefs", "setup_story_tools", "story_research", "story_new", "story_make", "story_delete", "story_extend",
     "formula_get", "formula_analyse", "formula_make", "formula_auto", "forecast", "live_stats", "queue_state", "queue_remove", "channels_overview",
     "director_status", "director_brief", "director_discover", "director_add", "director_competitor", "director_ask", "director_set",
-    "set_auto_publish", "director_make", "autopilot_status", "autopilot_set",
+    "set_auto_publish", "director_make", "autopilot_status", "autopilot_set", "autopilot_channel",
 ];
 /// Only this app's own screens may call (never a web page in a browser): Windows and macOS app origins.
 const ORIGINS: [&str; 3] = ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];

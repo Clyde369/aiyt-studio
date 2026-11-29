@@ -89,23 +89,27 @@ pub struct Settings {
     pub auto_publish: bool,
     /// Full autopilot for every channel (global, not per channel).
     pub autopilot: Autopilot,
+    /// This channel's autopilot shorts a day (None = the autopilot's default, 0 = this channel is left out).
+    pub pilot_per_day: Option<u32>,
 }
 
-/// Full autopilot: every channel keeps a day's worth of shorts (`per_day`) waiting to go live; new ones are only made
-/// inside the work `hours` ("02:00-07:00, 20:00-00:00"; a range ending at or before its start runs past midnight).
+/// Full autopilot: every channel keeps a day's worth of shorts (`per_day`) waiting to go live, posted between
+/// `post_hours`; new ones are only made inside the making `hours` ("02:00-07:00, 20:00-00:00"; a range ending at or
+/// before its start runs past midnight). Outside the making hours the app stays light.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Autopilot {
     pub enabled: bool,
     pub per_day: u32,
     pub hours: String,
+    pub post_hours: String,
     /// Minutes UTC is ahead of local time (JavaScript getTimezoneOffset()); South Africa until the app sets it.
     pub tz_offset_min: i64,
 }
 
 impl Default for Autopilot {
     fn default() -> Self {
-        Self { enabled: false, per_day: 10, hours: "02:00-07:00, 20:00-00:00".into(), tz_offset_min: -120 }
+        Self { enabled: false, per_day: 10, hours: "02:00-07:00, 20:00-00:00".into(), post_hours: "07:00-22:00".into(), tz_offset_min: -120 }
     }
 }
 
@@ -180,6 +184,7 @@ impl Default for Settings {
             kokoro_pace: 1.0,
             story: StoryPrefs::default(),
             autopilot: Autopilot::default(),
+            pilot_per_day: None,
         }
     }
 }
@@ -213,6 +218,7 @@ pub struct ChannelProfile {
     pub voice: String,
     pub kokoro_voice: String,
     pub piper_voice: String,
+    pub pilot_per_day: Option<u32>,
 }
 
 impl Default for ChannelProfile {
@@ -229,6 +235,7 @@ impl From<&Settings> for ChannelProfile {
             story: s.story.clone(),
             auto_publish: s.auto_publish,
             voice: s.voice.clone(), kokoro_voice: s.kokoro_voice.clone(), piper_voice: s.piper_voice.clone(),
+            pilot_per_day: s.pilot_per_day,
         }
     }
 }
@@ -307,6 +314,7 @@ impl Settings {
         self.story = p.story;
         self.auto_publish = p.auto_publish;
         (self.voice, self.kokoro_voice, self.piper_voice) = (p.voice, p.kokoro_voice, p.piper_voice);
+        self.pilot_per_day = p.pilot_per_day;
     }
 }
 

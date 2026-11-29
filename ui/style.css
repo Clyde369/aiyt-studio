@@ -54,6 +54,8 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; }
 .grow { flex: 1; min-width: 200px; } .w90 { width: 90px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 16px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 16px; }
+.perday { width: 64px; }
 .note { color: var(--muted); font-size: 12px; margin: 12px 0 0; } .note.err { color: var(--err); }
 .seg { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 11px; padding: 3px; gap: 2px; }
 .seg button { border: 0; background: transparent; color: var(--muted); padding: 7px 14px; border-radius: 8px; }

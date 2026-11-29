@@ -1835,13 +1835,27 @@ function renderPilot(r) {
   $('#fpOn').checked = p.enabled;
   if (document.activeElement !== $('#fpPer')) $('#fpPer').value = p.per_day;
   if (document.activeElement !== $('#fpHours')) $('#fpHours').value = p.hours;
+  if (document.activeElement !== $('#fpPost')) $('#fpPost').value = p.post_hours || '07:00-22:00';
   $('#autoCard').style.opacity = p.enabled ? 0.55 : '';
-  $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? '🟢 Inside your work hours: making shorts.' : `🌙 Outside your work hours (${esc(p.hours)}): nothing is made now.`}</p>
-    <div class="tablewrap"><table class="an-table"><tr><th>Channel</th><th class="num" title="Scheduled on YouTube and not live yet, or made and about to go up">Waiting to go live</th><th>Now</th><th>Last scheduled</th></tr>
+  if ($('#fpBody').contains(document.activeElement)) return; // never redraw under a box you are typing in
+  $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? '🟢 Making hours: making shorts.' : `🌙 Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
+    <div class="tablewrap"><table class="an-table"><tr><th>Channel</th><th title="Empty = the number above. 0 = leave this channel out">Shorts a day</th><th class="num" title="Scheduled on YouTube in the next 3 days and not live yet, or made and about to go up">Waiting to go live</th><th>Now</th><th>Last scheduled</th></tr>
     ${arr(r.channels).map((c) => `<tr><td><b>${esc(c.title || c.id)}</b>${c.story ? ' <span class="muted small">stories</span>' : ''}</td>
-      <td class="num">${num(c.waiting)} / ${num(p.per_day)}</td><td>${esc(c.hold || (c.making ? `making (${c.making} lined up)` : 'finding ideas'))}</td>
+      <td><input class="perday" type="number" min="0" max="20" data-pilot-ch="${esc(c.id)}" value="${c.per_day == null ? '' : num(c.per_day)}" placeholder="${num(p.per_day)}" aria-label="Shorts a day for ${esc(c.title || c.id)}" /></td>
+      <td class="num">${num(c.waiting)} / ${num(c.target ?? p.per_day)}</td><td>${esc(c.hold || (c.making ? `making (${c.making} lined up)` : 'finding ideas'))}</td>
       <td class="muted small">${esc(c.last || '')}</td></tr>`).join('')}</table></div>`;
 }
+$('#fpBody').addEventListener('change', async (e) => {
+  const el = e.target.closest('[data-pilot-ch]');
+  if (!el) return;
+  const v = el.value.trim();
+  const r = await call('autopilot_channel', { id: el.dataset.pilotCh, perDay: v === '' ? null : Math.max(0, Math.min(20, Math.round(+v) || 0)) }).catch(() => null);
+  el.blur();
+  if (r) {
+    renderPilot(r);
+    toast('Saved for this channel');
+  }
+});
 async function loadPilot() {
   const r = await call('autopilot_status', {}, { quiet: true }).catch(() => null);
   if (!r) return;
@@ -1856,14 +1870,15 @@ async function savePilot() {
   }
   const r = await call('autopilot_set', {
     enabled: $('#fpOn').checked, perDay: Math.max(1, Math.min(20, +$('#fpPer').value || 10)),
-    hours: $('#fpHours').value.trim() || '02:00-07:00, 20:00-00:00', tzOffsetMin: new Date().getTimezoneOffset(),
+    hours: $('#fpHours').value.trim() || '02:00-07:00, 20:00-00:00', postHours: $('#fpPost').value.trim() || '07:00-22:00',
+    tzOffsetMin: new Date().getTimezoneOffset(),
   }).catch(() => null);
   if (r) {
     renderPilot(r);
     toast(r.settings.enabled ? 'Full autopilot is on' : 'Full autopilot saved');
   } else loadPilot();
 }
-['#fpOn', '#fpPer', '#fpHours'].forEach((s) => ($(s).onchange = savePilot));
+['#fpOn', '#fpPer', '#fpHours', '#fpPost'].forEach((s) => ($(s).onchange = savePilot));
 const pilotShown = () => $('#page-autopilot').classList.contains('active');
 listen('autopilot-changed', () => pilotShown() && loadPilot());
 setInterval(() => pilotShown() && loadPilot(), 60 * 1000);

@@ -175,7 +175,8 @@ fn save_settings(mut settings: Settings) -> Res<()> {
     let saved = Settings::load();
     settings.story = saved.story;
     settings.auto_publish = saved.auto_publish;
-    settings.autopilot = saved.autopilot; // its own card saves it
+    settings.autopilot = saved.autopilot; // its own card saves it (and each channel's shorts a day)
+    settings.pilot_per_day = saved.pilot_per_day;
     settings.save().map_err(err)
 }
 
@@ -490,6 +491,11 @@ fn quota_out() -> bool {
     youtube::quota()["exhausted"] == true
 }
 
+/// The pinned channel's autopilot shorts a day: its own number, else the autopilot's.
+fn target(s: &Settings) -> u32 {
+    s.pilot_per_day.unwrap_or(s.autopilot.per_day)
+}
+
 /// Why the autopilot is not making a short for the pinned channel right now (None = it can).
 fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<String> {
     let ap = &s.autopilot;
@@ -497,6 +503,8 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
     let waiting = autopilot_waiting(jobs, todo);
     Some(if !ap.enabled {
         "off".into()
+    } else if target(s) == 0 {
+        "left out (0 a day)".into()
     } else if !youtube::is_connected() {
         "not linked: connect it in Settings".into()
     } else if !s.auto_publish {
@@ -507,10 +515,10 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
         format!("YouTube's daily upload limit for this channel; resumes {} UTC", youtube::to_rfc3339(blocked_until()))
     } else if auto::pilot()["paused_day"].as_i64() == Some(day) {
         "paused until tomorrow after 3 failures today (see the log)".into()
-    } else if waiting >= ap.per_day as usize {
+    } else if waiting >= target(s) as usize {
         format!("{waiting} shorts waiting to go live: a day's worth")
     } else if !auto::in_hours(&ap.hours, minute) {
-        "waiting for your work hours".into()
+        "waiting for the making hours".into()
     } else {
         return None;
     })
@@ -540,7 +548,7 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
     let id = match next {
         Some(id) => id,
         None => {
-            let need = (s.autopilot.per_day as usize).saturating_sub(autopilot_waiting(&pipeline::list_jobs(), &todo)).max(1);
+            let need = (target(&s) as usize).saturating_sub(autopilot_waiting(&pipeline::list_jobs(), &todo)).max(1);
             let ids = if s.story.enabled {
                 log(&format!("⚙ Autopilot · {title}: writing the next story part…"));
                 refresh_story_research(&s, &log);
@@ -581,7 +589,7 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
         let now = youtube::now_secs();
         let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
             .filter_map(youtube::parse_rfc3339).filter(|t| *t <= now + AHEAD).max();
-        let at = youtube::to_rfc3339(auto::next_post(s.autopilot.per_day, last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min));
+        let at = youtube::to_rfc3339(auto::next_post(target(&s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &s.autopilot.post_hours));
         match upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(at.clone()) }, &log) {
             Ok(()) => {
                 let up = pipeline::load_state(&id).map(|j| !j.video_id.is_empty()).unwrap_or(false);
@@ -620,8 +628,9 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
 fn autopilot_loop(app: AppHandle) {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
-        if remote::client_mode() || !Settings::load().autopilot.enabled {
-            continue;
+        let ap = Settings::load().autopilot;
+        if remote::client_mode() || !ap.enabled || auto::quiet(&ap) {
+            continue; // outside the making hours it does not even look (held-back uploads still go up on their own loop)
         }
         each_channel(|c| {
             if let Err(e) = autopilot_turn(&app, &c.title) {
@@ -640,7 +649,7 @@ fn autopilot_report() -> Value {
         let s = Settings::load();
         let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
         channels.push(json!({"id": c.id, "title": c.title, "story": s.story.enabled, "waiting": autopilot_waiting(&jobs, &todo),
-            "making": todo.len(), "hold": autopilot_hold(&s, &jobs, &todo), "last": auto::pilot()["last"]}));
+            "making": todo.len(), "per_day": s.pilot_per_day, "target": target(&s), "hold": autopilot_hold(&s, &jobs, &todo), "last": auto::pilot()["last"]}));
     });
     json!({"settings": ap, "open": auto::in_hours(&ap.hours, auto::local_now(ap.tz_offset_min).1), "channels": channels})
 }
@@ -651,13 +660,33 @@ async fn autopilot_status() -> Res<Value> {
 }
 
 #[tauri::command]
-async fn autopilot_set(enabled: bool, per_day: u32, hours: String, tz_offset_min: i64) -> Res<Value> {
+async fn autopilot_set(enabled: bool, per_day: u32, hours: String, post_hours: Option<String>, tz_offset_min: i64) -> Res<Value> {
     if auto::parse_hours(&hours).is_none_or(|r| r.is_empty()) {
-        return Err("Work hours must look like 02:00-07:00, 20:00-00:00".into());
+        return Err("Making hours must look like 02:00-07:00, 20:00-00:00".into());
+    }
+    if post_hours.as_deref().is_some_and(|p| auto::post_window(p).is_none()) {
+        return Err("Posting hours must be one range within the day, like 07:00-22:00".into());
     }
     blocking(move || {
         let mut s = Settings::load();
-        s.autopilot = settings::Autopilot { enabled, per_day: per_day.clamp(1, 20), hours: hours.trim().into(), tz_offset_min };
+        let post_hours = post_hours.map(|p| p.trim().to_string()).unwrap_or(s.autopilot.post_hours.clone());
+        s.autopilot = settings::Autopilot { enabled, per_day: per_day.clamp(1, 20), hours: hours.trim().into(), post_hours, tz_offset_min };
+        s.save()?;
+        Ok(autopilot_report())
+    })
+    .await
+}
+
+/// One channel's autopilot shorts a day (None = the autopilot's default, 0 = leave this channel out).
+#[tauri::command]
+async fn autopilot_channel(id: String, per_day: Option<u32>) -> Res<Value> {
+    blocking(move || {
+        if !settings::channels().iter().any(|c| c.id == id) {
+            anyhow::bail!("unknown channel");
+        }
+        let _pin = settings::pin_channel(&id);
+        let mut s = Settings::load();
+        s.pilot_per_day = per_day.map(|n| n.min(20));
         s.save()?;
         Ok(autopilot_report())
     })
@@ -2284,8 +2313,10 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(90));
-                if remote::client_mode() {
-                    continue; // a remote screen: the PC runs the automations
+                // A remote screen: the PC runs the automations. Outside the autopilot's making hours: the AI follow-up
+                // planning waits for those hours so the PC stays light.
+                if remote::client_mode() || auto::quiet(&Settings::load().autopilot) {
+                    continue;
                 }
                 each_channel(|_| {
                     if !youtube::is_connected() {
@@ -2393,7 +2424,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
