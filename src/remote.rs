@@ -47,8 +47,11 @@ static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 /// Failed logins per computer: (minute, count). A wrong guesser only locks out itself.
 static FAILS: Mutex<Option<HashMap<IpAddr, (u64, u32)>>> = Mutex::new(None);
 /// Login challenges (nonce -> expiry) and sessions (sha256 of token -> expiry). Kept in memory: a restart signs out.
-static NONCES: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-static SESSIONS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+/// nonce -> (expiry, computer that asked); at most a few live ones per computer, so nobody can crowd others out.
+static NONCES: Mutex<Option<HashMap<String, (u64, IpAddr)>>> = Mutex::new(None);
+/// sha256(token) -> (expiry, fingerprint of the pairing code it was made with): a new code or turning the switch off
+/// ends every earlier session.
+static SESSIONS: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn conf_path() -> std::path::PathBuf {
@@ -167,6 +170,9 @@ pub fn enable(app: &AppHandle, on: bool) -> Result<Value> {
         None
     };
     write_atomic(&conf_path(), &c.to_string())?;
+    // Any screen signed in with the old code is signed out.
+    *SESSIONS.lock().unwrap() = None;
+    *NONCES.lock().unwrap() = None;
     if on {
         start(app.clone());
     }
@@ -262,10 +268,15 @@ fn session_ok(headers: &HashMap<String, String>, query: &HashMap<String, String>
     if token.len() < 32 {
         return false;
     }
+    let c = conf();
+    let code = c["code_sha256"].as_str().unwrap_or("").to_string();
+    if c["enabled"] != true || code.is_empty() {
+        return false;
+    }
     let now = crate::youtube::now_secs();
     let mut g = SESSIONS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    m.retain(|_, exp| *exp > now);
+    m.retain(|_, (exp, made_with)| *exp > now && *made_with == code);
     m.contains_key(&sha(&token))
 }
 
@@ -349,18 +360,23 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
             let nonce = random_hex(24);
             let mut g = NONCES.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
-            m.retain(|_, exp| *exp > now);
-            if m.len() > 200 {
-                return respond(&mut s, &origin, 429, "text/plain", b"busy");
+            m.retain(|_, (exp, _)| *exp > now);
+            // At most 5 live challenges per computer: its oldest one is dropped (others are never affected).
+            let mine: Vec<(String, u64)> = m.iter().filter(|(_, (_, ip))| *ip == peer).map(|(k, (e, _))| (k.clone(), *e)).collect();
+            if mine.len() >= 5 {
+                if let Some(oldest) = mine.iter().min_by_key(|x| x.1) {
+                    m.remove(&oldest.0);
+                }
             }
-            m.insert(nonce.clone(), now + 60);
+            m.insert(nonce.clone(), (now + 60, peer));
             respond(&mut s, &origin, 200, "application/json", json!({"nonce": nonce}).to_string().as_bytes())
         }
         // Login step 2: the answer proves the pairing code without sending it; a session token comes back.
         ("POST", "/login") => {
             let req: Value = serde_json::from_slice(&read_body(&mut r, &headers)?).unwrap_or_default();
             let nonce = req["nonce"].as_str().unwrap_or("").to_string();
-            let fresh = NONCES.lock().unwrap().as_mut().and_then(|m| m.remove(&nonce)).is_some_and(|exp| exp > now);
+            // A challenge only works once, before it expires, and only for the computer that asked for it.
+            let fresh = NONCES.lock().unwrap().as_mut().and_then(|m| m.remove(&nonce)).is_some_and(|(exp, ip)| exp > now && ip == peer);
             let key = conf()["code_sha256"].as_str().unwrap_or("").to_string();
             let ok = fresh && !key.is_empty() && eq_ct(hmac(key.as_bytes(), nonce.as_bytes()).as_bytes(), req["proof"].as_str().unwrap_or("").as_bytes());
             if !ok {
@@ -368,7 +384,7 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
                 return respond(&mut s, &origin, 401, "text/plain", b"wrong pairing code");
             }
             let token = random_hex(32);
-            SESSIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sha(&token), now + SESSION_SECS);
+            SESSIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sha(&token), (now + SESSION_SECS, key));
             respond(&mut s, &origin, 200, "application/json", json!({"token": token, "expires_in": SESSION_SECS}).to_string().as_bytes())
         }
         _ if !session_ok(&headers, &query) => {
