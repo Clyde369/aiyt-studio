@@ -144,6 +144,23 @@ pub fn delete(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The Growth Director's series pitches become the ideas new series start from (kept with the earlier insights).
+pub fn adopt_ideas(packages: &Value, niche: &str) {
+    let ideas: Vec<Value> = packages.as_array().into_iter().flatten().filter(|p| p["premise"].is_string()).map(|p| json!({
+        "title": p["title"], "premise": p["premise"], "hook": p["hook"], "why": p["why"], "parts": p["parts"]})).collect();
+    if ideas.is_empty() {
+        return;
+    }
+    let mut v = last_research().unwrap_or_else(|| json!({}));
+    v["ideas"] = ideas.into();
+    if v["niche"].as_str().unwrap_or("").is_empty() {
+        v["niche"] = niche.into();
+    }
+    v["at"] = youtube::now_secs().into();
+    v["from"] = "director".into();
+    let _ = write_atomic(&dir().join("research.json"), &serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
 pub fn last_research() -> Option<Value> {
     fs::read_to_string(dir().join("research.json")).ok().and_then(|x| serde_json::from_str(&x).ok())
 }

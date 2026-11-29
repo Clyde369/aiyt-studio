@@ -193,6 +193,7 @@ function show(page) {
     loadFormula();
   }
   if (page === 'stories') loadStories();
+  if (page === 'director') loadDirector();
 }
 $$('nav button').forEach((b) => (b.onclick = () => show(b.dataset.page)));
 $('#channel').onclick = () => show('settings');
@@ -431,6 +432,7 @@ function jobCard(j) {
     <div class="meta"><div class="title">${esc(j.title)}</div>
       ${j.status === 'generating' && j.steps ? `<div class="prog"><div class="meter"><i style="width:${Math.round((100 * j.step) / j.steps)}%"></i></div>Step ${j.step}/${j.steps} · ${esc(j.stage)}</div>` : `<div class="sub">${esc(subline(j))}</div>`}
       ${ytLine(j)}
+      ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
       ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">🧠 ${num(j.tokens)} tokens</div>` : ''}
       <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${j.video_id ? '' : '<button data-act="del" class="danger">Delete</button>'}</div></div></div>`;
 }
@@ -1078,7 +1080,8 @@ function updateLiveAge() {
 }
 $('#liveStats').onclick = () => Promise.all([loadLive(), loadMon()]).then(() => toast('Live stats refreshed'));
 // Every minute while the app is on screen, and on returning to it.
-setInterval(loadLive, 60000);
+// Every 5 minutes (each refresh costs ~3 YouTube quota units; every minute used ~2,900 a day, nearly two uploads' worth).
+setInterval(loadLive, 5 * 60000);
 setInterval(updateLiveAge, 15000);
 document.addEventListener('visibilitychange', () => !document.hidden && loadLive());
 
@@ -1332,6 +1335,169 @@ $('#btnStudio').onclick = () => {
     log('Studio stats loaded');
   });
 };
+
+/* ---------- Growth Director ---------- */
+let dir = {};
+const SEV = { blocker: 'bad', warning: 'mid', tip: '' };
+const when = (t) => (t ? fmt(new Date(t * 1000)) : '–');
+/** Escapes `text` and underlines each issue's exact quote in it (red blocker, amber warning, dotted tip). */
+function underline(text, issues, field) {
+  let out = esc(text || '');
+  for (const i of arr(issues)) {
+    const q = i.quote && String(i.quote);
+    if (!q || (field && i.field_path && i.field_path !== field)) continue;
+    const e = esc(q), at = out.indexOf(e);
+    if (at >= 0) out = `${out.slice(0, at)}<mark class="u-${esc(i.severity || i.level)}" tabindex="0" title="${esc(i.reason || i.text)}${i.fix ? ' · Fix: ' + esc(i.fix) : ''}">${e}</mark>${out.slice(at + e.length)}`;
+  }
+  return out;
+}
+function issueList(issues) {
+  const list = arr(issues);
+  if (!list.length) return '';
+  return `<ul class="issues">${list.map((i) => `<li tabindex="0"><span class="badge ${SEV[i.severity || i.level] ?? ''}">${esc(i.severity || i.level)}</span> ${esc(i.reason || i.text)}${i.quote ? ` <q>${esc(i.quote)}</q>` : ''}${i.fix ? `<div class="muted small">Fix: ${esc(i.fix)}</div>` : ''}</li>`).join('')}</ul>`;
+}
+const safeLink = (u) => /^https:\/\//.test(String(u || '')) ? `<a data-link="${esc(u)}">${esc(String(u).replace(/^https:\/\/(www\.)?/, '').slice(0, 48))}</a>` : '';
+function evidenceLinks(ids) {
+  const ev = arr(dir.brief && dir.brief.evidence);
+  return arr(ids).map((id) => {
+    const e = ev.find((x) => x.id === id);
+    if (!e) return '';
+    return `<span class="chip" title="${esc(e.claim || e.note || '')}">${esc(id)} ${e.url ? safeLink(e.url) : esc(e.title || '')}</span>`;
+  }).join('');
+}
+function packageCard(p, best) {
+  const x = p.extras || {}, s = p.script || {}, made = arr(dir.brief && dir.brief.made).includes(p.idea_id);
+  const blocked = arr(p.issues).some((i) => i.severity === 'blocker');
+  const hooks = arr(x.opening_hooks).map((h, k) => `<li${k === x.selected_hook_index ? ' class="sel"' : ''}>${esc(h)}</li>`).join('');
+  const story = dir.story;
+  return `<div class="card pkg${best ? ' best' : ''}" data-idea="${esc(p.idea_id)}">
+    <div class="row between"><div><span class="badge ${p.confidence === 'high' ? 'good' : p.confidence === 'medium' ? 'mid' : ''}">${esc(p.confidence)} confidence</span> <b class="score">${num(p.score)}</b><span class="muted small">/100</span>
+      <h3 style="margin:6px 0 2px">${underline(p.title || s.title, p.issues, 'title')}</h3><div class="muted small">${esc(p.premise || '')}</div></div>
+      <div class="row">${made ? '<span class="badge good">made</span>' : story ? '<button class="primary" data-dact="make">Start this series</button>'
+        : `<button data-dact="make" ${blocked ? 'disabled title="Fix the blocker first"' : ''}>Make</button><button class="primary" data-dact="post" ${blocked ? 'disabled' : ''} title="Make it and post it now">Make &amp; post</button>`}</div></div>
+    <div class="ev">${evidenceLinks(x.evidence_ids)}</div>
+    ${issueList(p.issues)}
+    <details><summary>Script, hooks, titles and notes</summary>
+      <p class="narr">${underline(s.narration, p.issues, 'narration')}</p>
+      <div class="grid2"><div><b>Opening options</b><ol class="hooks">${hooks}</ol><b>Titles</b><ul>${arr(x.title_options).map((t) => `<li>${esc(t)}</li>`).join('')}</ul></div>
+      <div><b>Length</b> ${num(x.target_seconds)} s · <b>Subscribe</b> ${esc(x.subscribe_reason || s.cta_line || '')}<br><b>For</b> ${esc(x.target_audience || '')}<br>
+        <b>Visuals</b> ${arr(x.visual_editing_notes).map(esc).join(' · ')}<br><b>Captions</b> ${arr(x.caption_notes).map(esc).join(' · ')}<br>
+        <b>Cover</b> ${esc(x.thumbnail_brief || s.thumbnail_text || '')}<br><b>Description</b> ${esc(s.description || '')}<br><b>Why</b> ${esc(x.confidence_reason || '')}</div></div>
+      ${x.story ? `<b>Parts</b><ol>${arr(x.story.parts).map((pt) => `<li>${esc(pt.goal || '')} <span class="muted">→ ${esc(pt.cliffhanger || '')}</span></li>`).join('')}</ol>` : ''}
+    </details></div>`;
+}
+async function loadDirector() {
+  dir = await call('director_status', {}, { quiet: true }).catch(() => ({}));
+  const b = dir.brief || {}, pk = arr(b.packages), approvedMode = dir.data_mode === 'approved';
+  $('#drChan').textContent = $('#chanSel').selectedOptions[0]?.textContent.replace('📺 ', '') || '';
+  $('#drDaily').checked = dir.daily !== false;
+  $('#drAutoPub').checked = !!dir.auto_publish;
+  $('#drAutoPubNote').textContent = dir.auto_publish ? 'On: this channel posts by itself at its next slot' : 'Off: shorts wait in the Library for your approval';
+  $('#drMake').value = String(dir.auto_make ?? 1);
+  $('#drMode').value = approvedMode ? 'approved' : 'standard';
+  $('#drModeNote').innerHTML = approvedMode
+    ? '⚠ Approved Analytics: breakout ratios, momentum, competitor proof and conversion are calculated from YouTube data. Only use this if your Google project accepted YouTube\'s derived-metrics terms (Analytics &amp; Reporting use case).'
+    : 'Standard: YouTube numbers are shown as YouTube reports them; ideas are scored from live web sources, Google Trends and your own scripts. Breakout scoring needs YouTube\'s derived-metrics terms for your Google project: <a data-link="https://developers.google.com/youtube/terms/derived-metrics-policy">what that means</a>.';
+  const q = dir.quota || {}, used = q.units || 0;
+  $('#drState').innerHTML = `${dir.running ? '<span class="spinner" style="display:inline-block;vertical-align:middle"></span> Working now · ' : ''}Last brief ${when(b.at)}${b.revision > 1 ? ` (revision ${num(b.revision)})` : ''} · competitors checked ${when(dir.scanned_at)} · YouTube quota today ${num(used)} of ${num(dir.quota_limit)} units (${Math.round((100 * used) / (dir.quota_limit || 1))}%)${!dir.connected ? ' · <b>link this channel to YouTube first</b>' : ''}`;
+  $('#drWarn').innerHTML = dir.paused_day != null && b.day === dir.paused_day ? '<div class="card smart small">⏸ Automatic making is paused for today: two Director shorts failed. Use Make to try one yourself.</div>' : '';
+  $('#drBriefAt').textContent = b.at ? `${b.mode === 'approved' ? 'Approved Analytics' : 'Standard'} · ${when(b.at)}` : '';
+  const best = pk.find((p) => p.idea_id === b.best);
+  $('#drBest').innerHTML = best ? packageCard(best, true)
+    : b.at ? `<b>No clear front-runner today.</b> ${esc(arr(b.missing_data).join('; ') || 'No idea reached 70 with medium or high confidence.')} Next brief tomorrow at 06:30, or press Run now.`
+    : 'No brief yet. Press Run now, or leave it on: it writes one every morning at 06:30.';
+  $('#drFill').textContent = b.at ? `${num(arr(b.ideas).length)} ideas · ${num(pk.length)} full packages${b.unfilled_packages ? ` · ${b.unfilled_packages} package slot(s) unfilled: not enough evidence` : ''}` : '';
+  $('#drPackages').innerHTML = pk.filter((p) => p.idea_id !== b.best).map((p) => packageCard(p, false)).join('');
+  $('#drIdeas').innerHTML = arr(b.ideas).length ? `<details${pk.length ? '' : ' open'}><summary>All ${arr(b.ideas).length} ideas, ranked</summary><table class="an-table"><tr><th>#</th><th class="num">Score</th><th>Confidence</th><th>Idea</th><th>Evidence</th></tr>
+      ${arr(b.ideas).map((i, k) => `<tr class="${i.eligible ? '' : 'muted'}"><td>${k + 1}</td><td class="num" title="${num(i.coverage)} of 6 dimensions known">${num(i.score)}</td><td>${esc(i.confidence)}</td>
+        <td>${esc(i.premise)}${i.why_not ? ` <span class="badge">${esc(i.why_not)}</span>` : ''}<div class="muted small">${esc(i.reason || '')}</div></td><td>${evidenceLinks(i.evidence_ids)}</td></tr>`).join('')}</table></details>` : '';
+  $('#drSigTitle').textContent = approvedMode ? '🔥 Breakouts in your niche' : '📡 New competitor Shorts';
+  $('#drSigNote').textContent = approvedMode ? 'vs. each creator\'s comparable Shorts' : 'as YouTube reports them';
+  const sig = arr(dir.signals);
+  $('#drSignals').innerHTML = sig.length ? sig.map((v) => `<div class="tr-row"><div><div class="t">${/^https:\/\//.test(v.url || '') ? `<a data-link="${esc(v.url)}">${esc(v.title)}</a>` : esc(v.title)}</div>
+      <div class="n">${esc(v.channel || '')} · ${num(v.views)} views${approvedMode ? ` · <b>${esc(v.ratio)}×</b> usual · ${v.recent_vph != null ? num(v.recent_vph) + '/h now' : 'no recent interval'} · ${esc(v.age_h)} h old` : ` · as of ${when(v.as_of)}`}</div></div>
+      ${approvedMode ? `<span class="badge ${v.status === 'accelerating' ? 'good' : v.status === 'confirmed' ? 'mid' : ''}">${esc(v.status)}</span>` : ''}</div>`).join('')
+    : approvedMode ? 'No breakouts yet: they need 8+ comparable Shorts per creator and two counts 3-30 hours apart, so they appear after a few days of scans.' : 'Appears after the first 06:00 scan of your competitors.';
+  const comps = arr(dir.competitors).filter((c) => c.status !== 'rejected');
+  const nAct = dir.active_competitors || 0;
+  $('#drCompN').textContent = nAct < 20 ? `${nAct} active · building watchlist (target 20-50)` : `${nAct} active`;
+  $('#drComps').innerHTML = comps.length ? comps.map((c) => `<div class="comp" data-cid="${esc(c.id)}"><div class="grow"><b>${esc(c.title || c.id)}</b> <span class="badge ${c.status === 'accepted' ? 'good' : c.status === 'review' ? 'mid' : ''}">${c.pinned ? '📌 ' : ''}${esc(c.status)}</span>
+      <div class="muted small">${c.subs != null ? num(c.subs) + ' subs · ' : ''}${c.sample ? `${num(c.matches)}/${num(c.sample)} Shorts in niche` : 'added by you'}${c.drop_reason ? ' · ' + esc(c.drop_reason) : ''}</div></div>
+      ${c.status === 'review' ? '<button class="ghost small" data-cact="accept">Accept</button>' : ''}<button class="ghost small" data-cact="${c.pinned ? 'unpin' : 'pin'}">${c.pinned ? 'Unpin' : 'Pin'}</button><button class="ghost small" data-cact="remove" title="Remove">✕</button></div>`).join('')
+    : `No competitors yet. Discovery runs every morning at 06:15 with this channel's searches: ${arr(dir.queries).map((x) => `“${esc(x)}”`).join(', ')}.`;
+  const ck = Object.entries(dir.checkins || {}).sort((a, b2) => (b2[1].live || 0) - (a[1].live || 0)).slice(0, 25);
+  const cell = (p) => (p ? `${num(p.views)}${p.late ? ` <span class="muted" title="Checked late, at ${esc(p.age_h)} h">*</span>` : ''}` : '<span class="muted">–</span>');
+  $('#drResults').innerHTML = ck.length ? `<table class="an-table"><tr><th>Short</th><th class="num">1 h</th><th class="num">24 h</th><th class="num">3 d</th><th class="num">7 d</th><th>7-day report</th><th>Lesson</th></tr>
+    ${ck.map(([vid, c]) => { const pt = c.points || {}, pr = (pt.d7 || {}).private || {};
+      return `<tr><td><a data-link="https://youtube.com/shorts/${esc(vid)}">${esc(c.title)}</a></td><td class="num">${cell(pt.h1)}</td><td class="num">${cell(pt.h24)}</td><td class="num">${cell(pt.h72)}</td><td class="num">${cell(pt.d7)}</td>
+        <td>${pr.status === 'ready' ? `${Math.round(pr.avg_pct || 0)}% viewed · +${num(pr.subs)} subs` : esc(pr.status || '–')}</td><td class="small">${esc((c.review && c.review.lesson) || '')}</td></tr>`; }).join('')}</table><p class="note">* checked late (the PC was off): the real age is used, never backdated.</p>`
+    : 'Your published shorts appear here as they reach each check.';
+  const pf = dir.profile || {}, ps = dir.preset || {};
+  $('#drProfile').innerHTML = `<div class="grid2"><div><b>Niche</b> ${esc(ps.matches || '')}<br><b>Sub-niches</b> ${arr(pf.subniches).map(esc).join(', ') || '–'}<br><b>Audience</b> ${esc(pf.audience || '–')}<br><b>Target length</b> ${arr(ps.band).join('-')} s</div>
+    <div><b>Subscribe promise</b> ${esc(pf.subscribe_reason || ps.promise || '')}<br><b>Placement</b> ${esc(ps.placement || '')}<br><b>Winning formats</b> ${arr(pf.winning_formats).map(esc).join(', ') || '–'}<br><b>Weak formats</b> ${arr(pf.weak_formats).map(esc).join(', ') || '–'}</div></div>`;
+  renderChat();
+}
+function renderChat() {
+  $('#drChat').innerHTML = arr(dir.chat).map((c) => `<div class="q">${esc(c.q)}</div><div class="a">${esc(c.a)}${arr(c.citations).length ? `<div class="ev">${evidenceLinks(arr(c.citations).map((x) => x.evidence_id))}</div>` : ''}${arr(c.missing_data).length ? `<div class="muted small">Missing: ${arr(c.missing_data).map(esc).join('; ')}</div>` : ''}</div>`).join('') || '<div class="muted small">Ask anything about this channel: what to post next, why a short did better or worse, which competitor is moving.</div>';
+  $('#drChat').scrollTop = $('#drChat').scrollHeight;
+}
+$('#btnDrBrief').onclick = () => task('Director: writing a new brief…', async () => {
+  await call('director_brief');
+  toast('Brief ready');
+  loadDirector();
+});
+$('#btnDrFind').onclick = () => task('Director: looking for competitors…', async () => {
+  const n = await call('director_discover');
+  toast(`${n} new competitor(s) qualified`);
+  loadDirector();
+});
+$('#btnDrAdd').onclick = async () => {
+  const v = $('#drAdd').value.trim();
+  if (!v) return toast('Paste a channel link, @handle or video link', true);
+  const c = await call('director_add', { input: v });
+  $('#drAdd').value = '';
+  toast(`Watching ${c.title || 'that channel'} (pinned)`);
+  loadDirector();
+};
+$('#drComps').onclick = async (e) => {
+  const b = e.target.closest('[data-cact]'), row = e.target.closest('[data-cid]');
+  if (!b || !row) return;
+  await call('director_competitor', { id: row.dataset.cid, action: b.dataset.cact });
+  loadDirector();
+};
+$('#page-director').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-dact]'), card = e.target.closest('[data-idea]');
+  if (!b || !card) return;
+  const publish = b.dataset.dact === 'post';
+  task(dir.story ? 'Starting the series…' : `Making the Director's pick${publish ? ' and posting it' : ''}…`, async () => {
+    toast(await call('director_make', { idea: card.dataset.idea, publish }));
+    loadDirector();
+  });
+});
+const askDirector = () => {
+  const q = $('#drQ').value.trim();
+  if (!q) return;
+  $('#drQ').value = '';
+  dir.chat = [...arr(dir.chat), { q, a: '…thinking' }];
+  renderChat();
+  const chan = settings.active_channel;
+  task('Director is answering…', async () => {
+    const a = await call('director_ask', { question: q });
+    if (settings.active_channel !== chan) return; // switched channel meanwhile: drop the old answer
+    dir.chat = [...arr(dir.chat).slice(0, -1), a];
+    renderChat();
+  });
+};
+$('#btnDrAsk').onclick = askDirector;
+$('#drQ').addEventListener('keydown', (e) => e.key === 'Enter' && askDirector());
+$('#drDaily').onchange = (e) => call('director_set', { key: 'daily', value: e.target.checked }).then(loadDirector);
+$('#drMake').onchange = (e) => call('director_set', { key: 'auto_make', value: +e.target.value }).then(loadDirector);
+$('#drMode').onchange = (e) => call('director_set', { key: 'data_mode', value: e.target.value }).then(loadDirector);
+$('#drAutoPub').onchange = (e) => call('set_auto_publish', { on: e.target.checked }).then(() => {
+  toast(e.target.checked ? 'Auto-publish on: this channel posts by itself' : 'Auto-publish off: new shorts wait in the Library for you');
+  loadDirector();
+});
+listen('director-changed', () => $('#page-director').classList.contains('active') && loadDirector());
 
 /* ---------- all channels strip (top of every page) ---------- */
 // Live totals for every channel side by side (3 quota units per channel, every 15 minutes). Click one to switch to it.

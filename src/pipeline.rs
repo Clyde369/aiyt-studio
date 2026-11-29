@@ -121,7 +121,19 @@ fn build_steps(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Res
         let script = write_script(s, &st.topic, &st.extra_tags, &st.formula, st.seconds)?;
         fs::write(&script_path, serde_json::to_string_pretty(&script)?)?;
     }
-    let script: Value = serde_json::from_str(&fs::read_to_string(&script_path)?)?;
+    let mut script: Value = serde_json::from_str(&fs::read_to_string(&script_path)?)?;
+    // Pre-flight runs before the voice (a rewrite after it would make captions disagree with the audio), and again on
+    // Retry when it blocked the short.
+    let voiced = dir.join("voice.wav").exists();
+    if (!script["preflight"].is_object() && !voiced) || script["preflight"]["blocked"] == true {
+        stage(id, 1, 5, "Pre-flight check: hook, subscribe reason, claims…", log);
+        crate::director::preflight(s, &mut script, log);
+        fs::write(&script_path, serde_json::to_string_pretty(&script)?)?;
+    }
+    if crate::director::has_blocker(&script) {
+        let why: Vec<String> = script["issues"].as_array().into_iter().flatten().filter(|i| i["severity"] == "blocker").filter_map(|i| i["reason"].as_str().map(String::from)).collect();
+        bail!("pre-flight blocker: {}. Press Retry to let the checker rewrite it, or Delete it", why.join("; "));
+    }
     let narration = script["narration"].as_str().context("script has no narration")?;
     log(&format!("Script ready: “{}”", script["title"].as_str().unwrap_or("")));
     fs::write(dir.join("narration.txt"), narration)?;
@@ -569,6 +581,7 @@ pub fn list_jobs_all() -> Vec<Value> {
             v["description"] = script["description"].clone();
             v["tags"] = script["tags"].clone();
             v["story"] = script["story"].clone();
+            v["issues"] = script["issues"].clone();
             v["video"] = path("short.mp4").into();
             v["thumb"] = path("thumbnail.jpg").into();
             if let Some((tok, calls, who)) = toks.get(&id) {

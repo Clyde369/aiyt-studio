@@ -80,6 +80,9 @@ pub struct Settings {
     pub kokoro_pace: f64,
     /// Story channel settings (animated story series instead of fact shorts).
     pub story: StoryPrefs,
+    /// This channel's automations (Daily automation, Auto make & publish) post by themselves. Off: they make the shorts
+    /// and leave them in the Library for you to approve.
+    pub auto_publish: bool,
 }
 
 /// A story channel makes animated story series: "fast" = drawn with code (seconds per picture), "slow" = AI pictures.
@@ -125,6 +128,7 @@ impl Default for Settings {
             caption_language: "en".into(),
             cta_rate: 33,
             cta_auto: true,
+            auto_publish: true,
             piper_voice: "en_US-lessac-medium".into(),
             visuals: "pexels".into(),
             seconds: 40,
@@ -178,6 +182,7 @@ pub struct ChannelProfile {
     pub cta_rate: u32,
     pub cta_auto: bool,
     pub story: StoryPrefs,
+    pub auto_publish: bool,
 }
 
 impl Default for ChannelProfile {
@@ -192,6 +197,7 @@ impl From<&Settings> for ChannelProfile {
             channel_about: s.channel_about.clone(), niche_query: s.niche_query.clone(), auto: s.auto.clone(), style_hook: s.style_hook,
             style_hook_color: s.style_hook_color.clone(), style_accent: s.style_accent.clone(), cta_rate: s.cta_rate, cta_auto: s.cta_auto,
             story: s.story.clone(),
+            auto_publish: s.auto_publish,
         }
     }
 }
@@ -268,6 +274,7 @@ impl Settings {
         (self.style_hook, self.style_hook_color, self.style_accent) = (p.style_hook, p.style_hook_color, p.style_accent);
         (self.cta_rate, self.cta_auto) = (p.cta_rate, p.cta_auto);
         self.story = p.story;
+        self.auto_publish = p.auto_publish;
     }
 }
 

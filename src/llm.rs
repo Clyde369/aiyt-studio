@@ -17,6 +17,24 @@ pub fn generate_json(s: &Settings, task: &str, prompt: &str) -> Result<Value> {
     Ok(v)
 }
 
+thread_local! {
+    /// Set by `with_web`: ChatGPT (Codex) may search the live web for this call.
+    static WEB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with live web search allowed (ChatGPT/Codex only; other AIs answer from what they know).
+pub fn with_web<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WEB.with(|w| w.set(false));
+        }
+    }
+    WEB.with(|w| w.set(true));
+    let _reset = Reset;
+    f()
+}
+
 pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
     let (writer, model) = s.pick(task);
     let model = model.as_str();
@@ -70,7 +88,11 @@ pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
         }
         "codex" => {
             let out = temp_file("codex-answer.txt");
-            let args = vec!["exec".into(), "--skip-git-repo-check".into(), "-s".into(), "read-only".into(), "-o".into(), out.clone(), "-".into()];
+            let mut args: Vec<String> = vec!["exec".into(), "--skip-git-repo-check".into(), "-s".into(), "read-only".into(), "-o".into(), out.clone()];
+            if WEB.with(|w| w.get()) {
+                args.extend(["-c".into(), "web_search=\"live\"".into()]);
+            }
+            args.push("-".into());
             cli("codex", &with_model(args, "-m"), Some(prompt))?;
             let text = std::fs::read_to_string(&out).context("codex wrote no answer")?;
             let _ = std::fs::remove_file(&out);

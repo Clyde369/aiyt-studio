@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto;
+mod director;
 mod formula;
 mod growth;
 mod ledger;
@@ -168,8 +169,11 @@ fn get_settings() -> Settings {
 
 #[tauri::command]
 fn save_settings(mut settings: Settings) -> Res<()> {
-    // Story settings are saved by the Stories page (and turned off by Cancel); a stale copy here must not undo them.
-    settings.story = Settings::load().story;
+    // Story settings are saved by the Stories page (and turned off by Cancel), auto-publish by its own switch; a stale
+    // copy here must not undo them.
+    let saved = Settings::load();
+    settings.story = saved.story;
+    settings.auto_publish = saved.auto_publish;
     settings.save().map_err(err)
 }
 
@@ -351,6 +355,21 @@ async fn setup_gpu_voice(app: AppHandle) -> Res<()> {
     .await
 }
 
+/// Automations only post by themselves when the channel's auto-publish is on and pre-flight found no blocker;
+/// otherwise the short waits in the Library for the user.
+fn may_publish(s: &Settings, id: &str, log: &dyn Fn(&str)) -> bool {
+    if !s.auto_publish {
+        log("⏳ Made and waiting for your approval in the Library (this channel's auto-publish is off)");
+        return false;
+    }
+    let script: Value = pipeline::job_dir(id).ok().and_then(|d| std::fs::read_to_string(d.join("script.json")).ok()).and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+    if director::has_blocker(&script) {
+        log("⏳ Not posted: pre-flight found a blocker. Check the short in the Library");
+        return false;
+    }
+    true
+}
+
 /// One day of the daily automation: smart picks first, then AI trend picks (general + your niche + YouTube's
 /// most popular), make them all, publish each at its time (right away if its time already passed).
 fn run_auto_day(app: &AppHandle, day: i64) -> anyhow::Result<()> {
@@ -386,6 +405,15 @@ fn run_auto_day(app: &AppHandle, day: i64) -> anyhow::Result<()> {
         // 0) The channel chose to follow its winning formula: its suggestions go first, made exactly that way.
         let planned = fresh_topics(&formula::auto_topics(n), &log);
         let mut ids = if planned.is_empty() { vec![] } else { formula::queue(&s, &planned, &log)? };
+        // 0b) Today's Growth Director picks: complete, pre-checked packages.
+        // Within the Director's own "makes by itself" setting (and only when it runs daily).
+        let director_limit = director::load()["auto_make"].as_u64().unwrap_or(1);
+        for idx in director::auto_picks(&s, ((n - ids.len().min(n)) as u64).min(director_limit)) {
+            match director::claim_package(&s, &idx) {
+                Ok(id) => ids.push(id),
+                Err(e) => log(&format!("  Director pick skipped: {e:#}")),
+            }
+        }
         let n = n - ids.len().min(n);
         // 1) A short of yours is blowing up: its follow-up goes first.
         let smart: Vec<Value> = growth::picks().into_iter().filter(|p| p["status"] == "new").take(n).collect();
@@ -410,6 +438,9 @@ fn run_auto_day(app: &AppHandle, day: i64) -> anyhow::Result<()> {
     let slots = auto::slot_minutes(&plan, ids.len());
     let mut uploaded = 0;
     let made = run_queue(app, &s, "script", &ids, &log, |i, id| {
+        if !may_publish(&s, id, &log) {
+            return Ok(());
+        }
         let at = auto::slot_rfc3339(day, slots[i], plan.tz_offset_min);
         upload_one(&s, &UploadItem { id: id.into(), privacy: "private".into(), publish_at: Some(at) }, &log)?;
         uploaded += 1;
@@ -721,6 +752,9 @@ fn post_due_comments(s: &Settings, log: &dyn Fn(&str)) {
             continue;
         }
         let script: Value = pipeline::job_dir(id).ok().and_then(|d| std::fs::read_to_string(d.join("script.json")).ok()).and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+        if script["director"].is_object() || script["director"] == true {
+            continue; // Director shorts skip the automatic first comment
+        }
         let text = script["comment"].as_str().filter(|c| !c.trim().is_empty()).unwrap_or("What did you think? Drop your answer below 👇").trim().to_string();
         match youtube::post_comment(s, &st.video_id, &text) {
             Ok(cid) => {
@@ -852,7 +886,9 @@ fn story_autorun(app: &AppHandle) {
     let log = logger(app.clone());
     let wanted = || {
         let s = Settings::load(); // the switch can be turned off at any time, even while waiting for a turn
-        s.story.enabled && s.story.autorun && youtube::is_connected() && youtube::now_secs() >= blocked_until()
+        // With auto-publish off, one made part waits for your approval before the next is made.
+        let waiting = !s.auto_publish && story_unpublished().is_some_and(|id| pipeline::load_state(&id).is_ok_and(|st| st.status == "draft"));
+        s.story.enabled && s.story.autorun && youtube::is_connected() && youtube::now_secs() >= blocked_until() && !waiting
     };
     let turn_off = |why: &str| {
         let mut s = Settings::load();
@@ -904,11 +940,17 @@ fn story_autorun(app: &AppHandle) {
         let _ = app.emit("jobs-changed", ());
         let item = UploadItem { id: id.clone(), privacy: "public".into(), publish_at: None };
         let ready = pipeline::load_state(&id).is_ok_and(|st| st.status == "draft");
+        if ready && !s.auto_publish {
+            break; // made, waiting for your approval
+        }
         let ok = if ready {
             upload_one(&s, &item, &log).map_err(|e| log(&format!("✖ {e:#}"))).is_ok()
         } else {
-            run_queue(app, &s, "script", std::slice::from_ref(&id), &log, |_, _| upload_one(&s, &item, &log)) == 1
+            run_queue(app, &s, "script", std::slice::from_ref(&id), &log, |_, _| if s.auto_publish { upload_one(&s, &item, &log) } else { Ok(()) }) == 1
         };
+        if ok && !s.auto_publish {
+            log("⏳ Story part made and waiting for your approval in the Library (this channel's auto-publish is off)");
+        }
         let _ = app.emit("story-changed", ());
         if llm::cancelled() {
             turn_off("cancelled"); // so it does not start the next part straight away
@@ -938,6 +980,172 @@ fn story_unpublished() -> Option<String> {
     recent.into_iter().flat_map(|se| se.parts).map(|p| p.job_id).find(|id| pipeline::load_state(id).is_ok_and(|st| st.video_id.is_empty() && !st.pending_upload))
 }
 
+// ---------- Growth Director ----------
+
+#[tauri::command]
+fn director_status() -> Value {
+    let s = Settings::load();
+    let mut v = director::status(&s);
+    (v["auto_publish"], v["connected"], v["story"], v["running"]) = (s.auto_publish.into(), youtube::is_connected().into(), s.story.enabled.into(),
+        DIRECTING.lock().unwrap().contains(&settings::active_channel()).into());
+    v
+}
+
+/// "Run now": a fresh brief revision (reuses the competitor scan when it is under 6 hours old).
+#[tauri::command]
+async fn director_brief(app: AppHandle) -> Res<Value> {
+    fresh();
+    // Pinned: switching channels while it runs must not write this brief into the other channel.
+    let ch = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&ch);
+        director::brief(&Settings::load(), &logger(app))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn director_discover(app: AppHandle) -> Res<usize> {
+    fresh();
+    let ch = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&ch);
+        let (s, log) = (Settings::load(), logger(app));
+        if youtube::quota_used() >= 0.8 {
+            anyhow::bail!("today's YouTube quota is over 80% used: discovery waits until it resets (midnight Pacific)");
+        }
+        let n = director::discover(&s, &log)?;
+        let _ = director::scan(&s, &log);
+        Ok(n)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn director_add(input: String) -> Res<Value> {
+    let ch = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&ch);
+        director::add_competitor(&Settings::load(), &input)
+    })
+    .await
+}
+
+#[tauri::command]
+fn director_competitor(id: String, action: String) -> Res<()> {
+    director::competitor_action(&id, &action).map_err(err)
+}
+
+#[tauri::command]
+async fn director_ask(question: String) -> Res<Value> {
+    fresh();
+    let ch = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&ch);
+        director::ask(&Settings::load(), &question)
+    })
+    .await
+}
+
+#[tauri::command]
+fn director_set(key: String, value: Value) -> Res<()> {
+    director::set(&key, value).map_err(err)
+}
+
+#[tauri::command]
+fn set_auto_publish(on: bool) -> Res<()> {
+    let mut s = Settings::load();
+    s.auto_publish = on;
+    s.save().map_err(err)
+}
+
+/// Makes one of today's packages (a story pick starts its series); posts it only if `publish` and nothing blocks it.
+#[tauri::command]
+async fn director_make(app: AppHandle, idea: String, publish: bool) -> Res<String> {
+    blocking(move || {
+        let _busy = Busy::wait("Director pick")?;
+        let (s, log) = (Settings::load(), logger(app.clone()));
+        if s.story.enabled {
+            let d = director::load();
+            let p = d["brief"]["packages"].as_array().into_iter().flatten().find(|p| p["idea_id"] == idea.as_str()).cloned().unwrap_or_default();
+            let premise = p["story"]["premise"].as_str().or(p["premise"].as_str()).unwrap_or("");
+            let seed = format!("{}: {} First line: {}", p["title"].as_str().unwrap_or(""), premise, p["script"]["hook"].as_str().unwrap_or(""));
+            let se = story::new_series(&s, &seed, &s.story.style)?;
+            let _ = app.emit("story-changed", ());
+            return Ok(format!("Series “{}” created: its parts are made on the Stories page (or by Auto make & publish), in order", se.title));
+        }
+        let id = director::claim_package(&s, &idea)?;
+        let _ = app.emit("jobs-changed", ());
+        let made = run_queue(&app, &s, "script", std::slice::from_ref(&id), &log, |_, id| {
+            // An explicit "Make & post" click is the approval; only a pre-flight blocker stops it.
+            let script: Value = pipeline::job_dir(id).ok().and_then(|d| std::fs::read_to_string(d.join("script.json")).ok()).and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+            if publish && director::has_blocker(&script) {
+                log("⏳ Not posted: pre-flight found a blocker. Check the short in the Library");
+            } else if publish {
+                upload_one(&s, &UploadItem { id: id.into(), privacy: "public".into(), publish_at: None }, &log)?;
+            }
+            Ok(())
+        });
+        if made == 0 {
+            anyhow::bail!("the short could not be made; see the Library");
+        }
+        Ok(if publish { "Made, and posted unless something blocked it".into() } else { "Made: it is in the Library".into() })
+    })
+    .await
+}
+
+/// Channels whose Director is running its automatic pass now.
+static DIRECTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The automatic part, for the pinned channel: the timed daily steps, then today's eligible picks (made in the shared
+/// queue; posted at the next slot if auto-publish is on and nothing blocks them, otherwise left for approval).
+fn director_pass(app: &AppHandle) {
+    let (s, log) = (Settings::load(), logger(app.clone()));
+    if !youtube::is_connected() {
+        return;
+    }
+    if director::tick(&s, &log) {
+        let _ = app.emit("director-changed", ());
+    }
+    // Story channels make their parts through Auto make & publish (the brief feeds it new series).
+    let d = director::load();
+    if s.story.enabled || d["daily"] == false || youtube::quota_used() >= 0.9 || youtube::now_secs() < blocked_until() {
+        return;
+    }
+    let limit = d["auto_make"].as_u64().unwrap_or(1);
+    for idea in director::auto_picks(&s, limit) {
+        let Ok(_busy) = Busy::wait("Director: today's pick") else { return };
+        // The wait can be long: re-check that this pick is still wanted (switch, brief revision, daily cap, quota).
+        let s = Settings::load();
+        if !director::auto_picks(&s, limit).contains(&idea) || youtube::quota_used() >= 0.9 {
+            continue;
+        }
+        let id = match director::claim_package(&s, &idea) {
+            Ok(id) => id,
+            Err(e) => {
+                log(&format!("  Director pick skipped: {e:#}"));
+                continue;
+            }
+        };
+        let _ = app.emit("jobs-changed", ());
+        let made = run_queue(app, &s, "script", std::slice::from_ref(&id), &log, |_, id| {
+            // Checked again right before sending: the switch, blockers and quota may have changed while it rendered.
+            if may_publish(&Settings::load(), id, &log) && youtube::quota_used() < 0.9 {
+                let at = director::next_slot(&s);
+                let privacy = if at.is_some() { "private" } else { "public" };
+                upload_one(&s, &UploadItem { id: id.into(), privacy: privacy.into(), publish_at: at }, &log)?;
+            }
+            Ok(())
+        });
+        if made == 0 {
+            director::note_failure(&s);
+        }
+        if llm::cancelled() {
+            return;
+        }
+    }
+    let _ = app.emit("director-changed", ());
+}
 /// Every channel at a glance: live totals, the last 28 and 7 days, uploads today and what each is doing.
 #[tauri::command]
 async fn channels_overview(full: Option<bool>) -> Res<Vec<Value>> {
@@ -1726,6 +1934,31 @@ fn main() {
                     }
                 });
             });
+            // Growth Director: check-ins, the daily brief and today's picks, for every channel (every 10 minutes).
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                each_channel(|c| {
+                    if DIRECTING.lock().unwrap().contains(&c.id) {
+                        return;
+                    }
+                    DIRECTING.lock().unwrap().push(c.id.clone());
+                    let (handle, id) = (handle.clone(), c.id.clone());
+                    std::thread::spawn(move || {
+                        // Cleared even if the pass panics, so the channel's Director keeps running.
+                        struct Done(String);
+                        impl Drop for Done {
+                            fn drop(&mut self) {
+                                DIRECTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != self.0);
+                            }
+                        }
+                        let _done = Done(id.clone());
+                        let _pin = settings::pin_channel(&id);
+                        director_pass(&handle);
+                    });
+                });
+                std::thread::sleep(std::time::Duration::from_secs(180));
+            });
             // Stories "Auto make & publish": one runner per channel that has it on, sharing the queue.
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -1767,7 +2000,8 @@ fn main() {
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
             reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
-            formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview
+            formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
+            director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

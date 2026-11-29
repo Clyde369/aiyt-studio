@@ -132,13 +132,86 @@ pub fn connect(s: &Settings) -> Result<String> {
     Ok(title)
 }
 
+// ---------- daily quota ledger (one per Google project, shared by every channel and feature) ----------
+
+/// Units YouTube charges this project per day, and what each call costs (legacy metering: the conservative case).
+pub const QUOTA_LIMIT: u64 = 10_000;
+const COST_SEARCH: u64 = 100;
+const COST_UPLOAD: u64 = 1_600;
+
+/// Days since 1970-01-01 for a calendar date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The quota day YouTube uses: the calendar date in Pacific Time (PDT from the 2nd Sunday of March, 10:00 UTC, to the
+/// 1st Sunday of November, 09:00 UTC; PST otherwise), as "YYYY-MM-DD".
+pub fn quota_day(now: u64) -> String {
+    let year: i64 = rfc3339(now)[..4].parse().unwrap_or(1970);
+    let sunday_on_or_after = |m: i64, d: i64| { let x = days_from_civil(year, m, d); x + (3 - x).rem_euclid(7) }; // 1970-01-04 was a Sunday
+    let dst_start = (sunday_on_or_after(3, 8) * 86400 + 10 * 3600) as u64;
+    let dst_end = (sunday_on_or_after(11, 1) * 86400 + 9 * 3600) as u64;
+    let offset = if (dst_start..dst_end).contains(&now) { 7 } else { 8 };
+    rfc3339(now - offset * 3600)[..10].to_string()
+}
+
+fn ledger_path() -> std::path::PathBuf {
+    config_dir().join("quota_ledger.json")
+}
+
+/// Today's ledger: {"day", "units", "search", "upload", "analytics"}. A new Pacific day starts at zero.
+pub fn quota() -> Value {
+    let day = quota_day(now_secs());
+    let v: Value = fs::read_to_string(ledger_path()).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+    if v["day"] == day.as_str() { v } else { json!({"day": day, "units": 0, "search": 0, "upload": 0, "analytics": 0}) }
+}
+
+/// Share of today's units used (0.0-1.0).
+pub fn quota_used() -> f64 {
+    quota()["units"].as_u64().unwrap_or(0) as f64 / QUOTA_LIMIT as f64
+}
+
+static LEDGER: Mutex<()> = Mutex::new(());
+
+/// Books a call before it is sent (a failed or unclear call still used its reservation). Refuses when it would go
+/// over the daily limit, so one feature cannot starve the uploads of every channel.
+fn debit(kind: &str, units: u64) -> Result<()> {
+    let _g = LEDGER.lock().unwrap();
+    let mut v = quota();
+    let used = v["units"].as_u64().unwrap_or(0);
+    if units > 0 && used + units > QUOTA_LIMIT {
+        bail!("today's YouTube API quota is used up ({used} of {QUOTA_LIMIT} units); it resets at midnight Pacific time");
+    }
+    v["units"] = (used + units).into();
+    v[kind] = (v[kind].as_u64().unwrap_or(0) + 1).into();
+    let _ = crate::settings::write_atomic(&ledger_path(), &v.to_string());
+    Ok(())
+}
+
+/// YouTube refused a call for quota: everything else waits for the reset instead of failing call after call.
+fn note_quota_error(e: &anyhow::Error) {
+    let m = e.to_string();
+    if m.contains("quotaExceeded") || m.contains("exceeded your") && m.contains("quota") {
+        let _g = LEDGER.lock().unwrap();
+        let mut v = quota();
+        v["units"] = QUOTA_LIMIT.into();
+        v["exhausted"] = true.into();
+        let _ = crate::settings::write_atomic(&ledger_path(), &v.to_string());
+    }
+}
+
 fn get(s: &Settings, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    debit(if path == "search" { "search" } else { "reads" }, if path == "search" { COST_SEARCH } else { 1 })?;
     let call = || {
         let mut req = ureq::get(&format!("{API}/{path}")).set("Authorization", &format!("Bearer {}", access_token(s)?));
         for (k, v) in query {
             req = req.query(k, v);
         }
-        req.call().map_err(http_err)
+        req.call().map_err(http_err).inspect_err(note_quota_error)
     };
     let resp = match call() {
         // Cached token revoked or expired early: drop it and refresh once.
@@ -153,6 +226,7 @@ fn get(s: &Settings, path: &str, query: &[(&str, &str)]) -> Result<Value> {
 
 /// Authenticated JSON request (POST/PUT) with the same one-shot 401 refresh.
 fn send(s: &Settings, method: &str, url: &str, body: &Value) -> Result<Value> {
+    debit("writes", 50)?;
     let call = || ureq::request(method, url).set("Authorization", &format!("Bearer {}", access_token(s)?)).send_json(body).map_err(http_err);
     let resp = match call() {
         Err(e) if e.to_string().starts_with("HTTP 401") => {
@@ -199,6 +273,7 @@ pub fn upload(s: &Settings, dir: &Path, privacy: &str, publish_at: Option<&str>)
     }
     let meta = json!({"snippet": {"title": title, "description": description, "tags": tags, "categoryId": "24"}, "status": status});
 
+    debit("upload", COST_UPLOAD)?;
     let auth = format!("Bearer {}", access_token(s)?);
     let start = ureq::post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
         .set("Authorization", &auth)
@@ -266,6 +341,93 @@ pub fn trending(s: &Settings, niche: &str) -> Result<(Vec<Value>, Vec<Value>)> {
     tags.sort_by(|a, b| (b.1 as f64 * ((b.2 + 1) as f64).ln()).total_cmp(&(a.1 as f64 * ((a.2 + 1) as f64).ln())));
     let tags = tags.into_iter().take(30).map(|(t, c, v)| json!({"tag": t, "count": c, "views": v})).collect();
     Ok((videos, tags))
+}
+
+// ---------- Growth Director data (public stats only; competitors' private numbers are never available) ----------
+
+/// Shorts published in the last `days` days for a query, most viewed first, with their channel ids. 100 quota units.
+pub fn search_shorts(s: &Settings, query: &str, days: u64, order: &str) -> Result<Vec<Value>> {
+    let since = rfc3339(now_secs().saturating_sub(days * 86400));
+    let found = get(s, "search", &[("part", "snippet"), ("type", "video"), ("videoDuration", "short"), ("order", order), ("maxResults", "50"), ("publishedAfter", &since), ("q", query)])?;
+    Ok(found["items"].as_array().into_iter().flatten().map(|i| json!({"id": i["id"]["videoId"], "channel_id": i["snippet"]["channelId"], "channel": i["snippet"]["channelTitle"]})).collect())
+}
+
+/// Public stats for videos (1 unit per 50): views, likes, comments, length, when published, channel.
+pub fn video_stats(s: &Settings, ids: &[String]) -> Result<Vec<Value>> {
+    let num = |v: &Value| v.as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    let mut out = vec![];
+    for chunk in ids.chunks(50) {
+        // The embed size gives the video's real shape: vertical (or square) plus <= 3 minutes is how a Short is confirmed.
+        let v = get(s, "videos", &[("part", "snippet,statistics,contentDetails,player"), ("maxHeight", "1920"), ("id", &chunk.join(","))])?;
+        for it in v["items"].as_array().into_iter().flatten() {
+            let (w, h) = (it["player"]["embedWidth"].as_str().and_then(|x| x.parse::<u64>().ok()), it["player"]["embedHeight"].as_str().and_then(|x| x.parse::<u64>().ok()));
+            out.push(json!({"vertical": match (w, h) { (Some(w), Some(h)) => Some(h >= w), _ => None },"id": it["id"], "title": it["snippet"]["title"], "channel_id": it["snippet"]["channelId"], "channel": it["snippet"]["channelTitle"],
+                "published": parse_rfc3339(it["snippet"]["publishedAt"].as_str().unwrap_or("")).unwrap_or(0),
+                "views": num(&it["statistics"]["viewCount"]), "likes": num(&it["statistics"]["likeCount"]), "comments": num(&it["statistics"]["commentCount"]),
+                "seconds": iso_duration(it["contentDetails"]["duration"].as_str().unwrap_or(""))}));
+        }
+    }
+    Ok(out)
+}
+
+/// Public channel stats (1 unit per 50): title, subscribers, video count.
+pub fn channel_stats(s: &Settings, ids: &[String]) -> Result<Vec<Value>> {
+    let num = |v: &Value| v.as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    let mut out = vec![];
+    for chunk in ids.chunks(50) {
+        let v = get(s, "channels", &[("part", "snippet,statistics"), ("id", &chunk.join(","))])?;
+        for it in v["items"].as_array().into_iter().flatten() {
+            out.push(json!({"id": it["id"], "title": it["snippet"]["title"], "subs": num(&it["statistics"]["subscriberCount"]), "videos": num(&it["statistics"]["videoCount"])}));
+        }
+    }
+    Ok(out)
+}
+
+/// The newest uploads of any channel (its public uploads playlist), newest first. 1 quota unit.
+pub fn recent_uploads(s: &Settings, channel_id: &str, max: u32) -> Result<Vec<String>> {
+    let Some(rest) = channel_id.strip_prefix("UC") else { bail!("not a channel id: {channel_id}") };
+    let v = get(s, "playlistItems", &[("part", "contentDetails"), ("playlistId", &format!("UU{rest}")), ("maxResults", &max.min(50).to_string())])?;
+    Ok(v["items"].as_array().into_iter().flatten().filter_map(|i| i["contentDetails"]["videoId"].as_str().map(String::from)).collect())
+}
+
+/// A channel id from what the user pasted: a channel id, an @handle, or a channel / video / Shorts link.
+pub fn resolve_channel(s: &Settings, input: &str) -> Result<String> {
+    let t = input.trim().trim_end_matches('/');
+    if let Some(id) = t.split(['/', '?', '&']).find(|p| p.starts_with("UC") && p.len() == 24) {
+        return Ok(id.to_string());
+    }
+    if let Some(h) = t.split('/').find(|p| p.starts_with('@')).or(t.starts_with('@').then_some(t)) {
+        let v = get(s, "channels", &[("part", "id"), ("forHandle", h)])?;
+        return v["items"][0]["id"].as_str().map(String::from).context("no channel with that handle");
+    }
+    let vid = t.split(['/', '=', '?', '&']).rev().find(|p| p.len() == 11 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    match vid {
+        Some(v) => video_stats(s, &[v.to_string()])?.first().and_then(|x| x["channel_id"].as_str().map(String::from)).context("that video was not found"),
+        None => bail!("paste a channel link, an @handle or a video link"),
+    }
+}
+
+/// Your own videos' YouTube Analytics between two days (retention, subscribers gained), keyed by video id.
+pub fn video_report(s: &Settings, ids: &[String], start: &str, end: &str) -> Result<HashMap<String, Value>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(200) {
+        debit("analytics", 0)?;
+        let mut r = ureq::get("https://youtubeanalytics.googleapis.com/v2/reports")
+            .set("Authorization", &format!("Bearer {}", access_token(s)?))
+            .query("ids", "channel==MINE").query("startDate", start).query("endDate", end)
+            .query("metrics", "views,averageViewPercentage,averageViewDuration,subscribersGained,likes,shares")
+            .query("dimensions", "video");
+        r = r.query("filters", &format!("video=={}", chunk.join(",")));
+        let v: Value = r.call().map_err(http_err)?.into_json()?;
+        let cols: Vec<String> = v["columnHeaders"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str().map(String::from)).collect();
+        for row in v["rows"].as_array().into_iter().flatten() {
+            let obj: serde_json::Map<String, Value> = cols.iter().cloned().zip(row.as_array().cloned().unwrap_or_default()).collect();
+            if let Some(id) = obj.get("video").and_then(|x| x.as_str()) {
+                out.insert(id.to_string(), Value::Object(obj.clone()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Recent comments on your channel that you have not answered (or skipped) yet.
@@ -943,4 +1105,26 @@ fn uploads_match_channels_live() {
         wrong += missing.len();
     }
     println!("TOTAL NOT FOUND: {wrong}");
+}
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn quota_day_follows_pacific_time_across_daylight_saving() {
+        let at = |y: i64, m: i64, d: i64, h: i64| (days_from_civil(y, m, d) * 86400 + h * 3600) as u64;
+        // Summer (PDT, UTC-7): 06:59 UTC on 1 July is still 30 June in California; 07:00 is 1 July.
+        assert_eq!(quota_day(at(2026, 7, 1, 6)), "2026-06-30");
+        assert_eq!(quota_day(at(2026, 7, 1, 7)), "2026-07-01");
+        // Winter (PST, UTC-8): 07:00 UTC on 1 December is still 30 November; 08:00 is 1 December.
+        assert_eq!(quota_day(at(2026, 12, 1, 7)), "2026-11-30");
+        assert_eq!(quota_day(at(2026, 12, 1, 8)), "2026-12-01");
+        // 2026: DST starts Sunday 8 March, ends Sunday 1 November.
+        assert_eq!(quota_day(at(2026, 3, 8, 7)), "2026-03-07"); // 23:00 PST, before the switch
+        assert_eq!(quota_day(at(2026, 3, 9, 7)), "2026-03-09"); // 00:00 PDT (PST would still say 8 March)
+        assert_eq!(quota_day(at(2026, 11, 1, 8)), "2026-11-01"); // 01:00 PDT, before the switch back
+        assert_eq!(quota_day(at(2026, 11, 2, 7)), "2026-11-01"); // 23:00 PST (PDT would already say 2 November)
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(rfc3339(at(2024, 2, 29, 12)), "2024-02-29T12:00:00Z");
+    }
 }

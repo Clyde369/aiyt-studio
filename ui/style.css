@@ -280,3 +280,27 @@ nav button.hot::after { content: "🔥"; margin-left: auto; font-size: 12px; }
 .chan-chip em { font-style: normal; color: var(--warn); } .chan-chip em.on { color: #86efac; }
 .chan-chip.sel { border-color: var(--accent2); box-shadow: inset 0 0 0 1px var(--accent2); }
 .chan-chip.more { color: var(--text); }
+/* Growth Director */
+.dr-switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; align-items: center; }
+.dr-switches > label { gap: 10px; align-items: center; }
+select.mini { display: inline-block; width: auto; padding: 3px 8px; margin-top: 2px; }
+.pkg { background: var(--panel2); margin: 0 0 10px; padding: 16px; }
+.pkg.best { border-color: #f59e0b88; background: linear-gradient(135deg, #f59e0b12, #7c3aed14); }
+.pkg .score { font-size: 22px; margin-left: 6px; }
+.pkg .narr { white-space: pre-wrap; line-height: 1.6; }
+.pkg ol.hooks li.sel { font-weight: 700; color: var(--text); }
+.ev { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.ev .chip { font-size: 11px; margin: 0; }
+ul.issues { margin: 8px 0 0; padding-left: 0; list-style: none; display: grid; gap: 6px; font-size: 13px; }
+ul.issues li:focus { outline: 2px solid var(--accent2); outline-offset: 2px; border-radius: 6px; }
+ul.issues q { color: var(--text); }
+mark { background: none; color: inherit; cursor: help; }
+mark.u-blocker { text-decoration: underline solid var(--err) 2px; text-underline-offset: 3px; }
+mark.u-warning { text-decoration: underline dashed var(--warn) 2px; text-underline-offset: 3px; }
+mark.u-tip { text-decoration: underline dotted var(--muted) 2px; text-underline-offset: 3px; }
+.comp { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.comp .grow { min-width: 0; }
+.chat { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.chat .q { align-self: flex-end; background: #7c3aed33; padding: 8px 12px; border-radius: 12px 12px 2px 12px; max-width: 80%; }
+.chat .a { align-self: flex-start; background: var(--panel2); padding: 10px 14px; border-radius: 12px 12px 12px 2px; max-width: 90%; white-space: pre-wrap; }
+.card-issues { margin-top: 6px; } .card-issues summary { list-style: none; }
