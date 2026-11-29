@@ -47,7 +47,7 @@
         <textarea id="topics" rows="5" placeholder="Why octopuses have three hearts&#10;The deepest hole ever dug&#10;What happens if you stop sleeping"></textarea>
         <div class="grid4">
           <div><label class="lbl">Script writer</label><select data-setting="writer" class="writer-select"></select></div>
-          <div><label class="lbl">Voice</label><div class="row"><select data-setting="voice"><option value="kokoro">Kokoro (free, on this PC)</option><option value="piper">Piper (fastest, on this PC)</option><option value="gemini">Gemini AI voice</option><option value="local">Windows voice (basic)</option></select><button class="ghost btnPreview" title="Hear the current voice">▶</button></div></div>
+          <div><label class="lbl">Voice <span class="hint">this channel</span></label><div class="row"><select data-setting="voice"><option value="kokoro">Kokoro (free, on this PC)</option><option value="piper">Piper (fastest, on this PC)</option><option value="gemini">Gemini AI voice</option><option value="local">Windows voice (basic)</option></select><button class="ghost btnPreview" title="Hear the current voice">▶</button></div></div>
           <div><label class="lbl">Visuals</label><select data-setting="visuals" class="visuals-select"></select></div>
           <div><label class="lbl">Length <span class="hint" id="secondsOut"></span></label><input type="range" min="15" max="90" step="5" data-setting="seconds" id="seconds" /></div>
         </div>
@@ -372,8 +372,8 @@
         <div class="card">
           <h3>Voice &amp; sound</h3>
           <div class="grid2">
-            <div><label class="lbl">Kokoro voice <span class="hint">free, runs on this PC</span></label><div class="row"><select data-setting="kokoro_voice" id="kokoroVoices"></select><button class="ghost btnPreview" data-voice="kokoro" title="Hear it">▶</button></div></div>
-            <div><label class="lbl">Piper voice <span class="hint">lightest, near-instant</span></label><div class="row"><select data-setting="piper_voice" id="piperVoices"></select><button class="ghost btnPreview" data-voice="piper" title="Hear it">▶</button></div></div>
+            <div><label class="lbl">Kokoro voice <span class="hint">this channel · free, runs on this PC</span></label><div class="row"><select data-setting="kokoro_voice" id="kokoroVoices"></select><button class="ghost btnPreview" data-voice="kokoro" title="Hear it">▶</button></div></div>
+            <div><label class="lbl">Piper voice <span class="hint">this channel · lightest, near-instant</span></label><div class="row"><select data-setting="piper_voice" id="piperVoices"></select><button class="ghost btnPreview" data-voice="piper" title="Hear it">▶</button></div></div>
             <div><label class="lbl">Render videos on</label><select data-setting="gpu_encode"><option value="auto">GPU (NVIDIA NVENC) if available</option><option value="off">CPU only</option></select></div>
             <div><label class="lbl">Local voices run on</label><select data-setting="kokoro_device"><option value="auto">Auto: GPU if set up, else CPU</option><option value="gpu">GPU only (NVIDIA)</option><option value="cpu">CPU only</option></select></div>
             <div><label class="lbl">GPU voices <span class="hint" id="gpuState"></span></label><button id="btnGpuSetup">Set up GPU voices (~2.6 GB, one time)</button></div>

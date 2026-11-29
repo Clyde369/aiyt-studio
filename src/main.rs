@@ -299,20 +299,56 @@ fn fresh_topics(topics: &[String], log: &dyn Fn(&str)) -> Vec<String> {
         .collect()
 }
 
+/// Voices became per channel (new channels start on Kokoro Emma). Once, on the first start after that: every
+/// channel that already existed keeps the voice it was using, and so does every short not voiced yet.
+fn keep_old_voices() {
+    let path = settings::config_dir().join("settings.json");
+    let Some(mut base) = std::fs::read_to_string(&path).ok().and_then(|x| serde_json::from_str::<Settings>(&x).ok()) else {
+        return; // a new install has nothing to keep
+    };
+    if base.voices_per_channel {
+        return;
+    }
+    let old = (base.voice.clone(), base.kokoro_voice.clone(), base.piper_voice.clone());
+    for c in settings::channels() {
+        let file = settings::config_dir().join("channels").join(&c.id).join("profile.json");
+        let mut p: Value = std::fs::read_to_string(&file).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_else(|| json!({}));
+        if p["voice"].as_str().unwrap_or("").is_empty() {
+            (p["voice"], p["kokoro_voice"], p["piper_voice"]) = (json!(old.0), json!(old.1), json!(old.2));
+            let _ = settings::write_atomic(&file, &p.to_string());
+        }
+    }
+    for j in pipeline::list_jobs_all() {
+        let id = j["id"].as_str().unwrap_or("");
+        let voiced = pipeline::job_dir(id).is_ok_and(|d| d.join("voice.wav").exists());
+        if let Some(mut st) = pipeline::load_state(id).ok().filter(|st| st.voice.is_empty() && st.video_id.is_empty() && !voiced) {
+            (st.voice, st.kokoro_voice, st.piper_voice) = old.clone();
+            let _ = pipeline::save_state(id, &st);
+        }
+    }
+    base.voices_per_channel = true;
+    let _ = settings::write_atomic(&path, &serde_json::to_string_pretty(&base).unwrap_or_default());
+}
+
 /// Makes a short sample with the current voice settings so you can hear it before generating.
 #[tauri::command]
-async fn preview_voice(app: AppHandle, voice: Option<String>) -> Res<String> {
+async fn preview_voice(app: AppHandle, voice: Option<String>, text: Option<String>) -> Res<String> {
     fresh();
     blocking(move || {
         let mut s = Settings::load();
         if let Some(v) = voice.filter(|v| !v.is_empty()) {
             s.voice = v; // preview a specific engine from Settings
         }
+        let log = logger(app);
+        if s.voice == "kokoro" {
+            tools::kokoro_model(&log)?; // pressing ▶ is how the Kokoro voices get set up (one download)
+        }
         let dir = out_dir().join("_preview");
         std::fs::create_dir_all(&dir)?;
         let _ = std::fs::remove_file(dir.join("voice.wav"));
-        std::fs::write(dir.join("narration.txt"), "This is how your shorts will sound. Stick around, because the ending is the best part!")?;
-        media::voice(&s, &dir, &logger(app))?;
+        let text = text.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "This is how your shorts will sound. Stick around, because the ending is the best part!".into());
+        std::fs::write(dir.join("narration.txt"), text.chars().take(500).collect::<String>())?;
+        media::voice(&s, &dir, &log)?;
         Ok(dir.join("voice.wav").to_string_lossy().to_string())
     })
     .await
@@ -1974,6 +2010,7 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
+            keep_old_voices();
             // Opening AIYT Studio again brings this window to the front instead of starting a second copy.
             if let Some(lock) = instance {
                 let handle = app.handle().clone();

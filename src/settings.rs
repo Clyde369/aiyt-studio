@@ -24,11 +24,15 @@ pub struct Settings {
     pub writer: String,
     /// Optional model override for the writer (e.g. "sonnet", "gpt-5", "anthropic/claude-sonnet-4", "llama3.2:3b").
     pub writer_model: String,
-    /// kokoro | piper | gemini | local
+    /// kokoro | piper | gemini | local. Per channel (with kokoro_voice and piper_voice); new channels: Kokoro Emma.
     pub voice: String,
     pub gemini_voice: String,
-    /// Local Kokoro voice name, e.g. af_heart (see tools::KOKORO_VOICES).
+    /// Local Kokoro voice name, e.g. bf_emma (see tools::KOKORO_VOICES).
     pub kokoro_voice: String,
+    /// Set once the channels that existed before voices became per channel were given their old voice (missing in
+    /// older settings files, so that runs once; a new install has nothing to keep).
+    #[serde(default)]
+    pub voices_per_channel: bool,
     /// Where Kokoro runs: auto (GPU if an NVIDIA card is found, else CPU) | gpu (GPU only) | cpu.
     pub kokoro_device: String,
     /// Render videos on the NVIDIA GPU (NVENC): auto | off.
@@ -117,9 +121,10 @@ impl Default for Settings {
         Self {
             writer: "gemini".into(),
             writer_model: String::new(),
-            voice: "gemini".into(),
+            voice: "kokoro".into(),
             gemini_voice: "Puck".into(),
-            kokoro_voice: "af_heart".into(),
+            kokoro_voice: "bf_emma".into(),
+            voices_per_channel: true,
             kokoro_device: "auto".into(),
             gpu_encode: "auto".into(),
             style_hook: true,
@@ -183,6 +188,10 @@ pub struct ChannelProfile {
     pub cta_auto: bool,
     pub story: StoryPrefs,
     pub auto_publish: bool,
+    /// This channel's narration voice (a channel without one gets Kokoro Emma).
+    pub voice: String,
+    pub kokoro_voice: String,
+    pub piper_voice: String,
 }
 
 impl Default for ChannelProfile {
@@ -198,6 +207,7 @@ impl From<&Settings> for ChannelProfile {
             style_hook_color: s.style_hook_color.clone(), style_accent: s.style_accent.clone(), cta_rate: s.cta_rate, cta_auto: s.cta_auto,
             story: s.story.clone(),
             auto_publish: s.auto_publish,
+            voice: s.voice.clone(), kokoro_voice: s.kokoro_voice.clone(), piper_voice: s.piper_voice.clone(),
         }
     }
 }
@@ -275,6 +285,7 @@ impl Settings {
         (self.cta_rate, self.cta_auto) = (p.cta_rate, p.cta_auto);
         self.story = p.story;
         self.auto_publish = p.auto_publish;
+        (self.voice, self.kokoro_voice, self.piper_voice) = (p.voice, p.kokoro_voice, p.piper_voice);
     }
 }
 
@@ -354,6 +365,21 @@ impl Default for AutoPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_channels_get_kokoro_emma_and_saved_voices_stay() {
+        // A channel with no voice saved (new, or no profile yet) narrates with Kokoro Emma.
+        let p: ChannelProfile = serde_json::from_str(r#"{"niche_query": "scams"}"#).unwrap();
+        assert_eq!((p.voice.as_str(), p.kokoro_voice.as_str()), ("kokoro", "bf_emma"));
+        // A channel's saved voice wins over the default, and is applied when the channel loads.
+        let p: ChannelProfile = serde_json::from_str(r#"{"voice": "piper", "kokoro_voice": "af_heart", "piper_voice": "en_US-amy-medium"}"#).unwrap();
+        let mut s = Settings::default();
+        s.apply_profile(p);
+        assert_eq!((s.voice.as_str(), s.kokoro_voice.as_str(), s.piper_voice.as_str()), ("piper", "af_heart", "en_US-amy-medium"));
+        // Settings from before per-channel voices still need their one-time move; a new install does not.
+        let old: Settings = serde_json::from_str(r#"{"voice": "piper"}"#).unwrap();
+        assert!(!old.voices_per_channel && Settings::default().voices_per_channel);
+    }
 
     #[test]
     fn pins_nest_and_restore() {

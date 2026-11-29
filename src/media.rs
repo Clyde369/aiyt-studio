@@ -56,6 +56,13 @@ pub fn voice(s: &Settings, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
             finish_voice(dir, &["-i", "voice_raw.wav"], "voice_raw.wav")?;
         }
         engine @ ("kokoro" | "piper") => {
+            // Never a quiet switch to another voice: say what is missing and how to fix it.
+            if engine == "kokoro" && crate::tools::kokoro_ready().is_none() {
+                bail!("the Kokoro voice {} is not set up on this PC yet. Press ▶ next to Voice to set it up (one 130 MB download, then it runs fully on this PC), or pick another voice in the Voice list", s.kokoro_voice);
+            }
+            if engine == "kokoro" && !crate::tools::KOKORO_VOICES.contains(&s.kokoro_voice.as_str()) {
+                bail!("the Kokoro voice '{}' does not exist; pick one in Settings → Voice & sound", s.kokoro_voice);
+            }
             let want_gpu = match s.kokoro_device.as_str() {
                 "gpu" => {
                     if crate::tools::cuda_runtime().is_none() {
@@ -88,8 +95,9 @@ fn local_tts(s: &Settings, dir: &Path, text: &str, engine: &str, gpu: bool, log:
     let exe = crate::tools::tts_engine(log, gpu)?;
     let p = |path: &Path, f: &str| path.join(f).to_string_lossy().to_string();
     let mut args: Vec<String> = if engine == "kokoro" {
-        let model = crate::tools::kokoro_model(log)?;
-        let sid = crate::tools::KOKORO_VOICES.iter().position(|v| *v == s.kokoro_voice).unwrap_or(3); // af_heart
+        let model = crate::tools::kokoro_ready().context("Kokoro voices are not set up")?;
+        log(&format!("  voice: Kokoro {}", s.kokoro_voice));
+        let sid = crate::tools::KOKORO_VOICES.iter().position(|v| *v == s.kokoro_voice).with_context(|| format!("unknown Kokoro voice '{}'", s.kokoro_voice))?;
         let lexicon = if s.kokoro_voice.starts_with('b') { "lexicon-gb-en.txt" } else { "lexicon-us-en.txt" };
         vec![
             format!("--kokoro-model={}", p(&model, "model.int8.onnx")),

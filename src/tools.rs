@@ -208,6 +208,11 @@ pub fn kokoro_model(log: &dyn Fn(&str)) -> Result<PathBuf> {
     Ok(model)
 }
 
+/// The Kokoro model folder if its voices are already on this PC (never downloads).
+pub fn kokoro_ready() -> Option<PathBuf> {
+    Some(tools_dir().join(KOKORO)).filter(|m| m.join("voices.bin").exists())
+}
+
 /// One Piper voice: (model .onnx, voice folder). ~65 MB once per voice.
 pub fn piper_model(log: &dyn Fn(&str), voice: &str) -> Result<(PathBuf, PathBuf)> {
     let voice = if PIPER_VOICES.contains(&voice) { voice } else { PIPER_VOICES[0] };
