@@ -1339,14 +1339,14 @@ function renderMonetization() {
 const VOICE_KIND = { af: 'US female', am: 'US male', bf: 'UK female', bm: 'UK male' };
 async function loadKokoroVoices() {
   const list = arr(await call('kokoro_voices', {}, { quiet: true }).catch(() => []));
-  const label = (v) => `${v.split('_')[1].replace(/^./, (c) => c.toUpperCase())} · ${VOICE_KIND[v.slice(0, 2)] || ''}${v === 'af_heart' ? ' (best)' : ''}`;
+  const label = (v) => `${v.split('_')[1].replace(/^./, (c) => c.toUpperCase())} · ${VOICE_KIND[v.slice(0, 2)] || ''}${v === 'bf_emma' ? ' (default)' : ''}`;
   $('#kokoroVoices').innerHTML = list.map((v) => `<option value="${esc(v)}">${esc(label(v))}</option>`).join('');
-  $('#kokoroVoices').value = settings.kokoro_voice || 'af_heart';
+  $('#kokoroVoices').value = settings.kokoro_voice || 'bf_emma';
   $('#stNarrator').innerHTML = $('#kokoroVoices').innerHTML;
   $('#stNarrator').value = (story.prefs && story.prefs.narrator_voice) || 'bm_george';
 }
 let previewAudio = null;
-$$('.btnPreview').forEach((b) => (b.onclick = () => task('Making a voice preview (the first Kokoro run downloads it once)…', async () => {
+$$('.btnPreview').forEach((b) => (b.onclick = () => task('Making a voice preview (Kokoro is set up once if it is not on this PC yet)…', async () => {
   const path = await call('preview_voice', { voice: b.dataset.voice || null });
   if (previewAudio) previewAudio.pause();
   previewAudio = new Audio(`${convertFileSrc(path)}?v=${Date.now()}`);

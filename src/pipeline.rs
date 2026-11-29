@@ -48,6 +48,11 @@ pub struct JobState {
     pub formula: String,
     /// Target length for this short (0 = the length in Settings).
     pub seconds: u32,
+    /// The voice this short keeps (set on shorts that were waiting when voices became per channel); empty = the
+    /// channel's voice.
+    pub voice: String,
+    pub kokoro_voice: String,
+    pub piper_voice: String,
 }
 
 /// Job ids come from the UI; only allow plain folder names inside the output folder.
@@ -103,6 +108,11 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     (st.step, st.steps, st.stage) = (0, if st.source_url.is_empty() { 5 } else { 7 }, "Starting…".into());
     st.error.clear();
     save_state(id, &st)?;
+    let mut own = s.clone();
+    if !st.voice.is_empty() {
+        (own.voice, own.kokoro_voice, own.piper_voice) = (st.voice.clone(), st.kokoro_voice.clone(), st.piper_voice.clone());
+    }
+    let s = &own;
     let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
     st.status = if result.is_ok() { "draft".into() } else { "failed".into() };
     st.error = match &result {
