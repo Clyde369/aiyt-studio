@@ -268,3 +268,4 @@ nav button.hot::after { content: "🔥"; margin-left: auto; font-size: 12px; }
 
 .live-age { flex-basis: 100%; display: block; font-size: 10px; color: var(--muted); opacity: .8; margin-top: 4px; }
 .all-table .badge { text-transform: none; letter-spacing: 0; font-size: 12px; }
+.badge.chan { background: #7c3aed26; color: #c4b5fd; text-transform: none; letter-spacing: 0; }

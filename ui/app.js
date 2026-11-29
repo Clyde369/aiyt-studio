@@ -1516,12 +1516,14 @@ const YT_STATE = {
   deleted: ['bad', 'Deleted on YouTube'],
   missing: ['bad', 'Not found on YouTube'],
 };
+let channelNames = {};
+// Every card says which channel it belongs to; once on YouTube the badge turns green when YouTube confirms the account.
 function ytLine(j) {
-  const y = j.video_id && ytState[j.video_id];
-  if (!y) return '';
-  // Checked on YouTube: the video really is on this channel's account.
+  const y = (j.video_id && ytState[j.video_id]) || {};
+  const mine = channelNames[j.channel_id] || '';
   const where = y.channel_ok === true ? `<span class="badge good" title="Checked on YouTube: this video is on ${esc(y.channel)}">✓ ${esc(y.channel)}</span>`
-    : y.channel_ok === false ? `<span class="badge bad" title="This video is on another YouTube account">⚠ on ${esc(y.channel || 'another channel')}</span>` : '';
+    : y.channel_ok === false ? `<span class="badge bad" title="This video is on another YouTube account">⚠ on ${esc(y.channel || 'another channel')}</span>`
+    : mine ? `<span class="badge chan" title="${j.video_id ? 'Uploaded to' : 'Made for'} ${esc(mine)}: it can only be uploaded to this channel's account">📺 ${esc(mine)}</span>` : '';
   if (!YT_STATE[y.state]) return where ? `<div class="sub">${where}</div>` : '';
   const [cls, text] = YT_STATE[y.state];
   const why = { duplicate: 'a duplicate of another upload', copyright: 'copyright claim', uploaderAccountSuspended: 'account suspended' }[y.reason] || y.reason || '';
@@ -1550,6 +1552,8 @@ function artNote(r) {
 async function loadChannels() {
   const r = await call('list_channels', {}, { quiet: true }).catch(() => ({ channels: [], active: '' }));
   const list = arr(r.channels);
+  channelNames = Object.fromEntries(list.map((c) => [c.id, c.title || c.id]));
+  if (jobs.length) renderJobs();
   $('#chanSel').innerHTML = (list.length ? '' : '<option value="">No channel linked</option>') +
     list.map((c) => `<option value="${esc(c.id)}">📺 ${esc(c.title || c.id)}</option>`).join('') +
     list.map((c) => `<option value="quick:${esc(c.id)}">⚡ Make 3 now: ${esc(c.title || c.id)}</option>`).join('') + '<option value="__add">＋ Add a channel…</option>';
