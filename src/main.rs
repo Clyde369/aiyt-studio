@@ -2231,7 +2231,6 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
-            keep_old_voices();
             // Opening AIYT Studio again brings this window to the front instead of starting a second copy.
             if let Some(lock) = instance {
                 let handle = app.handle().clone();
@@ -2266,6 +2265,7 @@ fn main() {
             std::fs::create_dir_all(&out)?;
             let _ = settings::CONFIG_DIR.set(cfg);
             let _ = settings::OUT_DIR.set(out);
+            keep_old_voices(); // needs the folders above
             remote::start(app.handle().clone());
             // Engagement comments for shorts that went live (scheduled ones go live while the PC may be off).
             let handle = app.handle().clone();
