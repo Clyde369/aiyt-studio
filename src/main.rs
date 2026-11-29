@@ -635,6 +635,68 @@ fn open_job_folder(id: String) -> Res<()> {
     llm::command("explorer").arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// (series id, part number) when a short is a story part: parts always go up in order.
+fn story_part(id: &str) -> Option<(String, u32)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(id).ok()?.join("script.json")).ok()?).ok()?;
+    Some((v["story"]["series"].as_str()?.to_string(), v["story"]["part"].as_u64()? as u32))
+}
+
+/// Story parts in part order (other shorts keep their place); scheduled times are handed out again in that order, so
+/// an earlier part is never set to go live after a later one.
+fn in_story_order(mut items: Vec<UploadItem>) -> Vec<UploadItem> {
+    let mut times: Vec<Option<String>> = items.iter().map(|i| i.publish_at.clone()).collect();
+    let keys: Vec<Option<(String, u32)>> = items.iter().map(|i| story_part(&i.id)).collect();
+    let order = story_order(&keys, &mut times);
+    let mut taken: Vec<Option<UploadItem>> = items.drain(..).map(Some).collect();
+    order.into_iter().map(|i| {
+        let mut it = taken[i].take().unwrap();
+        it.publish_at = times[i].clone();
+        it
+    }).collect()
+}
+
+/// The upload order for items with these story keys; `times` (publish times by item) are handed out again so each
+/// series' parts get its earliest times in part order.
+fn story_order(keys: &[Option<(String, u32)>], times: &mut [Option<String>]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    // Only reorder within each series' own slots: a part takes the place of whichever part of its series came first.
+    let mut slots: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if let Some((series, _)) = k {
+            slots.entry(series.clone()).or_default().push(i);
+        }
+    }
+    for idx in slots.values() {
+        let mut sorted = idx.clone();
+        sorted.sort_by_key(|&i| keys[i].as_ref().map(|k| k.1));
+        let mut when: Vec<Option<String>> = idx.iter().map(|&i| times[i].clone()).collect();
+        when.sort_by_key(|t| t.as_deref().and_then(youtube::parse_rfc3339));
+        for (k, &slot) in idx.iter().enumerate() {
+            order[slot] = sorted[k];
+            times[sorted[k]] = when[k].clone();
+        }
+    }
+    order
+}
+
+#[cfg(test)]
+#[test]
+fn story_parts_upload_in_order() {
+    let k = |s: &str, n: u32| Some((s.to_string(), n));
+    let t = |h: u32| Some(format!("2026-12-01T{h:02}:00:00Z"));
+    // Picked newest first: part 12, a normal short, part 11, part 10 (with times in the order they were picked).
+    let keys = vec![k("a", 12), None, k("a", 11), k("a", 10)];
+    let mut times = vec![t(9), t(10), t(11), t(12)];
+    let order = story_order(&keys, &mut times);
+    assert_eq!(order, vec![3, 1, 2, 0], "part 10 goes first, then 11, then 12; the normal short keeps its place");
+    assert_eq!((times[3].clone(), times[2].clone(), times[0].clone()), (t(9), t(11), t(12)), "earliest times go to the earliest parts");
+    assert_eq!(times[1], t(10));
+    // Two series interleaved keep their own slots.
+    let keys = vec![k("b", 2), k("a", 3), k("b", 1), k("a", 2)];
+    let mut times = vec![None, None, None, None];
+    assert_eq!(story_order(&keys, &mut times), vec![2, 3, 0, 1]);
+}
+
 #[derive(Deserialize)]
 struct UploadItem {
     id: String,
@@ -724,7 +786,10 @@ fn upload_status() -> Value {
 }
 
 fn pending_uploads() -> Vec<Value> {
-    pipeline::list_jobs().into_iter().filter(|j| j["pending_upload"] == true && j["video_id"].as_str().unwrap_or("").is_empty()).collect()
+    let mut v: Vec<Value> = pipeline::list_jobs().into_iter().filter(|j| j["pending_upload"] == true && j["video_id"].as_str().unwrap_or("").is_empty()).collect();
+    // Oldest first, and story parts in part order.
+    v.sort_by_key(|j| (story_part(j["id"].as_str().unwrap_or("")).map_or(0, |k| k.1), j["created"].as_u64().unwrap_or(0)));
+    v
 }
 
 /// Uploads the shorts the daily upload limit held back, oldest first, until the limit is hit again. Call with a queue turn.
@@ -949,6 +1014,23 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
         log(&format!("  ⏳ {why}"));
         Ok(())
     };
+    // Story parts go up in order: an earlier part of the series must already be on YouTube, going live no later than
+    // this one. If it is waiting for the daily limit, this one waits behind it.
+    if let Some((series, n)) = story_part(&item.id) {
+        let goes_live = at.as_deref().and_then(youtube::parse_rfc3339).unwrap_or(youtube::now_secs());
+        for p in story::load(&series).map(|se| se.parts).unwrap_or_default().into_iter().filter(|p| p.n < n) {
+            let Ok(prev) = pipeline::load_state(&p.job_id) else { continue }; // deleted: nothing to wait for
+            if prev.video_id.is_empty() && prev.pending_upload {
+                return queue_it(&mut st, &format!("Queued: Part {} of this story is waiting for the daily upload limit, so this part goes up right after it", p.n));
+            }
+            if prev.video_id.is_empty() {
+                anyhow::bail!("not uploaded: Part {} of this story is not on YouTube yet. Upload it first so viewers see the story in order", p.n);
+            }
+            if youtube::parse_rfc3339(&prev.publish_at).is_some_and(|t| t > goes_live) {
+                anyhow::bail!("not uploaded: Part {} is scheduled to go live after this part. Schedule this one later", p.n);
+            }
+        }
+    }
     let blocked = blocked_until();
     if youtube::now_secs() < blocked {
         return queue_it(&mut st, &format!("Queued: this channel's daily upload limit is used up; uploads resume at {} (UTC)", youtube::to_rfc3339(blocked)));
@@ -990,6 +1072,7 @@ async fn upload(app: AppHandle, items: Vec<UploadItem>) -> Res<usize> {
     blocking(move || {
         let _busy = Busy::wait(&format!("Upload {} short(s)", items.len()))?;
         let (s, log) = (Settings::load(), logger(app.clone()));
+        let items = in_story_order(items);
         let mut ok = 0;
         for item in &items {
             if llm::cancelled() {
