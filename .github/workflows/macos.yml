@@ -10,8 +10,9 @@ on:
   release:
     types: [published]
 
+# Read-only by default; only the small publish job (which runs nothing from the repo or the internet) can write.
 permissions:
-  contents: write # attach the .dmg to the release
+  contents: read
 
 concurrency:
   group: macos-${{ github.ref }}
@@ -23,10 +24,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: FFmpeg (as users install it)
-        run: brew install ffmpeg
+      - name: FFmpeg and Whisper (as users install them)
+        run: brew install ffmpeg whisper-cpp
       - name: Unit tests
         run: cargo test
       - name: Real Mac tools (voice engine, Kokoro, Mac voice, encoding, yt-dlp, FLUX engine)
@@ -40,6 +43,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -61,8 +66,19 @@ jobs:
         with:
           name: aiyt-studio-mac
           path: ${{ steps.dmg.outputs.file }}
+
+  publish:
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # attach the .dmg to the release; no checkout, no build, no downloads run here
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aiyt-studio-mac
       - name: Attach to the release
-        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.dmg.outputs.file }}" --clobber
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" AIYT-Studio-*-mac-universal.dmg --clobber --repo "$GITHUB_REPOSITORY"

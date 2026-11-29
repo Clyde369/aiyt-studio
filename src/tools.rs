@@ -289,9 +289,37 @@ pub fn transcribe_chunked(dir: &Path, input: &str, out_srt: &str, model_rel: &st
     // A fixed language: auto-detect misfires on short or music-heavy audio (captions came out in French/Tamil).
     let lang: String = lang.chars().filter(|c| c.is_ascii_alphabetic()).take(8).collect();
     let lang = if lang.is_empty() { "auto".to_string() } else { lang };
-    let af = format!("whisper=model={model_rel}:language={lang}:queue={queue}:destination={out_srt}:format=srt");
-    crate::media::ffmpeg(dir, &["-i", input, "-vn", "-af", &af, "-f", "null", "-"])?;
+    if ffmpeg_has_whisper() {
+        let af = format!("whisper=model={model_rel}:language={lang}:queue={queue}:destination={out_srt}:format=srt");
+        crate::media::ffmpeg(dir, &["-i", input, "-vn", "-af", &af, "-f", "null", "-"])?;
+    } else {
+        whisper_cli(dir, input, out_srt, &model, &lang, queue)?;
+    }
     Ok(parse_srt(&fs::read_to_string(dir.join(out_srt)).unwrap_or_default()))
+}
+
+/// FFmpeg 8 builds with `--enable-whisper` (e.g. Gyan's Windows build) have the filter; Homebrew's macOS build does not.
+fn ffmpeg_has_whisper() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| run(command("ffmpeg").args(["-hide_banner", "-filters"]), "ffmpeg").is_ok_and(|o| String::from_utf8_lossy(&o).contains(" whisper ")))
+}
+
+/// The same Whisper engine and model through whisper.cpp's own program (`brew install whisper-cpp`).
+fn whisper_cli(dir: &Path, input: &str, out_srt: &str, model: &Path, lang: &str, queue: u32) -> Result<()> {
+    let exe = ["whisper-cli", "whisper-cpp"].into_iter().find(|b| crate::on_path(b)).ok_or_else(|| anyhow::anyhow!(
+        "{}", if cfg!(target_os = "macos") { "subtitles need Whisper: install it with `brew install whisper-cpp`, then try again" } else { "subtitles need an FFmpeg build with Whisper (FFmpeg 8 or newer)" }))?;
+    let wav = "whisper_in.wav";
+    crate::media::ffmpeg(dir, &["-i", input, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav])?;
+    let base = out_srt.strip_suffix(".srt").unwrap_or(out_srt);
+    let model = model.to_string_lossy().to_string();
+    let mut args = vec!["-m", model.as_str(), "-l", lang, "-f", wav, "-osrt", "-of", base, "-np"];
+    // Short pieces for subtitles (like the filter's 3-second queue); whole sentences for checking what was said.
+    if queue <= 5 {
+        args.extend(["-ml", "28", "-sow"]);
+    }
+    let r = run(command(exe).current_dir(dir).args(&args), "Whisper");
+    let _ = fs::remove_file(dir.join(wav));
+    r.map(|_| ())
 }
 
 /// For analysis only: first 10 minutes at up to 720p, plus its info (title, views, likes). Any site yt-dlp supports.
@@ -490,7 +518,8 @@ fn uv_exe(log: &dyn Fn(&str)) -> Result<PathBuf> {
     if !exe.exists() {
         log("Downloading uv, the Python installer (~20 MB, one time)…");
         let tgz = dir.join("uv.tar.gz");
-        download(&format!("https://github.com/astral-sh/uv/releases/latest/download/uv-{arch}-apple-darwin.tar.gz"), &tgz)?;
+        // Pinned: a new upstream release can never change what gets installed by surprise.
+        download(&format!("https://github.com/astral-sh/uv/releases/download/0.13.10/uv-{arch}-apple-darwin.tar.gz"), &tgz)?;
         let r = run(command(&tar_exe()).current_dir(&dir).args(["-xzf", "uv.tar.gz"]), "tar");
         let _ = fs::remove_file(&tgz);
         r?;
@@ -796,6 +825,11 @@ mod mac_smoke {
         println!("VIDEOTOOLBOX in ffmpeg: {}", String::from_utf8_lossy(&enc).contains("h264_videotoolbox"));
         let filters = run(command("ffmpeg").args(["-hide_banner", "-filters"]), "ffmpeg").unwrap();
         println!("WHISPER filter in ffmpeg: {}", String::from_utf8_lossy(&filters).contains("whisper"));
+        // Subtitles / listening check: the ffmpeg filter, or whisper.cpp when this ffmpeg lacks it.
+        let segs = transcribe(&out.join("job-kokoro"), "voice.wav", "check.srt", "en", &log).unwrap();
+        let heard = segs.iter().map(|s| s.2.clone()).collect::<Vec<_>>().join(" ");
+        println!("WHISPER heard: {heard}");
+        assert!(heard.to_lowercase().contains("bank"), "Whisper did not hear the narration");
         // yt-dlp
         let y = yt_dlp(&log).unwrap();
         let v = run(command(&y).arg("--version"), "yt-dlp").unwrap();

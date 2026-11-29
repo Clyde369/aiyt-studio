@@ -187,7 +187,8 @@ fn app_info() -> Value {
         "arch": std::env::consts::ARCH,
         "tools": {
             "ffmpeg": on_path("ffmpeg"), "claude": on_path("claude"), "codex": on_path("codex"),
-            "opencode": on_path("opencode"), "ollama": on_path("ollama")
+            "opencode": on_path("opencode"), "ollama": on_path("ollama"),
+            "whisper": on_path("whisper-cli") || on_path("whisper-cpp")
         }
     })
 }

@@ -51,7 +51,8 @@ if ($LASTEXITCODE -ne 0) { throw "git push failed" }
 git push origin "v$Version"
 if ($LASTEXITCODE -ne 0) { throw "pushing the tag failed" }
 $body = if ($Notes) { $Notes } else { "AIYT Studio v$Version" }
-$body += "`n`n**Install:** download the setup exe below (or the portable exe). Needs FFmpeg: ``winget install Gyan.FFmpeg``. Windows may warn that the app is unsigned: More info → Run anyway."
+$body += "`n`n**Install:** download the setup exe below (or the portable exe). Needs FFmpeg: ``winget install Gyan.FFmpeg``. Windows may warn that the app is unsigned: More info, then Run anyway."
+$body += "`n`n**Mac:** the ``AIYT-Studio-$Version-mac-universal.dmg`` (Apple Silicon and Intel) is added to this release by GitHub a few minutes after it is published. Open the .dmg and drag AIYT Studio to Applications. The first time, right-click the app and choose Open (or System Settings, Privacy & Security, Open Anyway), because it is not signed with a paid Apple developer account. Needs FFmpeg: ``brew install ffmpeg``."
 gh release create "v$Version" $installer.FullName $portable --repo $Repo --title "AIYT Studio v$Version" --notes $body
 if ($LASTEXITCODE -ne 0) { throw "GitHub release failed (code and tag are pushed; rerun: gh release create v$Version ...)" }
 
