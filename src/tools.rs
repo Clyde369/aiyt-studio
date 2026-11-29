@@ -816,6 +816,7 @@ mod mac_smoke {
             println!("VOICE {voice}: {d:.1} s");
             assert!(d > 2.0, "{voice} made no speech");
         };
+        kokoro_model(&log).unwrap(); // the ▶ button's one-time set-up (making a short never downloads it)
         speak("kokoro");
         if cfg!(target_os = "macos") {
             speak("local");
