@@ -295,7 +295,7 @@ document.addEventListener('click', (e) => {
 async function loadRemote() {
   if (REMOTE) {
     $('#rmBanner').classList.remove('hidden');
-    $('#rmBanner').innerHTML = `🔗 Screen for <b>${esc(info.host || REMOTE.host)}</b> <button class="ghost small" id="btnRmLeave">Disconnect</button>`;
+    $('#rmBanner').innerHTML = `<span class="ellip">🔗 <b>${esc(info.host || REMOTE.host)}</b></span><button class="ghost small" id="btnRmLeave">Disconnect</button>`;
     $('#btnRmLeave').onclick = leaveRemote;
     $('#rmOn').disabled = true;
     $('#rmInfo').textContent = 'This app is a screen for your PC right now. Disconnect to use its own channels.';

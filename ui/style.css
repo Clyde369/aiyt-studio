@@ -307,3 +307,22 @@ mark.u-tip { text-decoration: underline dotted var(--muted) 2px; text-underline-
 /* remote screen */
 .remote-banner { margin: 0 0 8px; padding: 8px 10px; border-radius: 10px; background: linear-gradient(135deg, #22c55e22, #7c3aed22); border: 1px solid #22c55e55; font-size: 12px; display: flex; gap: 6px; align-items: center; justify-content: space-between; }
 #rmInfo .code { font-family: "Cascadia Code", Consolas, monospace; font-size: 15px; letter-spacing: .04em; color: var(--text); user-select: all; }
+/* The sidebar fits any window: it scrolls when taller than the window, and tightens on short screens (Mac laptops). */
+.sidebar { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+nav { flex: 1 0 auto; }
+.remote-banner { white-space: nowrap; padding: 6px 8px; }
+.remote-banner .ellip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.remote-banner button { padding: 3px 8px; flex-shrink: 0; }
+@media (max-height: 900px) {
+  .sidebar { padding: 12px 10px; }
+  .brand { padding-bottom: 10px; }
+  nav button { padding: 7px 12px; }
+  .usage { padding: 8px 10px; gap: 6px; }
+  .channel { padding: 8px 10px; }
+  .live { padding: 8px 10px; margin-top: 6px; }
+  .swap { margin-bottom: 4px; }
+}
+@media (max-height: 760px) {
+  nav button { padding: 5px 12px; }
+  .brand small { display: none; }
+}
