@@ -559,9 +559,29 @@ fn reachable(url: &str) -> Option<String> {
     if host.contains("youtube.com") || host.contains("youtu.be") || host.is_empty() {
         return None;
     }
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(12)).redirects(5).build();
-    let r = agent.get(u).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call().ok()?;
-    (r.status() < 400).then(|| r.get_url().to_string())
+    // Only public internet addresses (never this PC or the home network), and redirects are not followed.
+    let name = host.split(':').next()?;
+    let addrs: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(name, 443)).ok()?.map(|a| a.ip()).collect();
+    if addrs.is_empty() || addrs.iter().any(|ip| !public_ip(ip)) {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(12)).redirects(0).build();
+    let status = match agent.head(u).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call() {
+        Ok(r) => r.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(_) => return None,
+    };
+    // 405: the site refuses HEAD but exists.
+    (status < 400 || status == 405).then(|| u.to_string())
+}
+
+fn public_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => !(v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.is_documentation()
+            || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])),
+        std::net::IpAddr::V6(v) => !(v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80
+            || v.to_ipv4_mapped().is_some_and(|m| !public_ip(&std::net::IpAddr::V4(m)))),
+    }
 }
 
 /// The evidence the brief may use, each with an id: web sources (validated), Google's trending searches, the
@@ -738,7 +758,8 @@ fn write_packages(s: &Settings, p: &Preset, top: &[Value], evidence: &[Value], s
             continue; // malformed: dropped, not invented
         }
         // Evidence ids belong in extras, never in anything spoken or shown ("[W3]" would be read out by the voice).
-        let mut script = script.clone();
+        let mut script: Value = ["title", "description", "tags", "narration", "scenes", "keywords", "thumbnail_text", "hook", "mood", "cta_line"]
+            .iter().map(|k| (k.to_string(), script[*k].clone())).collect::<serde_json::Map<_, _>>().into();
         for k in ["narration", "title", "description", "hook", "thumbnail_text", "cta_line"] {
             if let Some(t) = script[k].as_str() {
                 script[k] = strip_refs(t).into();
@@ -759,7 +780,7 @@ pub fn strip_refs(t: &str) -> String {
     while let Some(i) = rest.find('[') {
         let close = rest[i..].find(']').map(|j| i + j);
         let inner = close.map(|c| &rest[i + 1..c]).unwrap_or("");
-        let is_ref = !inner.is_empty() && inner.len() <= 12 && inner.split([',', ' ']).filter(|x| !x.is_empty()).all(|x| x.len() >= 2 && x[..1].chars().all(|c| c.is_ascii_uppercase()) && x[1..].chars().all(|c| c.is_ascii_digit()));
+        let is_ref = !inner.is_empty() && inner.len() <= 12 && inner.split([',', ' ']).filter(|x| !x.is_empty()).all(|x| x.chars().count() >= 2 && x.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && x.chars().skip(1).all(|c| c.is_ascii_digit()));
         match (close, is_ref) {
             (Some(c), true) => {
                 out.push_str(rest[..i].trim_end_matches(' '));
@@ -1372,6 +1393,17 @@ mod tests {
     fn evidence_markers_are_never_spoken() {
         assert_eq!(strip_refs("The rate eased to 7.21% [W3][W6]. Next [T1, W2] line."), "The rate eased to 7.21%. Next line.");
         assert_eq!(strip_refs("Keep [this] and [W] text"), "Keep [this] and [W] text");
+        assert_eq!(strip_refs("Odd [é1] and [Ü] stay [W2]"), "Odd [é1] and [Ü] stay"); // multi-byte text never panics
+    }
+
+    #[test]
+    fn only_public_addresses_are_checked() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(public_ip(&ip("8.8.8.8")));
+        for bad in ["127.0.0.1", "192.168.1.1", "10.0.0.5", "172.16.0.1", "169.254.1.1", "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.0.1"] {
+            assert!(!public_ip(&ip(bad)), "{bad}");
+        }
+        assert!(reachable("https://127.0.0.1/x").is_none() && reachable("http://example.com").is_none() && reachable("https://www.youtube.com/x").is_none());
     }
 
     #[test]

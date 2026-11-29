@@ -88,9 +88,17 @@ pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
         }
         "codex" => {
             let out = temp_file("codex-answer.txt");
-            let mut args: Vec<String> = vec!["exec".into(), "--skip-git-repo-check".into(), "-s".into(), "read-only".into(), "-o".into(), out.clone()];
+            // Writing needs no tools: shell, browser, computer use and apps are switched off so text from YouTube or a
+            // web page can never make the AI read or send anything from this PC.
+            let mut args: Vec<String> = vec!["exec".into(), "--skip-git-repo-check".into(), "-s".into(), "read-only".into(), "--ephemeral".into(), "-o".into(), out.clone()];
+            for f in ["shell_tool", "unified_exec", "browser_use", "browser_use_external", "computer_use", "apps", "in_app_browser"] {
+                args.extend(["--disable".into(), f.into()]);
+            }
             if WEB.with(|w| w.get()) {
-                args.extend(["-c".into(), "web_search=\"live\"".into()]);
+                // Live web search also runs without the user's Codex config (no MCP servers or plugins) in an empty folder.
+                let empty = std::env::temp_dir().join("aiyt-codex-web");
+                let _ = std::fs::create_dir_all(&empty);
+                args.extend(["--ignore-user-config".into(), "-C".into(), empty.to_string_lossy().into(), "-c".into(), "web_search=\"live\"".into()]);
             }
             args.push("-".into());
             cli("codex", &with_model(args, "-m"), Some(prompt))?;
