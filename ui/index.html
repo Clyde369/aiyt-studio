@@ -92,10 +92,11 @@
       <div class="card" id="fpCard">
         <div class="row between"><h3 style="margin:0">🚀 Full autopilot <span class="hint">every channel, from finding ideas to scheduling on YouTube</span></h3>
           <label class="switch"><input type="checkbox" id="fpOn" aria-label="Full autopilot" /><span></span></label></div>
-        <p class="note" style="margin:6px 0 0">Keeps a day's worth of shorts waiting to go live on every channel, spread from 07:00 to 22:00. Ideas come from what is most popular: competitors' breakouts (Growth Director), your own shorts that are taking off, and YouTube's trending videos in each niche. Story channels continue a story that is catching on with more parts, and wrap up one that is not and start a new one. Fact shorts pass the pre-flight check before they go up (story parts get their voices checked by ear, but no pre-flight yet). Shorts are only made inside your work hours, while this app is open on the PC. Replaces Daily automation, Stories auto make & publish and the Director's own picks while it is on.</p>
-        <div class="grid2">
-          <div><label class="lbl" for="fpPer">Shorts per channel per day</label><input id="fpPer" type="number" min="1" max="20" /></div>
-          <div><label class="lbl" for="fpHours">Make shorts only between</label><input id="fpHours" placeholder="02:00-07:00, 20:00-00:00" /></div>
+        <p class="note" style="margin:6px 0 0">During the <b>making hours</b> it makes a day's worth of shorts for every channel and uploads each one to YouTube with its own release time. YouTube then releases them one by one through the <b>posting hours</b>, so outside the making hours your PC does almost nothing: no making, no AI research (only uploads that YouTube held back, check-ins and comments). Ideas come from what is most popular: competitors' breakouts (Growth Director), your own shorts that are taking off, and YouTube's trending videos in each niche. Story channels continue a story that is catching on and start a new one when it is not. Fact shorts pass the pre-flight check before they go up (story parts are checked by ear, but have no pre-flight yet). Runs while this app is open on the PC, and replaces Daily automation, Stories auto make & publish and the Director's own picks while it is on.</p>
+        <div class="grid3">
+          <div><label class="lbl" for="fpPer">Shorts a day per channel <span class="hint">change one channel below</span></label><input id="fpPer" type="number" min="1" max="20" /></div>
+          <div><label class="lbl" for="fpHours">Making hours <span class="hint">PC busy</span></label><input id="fpHours" placeholder="02:00-07:00, 20:00-00:00" /></div>
+          <div><label class="lbl" for="fpPost">Posting hours <span class="hint">YouTube releases them</span></label><input id="fpPost" placeholder="07:00-22:00" /></div>
         </div>
         <div id="fpBody" class="muted small" style="margin-top:10px"></div>
       </div>

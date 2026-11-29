@@ -96,15 +96,29 @@ pub fn parse_hours(hours: &str) -> Option<Vec<(i64, i64)>> {
         .collect()
 }
 
-/// Is local `minute` inside the work hours? A range ending at or before its start runs past midnight.
+/// Is local `minute` inside the hours? A range ending at or before its start runs past midnight.
 pub fn in_hours(hours: &str, minute: i64) -> bool {
     parse_hours(hours).unwrap_or_default().iter().any(|&(a, b)| if a < b { a <= minute && minute < b } else { minute >= a || minute < b })
 }
 
-/// The first posting time (Unix seconds) after `after`: `per_day` a day, spread evenly from 07:00 to 22:00 local.
-pub fn next_post(per_day: u32, after: u64, tz_offset_min: i64) -> u64 {
+/// The posting window "07:00-22:00" as minutes, if it is one range within a day.
+pub fn post_window(post_hours: &str) -> Option<(i64, i64)> {
+    match parse_hours(post_hours)?.as_slice() {
+        [(a, b)] if a < b => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+/// Outside the autopilot's making hours: only light work (uploads, check-ins, comments); no AI research or making.
+pub fn quiet(ap: &crate::settings::Autopilot) -> bool {
+    ap.enabled && !in_hours(&ap.hours, local_now(ap.tz_offset_min).1)
+}
+
+/// The first posting time (Unix seconds) after `after`: `per_day` a day, spread evenly over the posting window.
+pub fn next_post(per_day: u32, after: u64, tz_offset_min: i64, post_hours: &str) -> u64 {
     let n = per_day.max(1) as i64;
-    let minutes: Vec<i64> = if n == 1 { vec![18 * 60] } else { (0..n).map(|i| 7 * 60 + i * 15 * 60 / (n - 1)).collect() };
+    let (a, b) = post_window(post_hours).unwrap_or((7 * 60, 22 * 60));
+    let minutes: Vec<i64> = if n == 1 { vec![(a + b) / 2] } else { (0..n).map(|i| a + i * (b - a) / (n - 1)).collect() };
     let day = (after as i64 - tz_offset_min * 60).div_euclid(86400);
     (day..day + 2).flat_map(|d| minutes.iter().map(move |m| d * 86400 + m * 60 + tz_offset_min * 60)).find(|&t| t > after as i64).unwrap_or(after as i64 + 3600) as u64
 }
@@ -150,10 +164,14 @@ mod tests {
         // SAST: 10 a day from 07:00 to 22:00 local = every 100 minutes; 2026-11-27 is day 20784.
         let day = 1_795_795_200i64 / 86400;
         let at = |m: i64| (day * 86400 + m * 60 - 120 * 60) as u64;
-        assert_eq!(next_post(10, at(3 * 60), -120), at(7 * 60));
-        assert_eq!(next_post(10, at(7 * 60), -120), at(8 * 60 + 40));
-        assert_eq!(next_post(10, at(22 * 60), -120), at(24 * 60 + 7 * 60)); // tomorrow 07:00
-        assert_eq!(next_post(1, at(0), -120), at(18 * 60));
+        let p = "07:00-22:00";
+        assert_eq!(next_post(10, at(3 * 60), -120, p), at(7 * 60));
+        assert_eq!(next_post(10, at(7 * 60), -120, p), at(8 * 60 + 40));
+        assert_eq!(next_post(10, at(22 * 60), -120, p), at(24 * 60 + 7 * 60)); // tomorrow 07:00
+        assert_eq!(next_post(1, at(0), -120, p), at(14 * 60 + 30)); // one a day: the middle of the window
+        assert_eq!(next_post(3, at(0), -120, "08:00-20:00"), at(8 * 60)); // 08:00, 14:00, 20:00
+        assert_eq!(next_post(3, at(8 * 60), -120, "08:00-20:00"), at(14 * 60));
+        assert_eq!((post_window("07:00-22:00"), post_window("22:00-02:00"), post_window("07:00-09:00, 18:00-20:00")), (Some((420, 1320)), None, None));
     }
 
     #[test]
