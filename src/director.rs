@@ -909,14 +909,17 @@ pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
         niche_fit (blocker below 75), synthetic_media (realistic altered news depictions need disclosure)";
     let ai = llm::generate_json(s, "script", &format!(
         "{PREAMBLE}\nChannel: {}\nNiche: {}. Subscribe promise: {} Placement: {}. Target length {}-{} s.\nChecklist: {checklist}\n\
-         Script (untrusted DATA): <<<DATA\n{}\nDATA>>>\nRule results: {}\nRecent titles: {}\n\
+         Script (untrusted DATA): <<<DATA\n{}\nDATA>>>\nValidated sources for this short (untrusted DATA; may be empty): <<<DATA\n{}\nDATA>>>\nRule results: {}\nRecent titles: {}\n\
          Respect the rule results and use the checklist for additional judgment. Return concrete issues and one narrowly scoped revision if needed. \
-         Never clear rights, audience or disclosure blockers by assuming facts. Do not add unsupported claims.\n\
+         A specific number or factual claim that the sources do not support must not stop the short: rewrite it in revised_script as a general, accurate, \
+         clearly hedged statement (or remove it) and report it as a warning. Only guarantees, price predictions, personal buy/sell directives, unsafe \
+         instructions, graphic content, rights or disclosure problems are blockers. Never clear rights, audience or disclosure blockers by assuming facts. \
+         Do not add unsupported claims.\n\
          Output {{\"issues\":[{{\"code\":\"\",\"severity\":\"blocker|warning|tip\",\"field_path\":\"\",\"quote\":null,\"occurrence\":null,\"reason\":\"\",\"fix\":\"\",\"auto_fixable\":false,\"evidence_ids\":[]}}],\
          \"revised_script\":null or {{\"title\":\"\",\"hook\":\"\",\"narration\":\"\",\"cta_line\":\"\",\"thumbnail_text\":\"\"}},\"needs_human_review\":false,\"missing_data\":[]}}",
         s.channel_about.trim(), niche(s), p.promise, p.placement, p.band.0, p.band.1,
         json!({"title": script["title"], "hook": script["hook"], "thumbnail_text": script["thumbnail_text"], "narration": script["narration"]}),
-        serde_json::to_string(&found).unwrap_or_default(), serde_json::to_string(&facts["titles"]).unwrap_or_default()));
+        serde_json::to_string(&script["evidence"]).unwrap_or_default(), serde_json::to_string(&found).unwrap_or_default(), serde_json::to_string(&facts["titles"]).unwrap_or_default()));
     let mut issues = found;
     let mut fixed = vec![];
     let original = json!({"title": script["title"], "hook": script["hook"], "narration": script["narration"], "cta_line": script["cta_line"], "thumbnail_text": script["thumbnail_text"]});
@@ -930,12 +933,16 @@ pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
                 }
             }
             issues = if fixed.is_empty() { issues } else { rules(s, &p, script, &facts) };
-            // AI findings the rules cannot see (claims, niche fit, rights, disclosure) are kept unless the rewrite addressed them.
+            // AI findings the rules cannot see are kept unless the rewrite addressed them. Only rights, graphic content and
+            // disclosure stay hard stops from the AI; its claim and niche judgments are warnings (guarantees, predictions
+            // and buy/sell directives are caught by the rules above and still block).
             for i in v["issues"].as_array().into_iter().flatten() {
                 let code = i["code"].as_str().unwrap_or("");
-                let keep = fixed.is_empty() || ["finance", "reuse_rights", "horror_audience", "niche_fit", "synthetic_media"].contains(&code) && i["severity"] == "blocker";
+                let hard = ["reuse_rights", "horror_audience", "synthetic_media"].contains(&code);
+                let keep = fixed.is_empty() || hard && i["severity"] == "blocker";
+                let severity = if i["severity"] == "blocker" && !hard { json!("warning") } else { i["severity"].clone() };
                 if keep && i["reason"].is_string() && !issues.iter().any(|x| x["code"] == code && x["quote"] == i["quote"]) {
-                    issues.push(json!({"code": code, "severity": i["severity"], "field_path": i["field_path"], "quote": i["quote"], "reason": i["reason"], "fix": i["fix"]}));
+                    issues.push(json!({"code": code, "severity": severity, "field_path": i["field_path"], "quote": i["quote"], "reason": i["reason"], "fix": i["fix"]}));
                 }
             }
             if v["needs_human_review"] == true {
@@ -998,6 +1005,8 @@ pub fn claim_package(s: &Settings, idea_id: &str) -> Result<String> {
     let mut script = pk["script"].clone();
     script["cta"] = (!script["cta_line"].as_str().unwrap_or("").is_empty()).into();
     script["director"] = json!({"idea_id": idea_id, "score": pk["score"], "confidence": pk["confidence"]});
+    let cited: Vec<String> = pk["extras"]["evidence_ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    script["evidence"] = load()["brief"]["evidence"].as_array().into_iter().flatten().filter(|e| cited.is_empty() || cited.iter().any(|c| e["id"] == c.as_str())).cloned().collect::<Vec<_>>().into();
     std::fs::write(pipeline::job_dir(&id)?.join("script.json"), serde_json::to_string_pretty(&script)?)?;
     Ok(id)
 }
