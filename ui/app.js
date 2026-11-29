@@ -1829,6 +1829,46 @@ $('#btnAutoNow').onclick = () => {
 };
 listen('auto-changed', () => loadAuto());
 
+/* ---------- full autopilot (every channel) ---------- */
+function renderPilot(r) {
+  const p = r.settings;
+  $('#fpOn').checked = p.enabled;
+  if (document.activeElement !== $('#fpPer')) $('#fpPer').value = p.per_day;
+  if (document.activeElement !== $('#fpHours')) $('#fpHours').value = p.hours;
+  $('#autoCard').style.opacity = p.enabled ? 0.55 : '';
+  $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? '🟢 Inside your work hours: making shorts.' : `🌙 Outside your work hours (${esc(p.hours)}): nothing is made now.`}</p>
+    <div class="tablewrap"><table class="an-table"><tr><th>Channel</th><th class="num" title="Scheduled on YouTube and not live yet, or made and about to go up">Waiting to go live</th><th>Now</th><th>Last scheduled</th></tr>
+    ${arr(r.channels).map((c) => `<tr><td><b>${esc(c.title || c.id)}</b>${c.story ? ' <span class="muted small">stories</span>' : ''}</td>
+      <td class="num">${num(c.waiting)} / ${num(p.per_day)}</td><td>${esc(c.hold || (c.making ? `making (${c.making} lined up)` : 'finding ideas'))}</td>
+      <td class="muted small">${esc(c.last || '')}</td></tr>`).join('')}</table></div>`;
+}
+async function loadPilot() {
+  const r = await call('autopilot_status', {}, { quiet: true }).catch(() => null);
+  if (!r) return;
+  renderPilot(r);
+  // Clocks changed (daylight saving, or this PC moved zone): keep the work hours on local time.
+  if (r.settings.enabled && !REMOTE && r.settings.tz_offset_min !== new Date().getTimezoneOffset()) savePilot();
+}
+async function savePilot() {
+  if ($('#fpOn').checked && !info.connected) {
+    $('#fpOn').checked = false;
+    return toast('Connect YouTube in Settings first', true);
+  }
+  const r = await call('autopilot_set', {
+    enabled: $('#fpOn').checked, perDay: Math.max(1, Math.min(20, +$('#fpPer').value || 10)),
+    hours: $('#fpHours').value.trim() || '02:00-07:00, 20:00-00:00', tzOffsetMin: new Date().getTimezoneOffset(),
+  }).catch(() => null);
+  if (r) {
+    renderPilot(r);
+    toast(r.settings.enabled ? 'Full autopilot is on' : 'Full autopilot saved');
+  } else loadPilot();
+}
+['#fpOn', '#fpPer', '#fpHours'].forEach((s) => ($(s).onchange = savePilot));
+const pilotShown = () => $('#page-autopilot').classList.contains('active');
+listen('autopilot-changed', () => pilotShown() && loadPilot());
+setInterval(() => pilotShown() && loadPilot(), 60 * 1000);
+$$('nav button[data-page="autopilot"]').forEach((b) => b.addEventListener('click', () => setTimeout(loadPilot, 0)));
+
 $('#confettiPref').value = localStorage.getItem('aiyt-confetti') || 'on';
 $('#confettiPref').onchange = (e) => localStorage.setItem('aiyt-confetti', e.target.value);
 
@@ -2295,6 +2335,7 @@ async function renderCap() {
   loadKokoroVoices();
   loadPiperVoices();
   loadAuto();
+  loadPilot();
   ensureCtaOption();
   loadSmartPicks();
   renderGpu();

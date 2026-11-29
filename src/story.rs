@@ -1021,6 +1021,70 @@ pub fn extend(id: &str, more: u32) -> Result<Series> {
     Ok(se)
 }
 
+/// Autopilot's call before writing a story part, from 24-hour views (the Growth Director's check-ins).
+/// A running series that is not catching on is wrapped up in its next part. With no series running, a recent story
+/// whose latest parts did well continues with 5 more parts instead of a new one starting. (Parts go live about a day
+/// after they are written, so the numbers usually arrive once a series is written; hence the call at that point.)
+pub fn steer(log: &dyn Fn(&str)) {
+    let mut views: std::collections::HashMap<String, f64> = Default::default();
+    for c in crate::director::load()["checkins"].as_object().into_iter().flat_map(|m| m.values()) {
+        if let (Some(job), Some(v)) = (c["job"].as_str(), c["points"]["h24"]["views"].as_f64()) {
+            views.insert(job.to_string(), v);
+        }
+    }
+    // Views of `parts`, and of every other short on the channel.
+    let split = |parts: &[Part]| {
+        let ids: std::collections::HashSet<&str> = parts.iter().map(|p| p.job_id.as_str()).collect();
+        let mine: Vec<f64> = parts.iter().filter_map(|p| views.get(&p.job_id).copied()).collect();
+        let others: Vec<f64> = views.iter().filter(|(j, _)| !ids.contains(j.as_str())).map(|(_, v)| *v).collect();
+        (mine, others)
+    };
+    let all = list();
+    if let Some(mut se) = all.iter().find(|x| !x.finished()).cloned() {
+        let (mut mine, mut others) = split(&se.parts);
+        let done = se.parts.len() as u32;
+        if steer_call(&mut mine, &mut others, se.planned.saturating_sub(done)) == Some("wrap") {
+            se.planned = done + 1;
+            if save(&se).is_ok() {
+                log(&format!("📉 “{}” is not catching on: its next part ends it, then a new story starts", se.title));
+            }
+        }
+        return;
+    }
+    // Judged on its last 5 parts, once the newest one has its numbers (so a continued story waits for fresh ones).
+    for se in all.iter().take(3) {
+        let recent = &se.parts[se.parts.len().saturating_sub(5)..];
+        if recent.last().is_none_or(|p| !views.contains_key(&p.job_id)) {
+            continue;
+        }
+        let (mut mine, mut others) = split(recent);
+        if steer_call(&mut mine, &mut others, 0) == Some("more") && extend(&se.id, 5).is_ok() {
+            log(&format!("📈 “{}” is catching on: it continues with 5 more parts instead of a new story", se.title));
+            return;
+        }
+    }
+}
+
+/// "more" when the series' median 24-hour views reach the channel's median and at most one part is left; "wrap"
+/// when they are under half of it and more than one part is left. Needs 3 parts and 6 other shorts with numbers.
+fn steer_call(mine: &mut [f64], others: &mut [f64], left: u32) -> Option<&'static str> {
+    if mine.len() < 3 || others.len() < 6 {
+        return None;
+    }
+    let median = |v: &mut [f64]| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let (m, o) = (median(mine), median(others));
+    if m >= o && left <= 1 {
+        Some("more")
+    } else if m < o / 2.0 && left > 1 {
+        Some("wrap")
+    } else {
+        None
+    }
+}
+
 fn slug(s: &str) -> String {
     let s: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let s: String = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-").chars().take(32).collect();
@@ -1112,6 +1176,16 @@ mod tests {
         assert_eq!(d["total"], 5.13);
         assert_eq!(d["cast"]["Toaster"]["kind"], "toaster");
     }
+    #[test]
+    fn autopilot_keeps_hits_going_and_wraps_up_flops() {
+        let others = || vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0]; // median 400
+        assert_eq!(steer_call(&mut [500.0, 450.0, 400.0], &mut others(), 1), Some("more"));
+        assert_eq!(steer_call(&mut [500.0, 450.0, 400.0], &mut others(), 4), None); // hit, but parts are still planned
+        assert_eq!(steer_call(&mut [50.0, 150.0, 90.0], &mut others(), 4), Some("wrap"));
+        assert_eq!(steer_call(&mut [50.0, 150.0, 90.0], &mut others(), 1), None); // already ending
+        assert_eq!(steer_call(&mut [50.0, 90.0], &mut others(), 4), None); // too early to judge
+    }
+
     #[test]
     fn names_are_respelled_only_as_whole_words() {
         assert_eq!(replace_word("Eli, run! Elizabeth saw Eli.", "Eli", "Ee-lie"), "Ee-lie, run! Elizabeth saw Ee-lie.");

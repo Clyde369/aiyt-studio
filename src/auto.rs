@@ -82,9 +82,79 @@ pub fn status(plan: &AutoPlan) -> Value {
     })
 }
 
+// ---------- full autopilot ----------
+
+/// Work hours "02:00-07:00, 20:00-00:00" -> minute ranges ("24:00" = midnight). None if any part is not a range.
+pub fn parse_hours(hours: &str) -> Option<Vec<(i64, i64)>> {
+    hours
+        .split(',')
+        .filter(|r| !r.trim().is_empty())
+        .map(|r| {
+            let (a, b) = r.split_once('-')?;
+            Some((hhmm(a)?, if b.trim() == "24:00" { 0 } else { hhmm(b)? }))
+        })
+        .collect()
+}
+
+/// Is local `minute` inside the work hours? A range ending at or before its start runs past midnight.
+pub fn in_hours(hours: &str, minute: i64) -> bool {
+    parse_hours(hours).unwrap_or_default().iter().any(|&(a, b)| if a < b { a <= minute && minute < b } else { minute >= a || minute < b })
+}
+
+/// The first posting time (Unix seconds) after `after`: `per_day` a day, spread evenly from 07:00 to 22:00 local.
+pub fn next_post(per_day: u32, after: u64, tz_offset_min: i64) -> u64 {
+    let n = per_day.max(1) as i64;
+    let minutes: Vec<i64> = if n == 1 { vec![18 * 60] } else { (0..n).map(|i| 7 * 60 + i * 15 * 60 / (n - 1)).collect() };
+    let day = (after as i64 - tz_offset_min * 60).div_euclid(86400);
+    (day..day + 2).flat_map(|d| minutes.iter().map(move |m| d * 86400 + m * 60 + tz_offset_min * 60)).find(|&t| t > after as i64).unwrap_or(after as i64 + 3600) as u64
+}
+
+fn pilot_path() -> std::path::PathBuf {
+    crate::settings::channel_dir().join("autopilot.json")
+}
+
+/// This channel's autopilot state: {"todo": [job ids not on YouTube yet], "tries": {id: failed uploads}, "fails":
+/// {"day", "n"}, "paused_day", "last"}.
+pub fn pilot() -> Value {
+    fs::read_to_string(pilot_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({"todo": []}))
+}
+
+pub fn save_pilot(v: &Value) {
+    let _ = write_atomic(&pilot_path(), &v.to_string());
+}
+
+/// Three failed turns in a local day pause the autopilot for this channel until tomorrow (never loops on a broken AI).
+pub fn pilot_failed(tz_offset_min: i64) {
+    let (day, _) = local_now(tz_offset_min);
+    let mut v = pilot();
+    let n = if v["fails"]["day"].as_i64() == Some(day) { v["fails"]["n"].as_u64().unwrap_or(0) + 1 } else { 1 };
+    v["fails"] = json!({"day": day, "n": n});
+    if n >= 3 {
+        v["paused_day"] = day.into();
+    }
+    save_pilot(&v);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autopilot_hours_and_posts() {
+        let h = "02:00-07:00, 20:00-00:00";
+        assert!(in_hours(h, 2 * 60) && in_hours(h, 6 * 60 + 59) && in_hours(h, 20 * 60) && in_hours(h, 23 * 60 + 59));
+        assert!(!in_hours(h, 7 * 60) && !in_hours(h, 12 * 60) && !in_hours(h, 19 * 60 + 59) && !in_hours(h, 0) && !in_hours(h, 60));
+        assert!(in_hours("22:00-03:00", 60) && !in_hours("22:00-03:00", 4 * 60)); // past midnight
+        assert!(in_hours("20:00-24:00", 23 * 60) && !in_hours("", 600));
+        assert_eq!(parse_hours("2am-7am"), None);
+        // SAST: 10 a day from 07:00 to 22:00 local = every 100 minutes; 2026-11-27 is day 20784.
+        let day = 1_795_795_200i64 / 86400;
+        let at = |m: i64| (day * 86400 + m * 60 - 120 * 60) as u64;
+        assert_eq!(next_post(10, at(3 * 60), -120), at(7 * 60));
+        assert_eq!(next_post(10, at(7 * 60), -120), at(8 * 60 + 40));
+        assert_eq!(next_post(10, at(22 * 60), -120), at(24 * 60 + 7 * 60)); // tomorrow 07:00
+        assert_eq!(next_post(1, at(0), -120), at(18 * 60));
+    }
 
     #[test]
     fn schedule_maths() {

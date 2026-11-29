@@ -125,6 +125,9 @@ pub fn niche_query(s: &mut crate::settings::Settings) -> Result<String> {
         bail!("could not work out your niche");
     }
     s.niche_query = q.clone();
-    s.save()?;
+    // Saved onto fresh settings: this call can take a while, and a stale copy must not undo changes made meanwhile.
+    let mut fresh = crate::settings::Settings::load();
+    fresh.niche_query = q.clone();
+    fresh.save()?;
     Ok(q)
 }

@@ -89,6 +89,16 @@
     <!-- AUTOPILOT -->
     <section class="page" id="page-autopilot">
       <header><h1>Autopilot</h1><p>Run it daily on a schedule, or make one batch now.</p></header>
+      <div class="card" id="fpCard">
+        <div class="row between"><h3 style="margin:0">🚀 Full autopilot <span class="hint">every channel, from finding ideas to scheduling on YouTube</span></h3>
+          <label class="switch"><input type="checkbox" id="fpOn" aria-label="Full autopilot" /><span></span></label></div>
+        <p class="note" style="margin:6px 0 0">Keeps a day's worth of shorts waiting to go live on every channel, spread from 07:00 to 22:00. Ideas come from what is most popular: competitors' breakouts (Growth Director), your own shorts that are taking off, and YouTube's trending videos in each niche. Story channels continue a story that is catching on with more parts, and wrap up one that is not and start a new one. Fact shorts pass the pre-flight check before they go up (story parts get their voices checked by ear, but no pre-flight yet). Shorts are only made inside your work hours, while this app is open on the PC. Replaces Daily automation, Stories auto make & publish and the Director's own picks while it is on.</p>
+        <div class="grid2">
+          <div><label class="lbl" for="fpPer">Shorts per channel per day</label><input id="fpPer" type="number" min="1" max="20" /></div>
+          <div><label class="lbl" for="fpHours">Make shorts only between</label><input id="fpHours" placeholder="02:00-07:00, 20:00-00:00" /></div>
+        </div>
+        <div id="fpBody" class="muted small" style="margin-top:10px"></div>
+      </div>
       <div class="card" id="autoCard">
         <div class="row between"><h3 style="margin:0">Daily automation</h3><label class="row"><input type="checkbox" id="auOn" /> <b>On</b></label></div>
         <p class="note" style="margin:6px 0 0">Every day the AI picks shorts for your channel (a short that is blowing up first, then what is trending in general and in your niche), makes them, and publishes each at its time. If making them runs past a time, that short is published as soon as it is ready. Runs while this app is open.</p>
