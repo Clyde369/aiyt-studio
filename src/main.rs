@@ -519,11 +519,8 @@ fn find_shorts(s: &Settings, n: usize, director_limit: u64, log: &dyn Fn(&str)) 
     }
     let n = n - ids.len().min(n);
     // 1) A short of yours is blowing up: its follow-up goes first.
-    let smart: Vec<Value> = growth::picks().into_iter().filter(|p| p["status"] == "new").take(n).collect();
+    let smart: Vec<Value> = growth::picks().into_iter().filter(|p| growth::claim(p["video_id"].as_str().unwrap_or("")).unwrap_or(false)).take(n).collect();
     let mut topics: Vec<String> = smart.iter().filter_map(|p| p["topic"].as_str().map(String::from)).collect();
-    for p in &smart {
-        let _ = growth::set_status(p["video_id"].as_str().unwrap_or(""), "made");
-    }
     // 2) Fill the rest from what is trending in general and in your niche.
     if n > 0 && topics.len() < n {
         let google = trends::google_trends("US").unwrap_or_default();
@@ -971,12 +968,16 @@ fn make_from_news(app: &AppHandle, ev: &Value, how: &str, clips: u32) -> anyhow:
     let (s, log) = (Settings::load(), logger(app.clone()));
     let video = ev["video"]["id"].as_str().unwrap_or("");
     let plan = match growth::picks().into_iter().find(|p| p["video_id"] == video && p["status"] == "new" && p["formula"].is_object()) {
-        Some(p) => p,
+        Some(p) => {
+            // The autopilot must not make it as well.
+            anyhow::ensure!(growth::claim(video)?, "the autopilot is already making this one");
+            p
+        }
         None => {
             log(&format!("Working out the formula of “{}”…", ev["video"]["title"].as_str().unwrap_or("")));
             let mut p = growth::follow_up(&s, &ev["video"], ev["text"].as_str().unwrap_or(""))?;
             (p["video_id"], p["video_title"], p["rate"], p["ratio"], p["comments"]) = (json!(video), ev["video"]["title"].clone(), ev["rate"].clone(), ev["ratio"].clone(), ev["video"]["comments"].clone());
-            (p["created"], p["status"]) = (json!(youtube::now_secs()), json!("new"));
+            (p["created"], p["status"]) = (json!(youtube::now_secs()), json!("made"));
             growth::add_pick(p.clone())?;
             p
         }
@@ -987,7 +988,6 @@ fn make_from_news(app: &AppHandle, ev: &Value, how: &str, clips: u32) -> anyhow:
         anyhow::bail!("“{topic}” is already on this channel. Press again for another idea");
     }
     let brief = formula::brief(&plan);
-    growth::set_status(video, "made")?; // the autopilot must not make it as well
     let done = if how == "flow" {
         flow::plan(&s, &topic, clips, &brief, &log)
     } else {
@@ -1019,22 +1019,29 @@ fn mission_set(goal: String, channel: String) -> Res<()> {
 #[tauri::command]
 async fn notify(app: AppHandle, title: String, body: String) -> Res<()> {
     let id = app.config().identifier.clone();
-    blocking(move || {
-        let mut n = notify_rust::Notification::new();
-        n.summary(&title).body(&body);
-        // The installed app's own identity; a test build has none and shows it as a plain one.
-        #[cfg(windows)]
-        if !cfg!(debug_assertions) {
-            n.app_id(&id);
-        }
-        #[cfg(target_os = "macos")]
-        let _ = notify_rust::set_application(&id); // only the first call counts
-        #[cfg(not(any(windows, target_os = "macos")))]
-        n.appname(&id);
-        n.show()?;
-        Ok(())
-    })
-    .await
+    blocking(move || show_notification(&id, &title, &body)).await
+}
+
+fn show_notification(app_id: &str, title: &str, body: &str) -> anyhow::Result<()> {
+    let mut n = notify_rust::Notification::new();
+    n.summary(title).body(body);
+    #[cfg(windows)]
+    n.app_id(app_id); // the installer registers it with the Start menu shortcut
+    #[cfg(target_os = "macos")]
+    let _ = notify_rust::set_application(app_id); // only the first call counts
+    #[cfg(not(any(windows, target_os = "macos")))]
+    n.appname(app_id);
+    n.show()?;
+    Ok(())
+}
+
+/// Shows one on this computer: `cargo test notify_live -- --ignored`.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn notify_live() {
+    show_notification("com.aiyt.studio", "AIYT Studio test", "News notifications work on this computer.").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
 }
 
 /// Trends page: today's rising Google searches + YouTube's trending chart.

@@ -35,14 +35,25 @@ pub fn with_web<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Usually has capacity when Gemini Flash is overloaded.
+const FALLBACK: &str = "gemini-flash-lite-latest";
+
 /// What Gemini sees in a few JPEG frames (needs the Gemini key).
 pub fn see(s: &Settings, prompt: &str, frames: &[Vec<u8>]) -> Result<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mut parts = vec![json!({"text": prompt})];
     parts.extend(frames.iter().map(|f| json!({"inlineData": {"mimeType": "image/jpeg", "data": STANDARD.encode(f)}})));
-    let resp = gemini(s, &s.gemini_text_model, &json!({"contents": [{"parts": parts}]}))?;
+    let body = json!({"contents": [{"parts": parts}]});
+    let mut used = s.gemini_text_model.as_str();
+    let resp = gemini(s, used, &body).or_else(|e| match e.to_string().starts_with("HTTP 503") && used != FALLBACK {
+        true => {
+            used = FALLBACK;
+            gemini(s, FALLBACK, &body)
+        }
+        false => Err(e),
+    })?;
     let u = &resp["usageMetadata"];
-    crate::usage::record("gemini", &s.gemini_text_model, "script", u["promptTokenCount"].as_u64().unwrap_or(0), u["candidatesTokenCount"].as_u64().unwrap_or(0));
+    crate::usage::record("gemini", used, "script", u["promptTokenCount"].as_u64().unwrap_or(0), u["candidatesTokenCount"].as_u64().unwrap_or(0));
     let text: String = resp["candidates"][0]["content"]["parts"].as_array().context("Gemini returned no text")?.iter().filter_map(|p| p["text"].as_str()).collect();
     if text.trim().is_empty() {
         bail!("Gemini returned no text");
@@ -68,7 +79,6 @@ pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json"}
             });
-            const FALLBACK: &str = "gemini-flash-lite-latest"; // usually has capacity when Flash is overloaded
             let mut used = model;
             let resp = gemini(s, model, &body).or_else(|e| match e.to_string().starts_with("HTTP 503") && model != FALLBACK {
                 true => {

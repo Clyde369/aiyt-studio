@@ -129,7 +129,25 @@ fn save_picks(p: &[Value]) -> Result<()> {
     write_atomic(&crate::settings::channel_dir().join("smart_picks.json"), &json!({"picks": p}).to_string())
 }
 
+/// Held while the picks are read, changed and written: the news, the autopilot and the half-hourly check all do that.
+static PICKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn picks_lock() -> std::sync::MutexGuard<'static, ()> {
+    PICKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes a new pick to make it. False when it was already taken: two makers never make the same one.
+pub fn claim(video_id: &str) -> Result<bool> {
+    let _lock = picks_lock();
+    let mut p = picks();
+    let Some(x) = p.iter_mut().find(|x| x["video_id"] == video_id && x["status"] == "new") else { return Ok(false) };
+    x["status"] = "made".into();
+    save_picks(&p)?;
+    Ok(true)
+}
+
 pub fn set_status(video_id: &str, status: &str) -> Result<()> {
+    let _lock = picks_lock();
     let mut p = picks();
     p.iter_mut().filter(|x| x["video_id"] == video_id).for_each(|x| x["status"] = status.into());
     save_picks(&p)
@@ -194,7 +212,7 @@ pub fn check(s: &Settings, light: bool, log: &dyn Fn(&str)) -> Result<(Vec<Value
             Ok(p) => p,
             Err(e) => {
                 log(&format!("  follow-up not planned: {e:#}")); // tried again in half an hour
-                break;
+                continue;
             }
         };
         add_pick(json!({
@@ -208,6 +226,7 @@ pub fn check(s: &Settings, light: bool, log: &dyn Fn(&str)) -> Result<(Vec<Value
 
 /// The pick for this video (replaces an earlier one).
 pub fn add_pick(p: Value) -> Result<()> {
+    let _lock = picks_lock();
     let mut all = picks();
     all.retain(|x| x["video_id"] != p["video_id"]);
     all.insert(0, p);
@@ -292,6 +311,7 @@ pub fn tune_cta(s: &Settings, log: &dyn Fn(&str)) -> Result<()> {
 
 /// Launch ideas for a brand-new channel: shown first, like smart picks, until made or dismissed.
 pub fn add_starter_picks(topics: &[String]) -> Result<()> {
+    let _lock = picks_lock();
     let mut all = picks();
     let t = now();
     for (i, topic) in topics.iter().enumerate().rev() {
