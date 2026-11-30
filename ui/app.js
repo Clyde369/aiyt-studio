@@ -10,13 +10,13 @@ async function remoteSignIn() {
   REMOTE.token = await tauriInvoke('remote_login', { host: REMOTE.host, code: REMOTE.code });
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
-async function invoke(cmd, args = {}) {
+async function invoke(cmd, args = {}, signal) {
   if (!REMOTE || LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
   for (let attempt = 0; ; attempt++) {
     if (!REMOTE.token) await remoteSignIn();
     let r;
     try {
-      r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${REMOTE.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }) });
+      r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${REMOTE.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }), signal });
     } catch {
       throw `Can't reach the PC at ${REMOTE.host}. Is it on, on the same Wi-Fi, with AIYT Studio open?`;
     }
@@ -203,7 +203,7 @@ async function task(label, fn) {
     await flushSave();
     return await fn();
   } catch (e) {
-    if (!cancelling) log('✖ ' + e);
+    if (!cancelling && e !== 'deleted') log('✖ ' + e);
   } finally {
     running--;
     busy = running > 0;
@@ -562,9 +562,10 @@ async function loadJobs() {
   renderJobs();
   renderCap();
 }
-const uploadable = (j) => j.video && !j.video_id && !['generating', 'queued'].includes(j.status);
+const uploadable = (j) => j.video && !j.video_id && j.busy == null && !['generating', 'queued'].includes(j.status);
 const canPin = (j) => j.video_id && j.comment_id && j.comment_id !== 'unavailable';
 function subline(j) {
+  if (j.busy && j.status !== 'generating') return `⬆ ${j.busy}`;
   if (j.pending_upload && !j.video_id) return '⏳ Waiting for YouTube’s daily upload limit; uploads automatically';
   if (j.status === 'scheduled') return `Goes live ${fmt(new Date(j.publish_at))}`;
   if (j.status === 'uploaded') return `On YouTube · ${j.privacy}`;
@@ -576,6 +577,29 @@ function subline(j) {
 }
 const PUBLISHED = ['uploaded', 'scheduled'];
 let pubFilter = 'all';
+const armed = new Map(); // short id -> when its "Sure?" ends
+const isArmed = (id) => (armed.get(id) || 0) > Date.now();
+/** Deletes a short, also while it is being sent, made or uploaded (that stops). First press asks. */
+async function removeJob(id, redraw) {
+  if (!isArmed(id)) {
+    armed.set(id, Date.now() + 4000);
+    setTimeout(redraw, 4100);
+    return redraw();
+  }
+  armed.delete(id);
+  gone.add(id);
+  sending.get(id)?.abort();
+  try {
+    await call('delete_job', { id });
+    flowNames.delete(id);
+    flowSay(id, '');
+    toast('Deleted. You can upload it again');
+  } catch {
+    gone.delete(id); // still there
+  }
+  loadFlow();
+  loadJobs();
+}
 /** On YouTube once, but removed there. */
 const offYt = (j) => !!j.video_id && (j.removed || ['missing', 'deleted'].includes((ytState[j.video_id] || {}).state));
 function jobCard(j) {
@@ -589,7 +613,7 @@ function jobCard(j) {
       ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
       ${j.quality && j.quality.total != null && !j.video_id ? `<span class="badge ${j.quality.total >= 80 ? 'good' : 'mid'}" title="${esc(j.quality.weak || '')}">score ${esc(j.quality.total)}</span>` : ''}
       ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">🧠 ${num(j.tokens)} tokens</div>` : ''}
-      <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${offYt(j) ? '<button data-act="again" class="primary" title="Puts it back in the Library with its title, description and tags">Upload again</button>' : ''}${j.video_id && !offYt(j) ? '' : '<button data-act="del" class="danger">Delete</button>'}</div></div></div>`;
+      <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${offYt(j) ? '<button data-act="again" class="primary" title="Puts it back in the Library with its title, description and tags">Upload again</button>' : ''}${j.video_id && !offYt(j) ? '' : `${j.busy != null ? '<button data-act="stop" title="Stop it and keep it in the Library">Stop</button>' : ''}<button data-act="del" class="danger">${isArmed(j.id) ? 'Sure?' : 'Delete'}</button>`}</div></div></div>`;
 }
 function renderJobs() {
   for (const id of [...selected]) if (!jobs.some((j) => j.id === id && uploadable(j))) selected.delete(id);
@@ -632,15 +656,11 @@ $('#jobs').onclick = $('#pubJobs').onclick = async (e) => {
     toast('Back in the Library: check its title and tags, tick it and upload');
   });
   if (act === 'retry') return task(`Retrying “${j.title}”…`, () => call('retry_job', { id }));
-  if (act === 'del') {
-    if (!el.dataset.armed) {
-      el.dataset.armed = '1';
-      el.textContent = 'Sure?';
-      return setTimeout(() => { delete el.dataset.armed; el.textContent = 'Delete'; }, 3000);
-    }
-    await call('delete_job', { id });
-    loadJobs();
+  if (act === 'stop') {
+    await call('stop_job', { id });
+    return toast('Stopping… it stays in the Library');
   }
+  if (act === 'del') return removeJob(id, renderJobs);
 };
 $('#btnOpenOut').onclick = () => call('open_job_folder', { id: '' });
 
@@ -672,7 +692,7 @@ $('#btnSchedule').onclick = () => {
 };
 
 /* ---------- preview / edit modal ---------- */
-const canWrite = (j) => j.status === 'draft' && !j.video_id && !j.pending_upload;
+const canWrite = (j) => j.status === 'draft' && !j.video_id && !j.pending_upload && j.busy == null;
 function openModal(j) {
   modalJob = j;
   $('#mAbout').value = '';
@@ -2024,7 +2044,7 @@ function renderFlow() {
         ${j.subs ? '' : `<select data-fsound aria-label="Voice"><option value="flow" ${pref.sound === 'flow' ? 'selected' : ''}>Voice from the Flow clips</option><option value="voice" ${pref.sound === 'voice' ? 'selected' : ''}>The app's voice over the clips</option></select>`}
         <label class="row"><input type="checkbox" data-fpost ${pref.post ? 'checked' : ''} /> <span>Schedule it on YouTube when ready</span></label>
         <button class="primary" data-fmake ${making ? 'disabled' : ''}>${j.subs ? 'Add to Library' : 'Make the short'}</button>
-        <button class="danger" data-fdel ${making ? 'disabled' : ''}>Delete</button></div></div>`;
+        <button class="danger" data-fdel>${isArmed(j.id) ? 'Sure?' : 'Delete'}</button></div></div>`;
   }).join('') : '<div class="card muted">No Flow shorts waiting on this channel. Write one above.</div>';
   if (html !== flowHtml) $('#flList').innerHTML = flowHtml = html; // untouched when nothing changed, so an open menu stays open
 }
@@ -2060,6 +2080,27 @@ $('#flPick').onchange = (e) => {
   flowPicked = null;
   if (files.length && then) then(files);
 };
+const gone = new Set(); // shorts you deleted here: what is still running for them stops quietly
+const sending = new Map(); // short id -> the piece on its way
+/** One piece. No answer within a minute: it is tried again (the PC knows when it already has it). */
+async function sendPiece(id, args) {
+  for (let attempt = 0; ; attempt++) {
+    if (gone.has(id)) throw 'deleted';
+    const ctl = new AbortController(), slow = setTimeout(() => ctl.abort(), 60000);
+    sending.set(id, ctl);
+    try {
+      return await invoke('flow_chunk', args, ctl.signal);
+    } catch (e) {
+      if (gone.has(id)) throw 'deleted';
+      if (attempt < 3 && String(e).startsWith("Can't reach the PC")) continue;
+      toast(String(e), true);
+      throw e;
+    } finally {
+      clearTimeout(slow);
+      sending.delete(id);
+    }
+  }
+}
 /** Sends a clip to the app in 1 MB pieces (the same way from this PC and from a remote screen). */
 async function sendClip(id, n, file, say) {
   const STEP = 1 << 20;
@@ -2067,7 +2108,7 @@ async function sendClip(id, n, file, say) {
     const bytes = new Uint8Array(await file.slice(at, at + STEP).arrayBuffer());
     let bin = '';
     for (let k = 0; k < bytes.length; k += 0x8000) bin += String.fromCharCode(...bytes.subarray(k, k + 0x8000));
-    await call('flow_chunk', { id, n, offset: at, data: btoa(bin), last: at + STEP >= file.size });
+    await sendPiece(id, { id, n, offset: at, data: btoa(bin), last: at + STEP >= file.size });
     say(Math.min(100, Math.round((100 * (at + STEP)) / file.size)));
   }
 }
@@ -2085,7 +2126,11 @@ async function sendClips(id, from, files) {
 }
 async function makeFlow(id, clips, sound, post) {
   flowSay(id, 'making…');
-  await call('flow_make', { id, clips, sound, post });
+  if (gone.has(id)) throw 'deleted';
+  await call('flow_make', { id, clips, sound, post }, { quiet: true }).catch((e) => {
+    if (!gone.has(id) && !/cancelled/.test(String(e))) toast(String(e), true);
+    throw gone.has(id) ? 'deleted' : e;
+  });
   toast(post ? 'Short made: see the Library and Published' : 'Short ready in the Library');
 }
 /** Runs `fn` for a short with its card locked; the other shorts stay usable. */
@@ -2122,15 +2167,7 @@ $('#flList').addEventListener('click', async (e) => {
   }
   const del = e.target.closest('[data-fdel]');
   if (del) {
-    if (flowBusy.has(j.id)) return toast('This short is being made', true);
-    if (!del.dataset.armed) {
-      del.dataset.armed = '1';
-      del.textContent = 'Sure?';
-      return setTimeout(() => { delete del.dataset.armed; del.textContent = 'Delete'; }, 3000);
-    }
-    await call('delete_job', { id: j.id });
-    flowNames.delete(j.id);
-    return loadFlow();
+    return removeJob(j.id, renderFlow);
   }
   if (!e.target.closest('[data-fmake]') || flowBusy.has(j.id)) return;
   const missing = Array.from({ length: n }, (_, i) => i).filter((i) => !arr(j.have)[i]);
@@ -2139,54 +2176,38 @@ $('#flList').addEventListener('click', async (e) => {
   withFlow(j.id, j.subs ? 'Making your short…' : 'Making a Flow short…', () => makeFlow(j.id, n, sound, post));
 });
 
-/* your own finished videos (Library page) */
-let subsFiles = [];
-function renderSubs() {
-  $('#subsFiles').innerHTML = subsFiles.map((f, i) => `<div class="row between fl-scene"><span class="small">${i + 1}. ${esc(f.name)}</span><button class="ghost small" data-sdrop="${i}" aria-label="Remove ${esc(f.name)}">✕</button></div>`).join('');
-  $('#btnSubs').disabled = !subsFiles.length;
-}
+/* your own finished videos (Library page): choosing them starts everything */
 $('#btnToUpload').onclick = () => show('library');
-$('#btnSubsPick').onclick = () => pickVideos(true, (files) => {
-  if (subsFiles.length + files.length > 8) toast('Up to 8 videos at a time: the first 8 are kept', true);
-  subsFiles = [...subsFiles, ...files].slice(0, 8);
-  renderSubs();
-});
-$('#subsFiles').onclick = (e) => {
-  const x = e.target.closest('[data-sdrop]');
-  if (!x) return;
-  subsFiles.splice(+x.dataset.sdrop, 1);
-  renderSubs();
-};
-$('#btnSubs').onclick = async () => {
-  const files = subsFiles, post = $('#subsPost').checked, burn = $('#subsBurn').checked, about = $('#subsAbout').value.trim(), shorts = $('#subsMode').value === 'join' ? [files] : files.map((f) => [f]);
-  subsFiles = [];
-  renderSubs();
+$('#btnSubsPick').onclick = () => pickVideos(true, startUpload);
+async function startUpload(picked) {
+  if (picked.length > 8) toast('Up to 8 videos at a time: the first 8 are used', true);
+  const files = picked.slice(0, 8), post = $('#subsPost').checked, burn = $('#subsBurn').checked, about = $('#subsAbout').value.trim(), shorts = $('#subsMode').value === 'join' ? [files] : files.map((f) => [f]);
+  const own = { title: $('#subsTitle').value.trim(), description: $('#subsDesc').value.trim(), tags: splitTags($('#subsTags').value) };
+  if ((own.title || own.description || own.tags.length) && shorts.length > 1) return toast('Your own title, description and tags fit one short: choose one video, or join them', true);
   // All are set up first, so every one belongs to the channel you pressed this on even if you switch channels meanwhile;
   // then sent to the PC (after that you may close the page), then made one after the other.
-  const own = { title: $('#subsTitle').value.trim(), description: $('#subsDesc').value.trim(), tags: splitTags($('#subsTags').value) };
-  const hasOwn = own.title || own.description || own.tags.length;
-  if (hasOwn && shorts.length > 1) {
-    subsFiles = files;
-    renderSubs();
-    return toast('Your own title, description and tags fit one short: choose one video, or join them', true);
-  }
   const made = [];
   for (const group of shorts) {
     const id = await call('flow_add', { own, name: group[0].name, clips: group.length, burn, about }).catch(() => null);
-    if (id) {
-      flowPrefs.set(id, { sound: 'flow', post });
-      upNames.set(id, group[0].name);
-      made.push([id, group]);
-    } else subsFiles.push(...group); // nothing was made of these: keep them chosen
+    if (!id) continue; // the error was shown
+    flowPrefs.set(id, { sound: 'flow', post });
+    upNames.set(id, group[0].name);
+    made.push([id, group]);
   }
-  renderSubs();
-  if (!subsFiles.length) ['#subsAbout', '#subsTitle', '#subsDesc', '#subsTags'].forEach((k) => ($(k).value = '')); // they were about these videos
+  if (made.length) ['#subsAbout', '#subsTitle', '#subsDesc', '#subsTags'].forEach((k) => ($(k).value = '')); // they were about these videos
   await loadFlow();
   loadJobs();
   const ready = [];
   for (const [id, group] of made) if (await withFlow(id, 'Sending videos to your PC…', () => sendClips(id, 0, group))) ready.push([id, group.length]);
-  for (const [id, n] of ready) withFlow(id, 'Making your short…', () => makeFlow(id, n, 'flow', post));
-};
+  const open = made.length === 1 && !post;
+  for (const [id, n] of ready) withFlow(id, 'Making your short…', () => makeFlow(id, n, 'flow', post)).then(async (ok) => {
+    if (!ok || !open) return;
+    await loadJobs();
+    const j = jobs.find((x) => x.id === id);
+    // Ready: look at its title, description and tags before you post it.
+    if (j && j.video && $('#page-library').classList.contains('active') && $('#modal').classList.contains('hidden')) openModal(j);
+  });
+}
 
 /* ---------- full autopilot (every channel) ---------- */
 function renderPilot(r) {

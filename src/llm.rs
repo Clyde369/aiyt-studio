@@ -199,7 +199,7 @@ pub fn gemini(s: &Settings, model: &str, body: &Value) -> Result<Value> {
     // Overload (503) and per-minute limits (429) are temporary: back off and retry. Daily "limit: 0" is not.
     for wait in [3, 10, 0] {
         check_cancel()?;
-        match ureq::post(&url).set("x-goog-api-key", &key).send_json(body) {
+        match ureq::post(&url).timeout(std::time::Duration::from_secs(180)).set("x-goog-api-key", &key).send_json(body) {
             Ok(r) => return Ok(r.into_json()?),
             Err(e) => {
                 let e = http_err(e);
@@ -266,8 +266,9 @@ pub fn kill_tree(child: &mut std::process::Child) {
 /// Set by the Cancel button. Every external program and every pipeline step checks it.
 pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Everything was cancelled, or the short this thread works on was stopped.
 pub fn cancelled() -> bool {
-    CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+    CANCEL.load(std::sync::atomic::Ordering::SeqCst) || crate::active::stopped()
 }
 
 pub fn check_cancel() -> Result<()> {

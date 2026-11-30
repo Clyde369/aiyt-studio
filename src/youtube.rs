@@ -48,6 +48,9 @@ pub fn disconnect() -> Result<()> {
     Ok(())
 }
 
+/// No single YouTube request may hang the queue.
+const API_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn access_token(s: &Settings) -> Result<String> {
     if let Some((tok, at)) = TOKEN.lock().unwrap().get(&crate::settings::active_channel()) {
         if at.elapsed() < Duration::from_secs(45 * 60) {
@@ -58,6 +61,7 @@ fn access_token(s: &Settings) -> Result<String> {
     let refresh = saved["refresh_token"].as_str().context("saved YouTube login is invalid; reconnect in Settings")?;
     let (id, secret) = client(s)?;
     let tok: Value = ureq::post(TOKEN_URI)
+        .timeout(API_TIMEOUT)
         .send_form(&[("client_id", id), ("client_secret", secret), ("refresh_token", refresh), ("grant_type", "refresh_token")])
         .map_err(http_err)
         .context("YouTube login expired; reconnect in Settings")?
@@ -225,7 +229,7 @@ fn note_quota_error(e: &anyhow::Error) {
 fn get(s: &Settings, path: &str, query: &[(&str, &str)]) -> Result<Value> {
     debit(if path == "search" { "search" } else { "reads" }, if path == "search" { COST_SEARCH } else { 1 })?;
     let call = || {
-        let mut req = ureq::get(&format!("{API}/{path}")).set("Authorization", &format!("Bearer {}", access_token(s)?));
+        let mut req = ureq::get(&format!("{API}/{path}")).timeout(API_TIMEOUT).set("Authorization", &format!("Bearer {}", access_token(s)?));
         for (k, v) in query {
             req = req.query(k, v);
         }
@@ -245,7 +249,7 @@ fn get(s: &Settings, path: &str, query: &[(&str, &str)]) -> Result<Value> {
 /// Authenticated JSON request (POST/PUT) with the same one-shot 401 refresh.
 fn send(s: &Settings, method: &str, url: &str, body: &Value) -> Result<Value> {
     debit("writes", 50)?;
-    let call = || ureq::request(method, url).set("Authorization", &format!("Bearer {}", access_token(s)?)).send_json(body).map_err(http_err);
+    let call = || ureq::request(method, url).timeout(API_TIMEOUT).set("Authorization", &format!("Bearer {}", access_token(s)?)).send_json(body).map_err(http_err);
     let resp = match call() {
         Err(e) if e.to_string().starts_with("HTTP 401") => {
             forget_token();
@@ -263,11 +267,255 @@ pub fn channel(s: &Settings) -> Result<(String, String)> {
     Ok((c["id"].as_str().context("this Google account has no YouTube channel")?.into(), c["snippet"]["title"].as_str().unwrap_or("").into()))
 }
 
+/// The video's bytes on their way up: reports the percentage and ends at once when the upload is stopped.
+struct Body<'a> {
+    data: &'a [u8],
+    sent: u64,
+    total: u64,
+    progress: &'a dyn Fn(u64),
+}
+
+impl std::io::Read for Body<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if crate::llm::cancelled() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = buf.len().min(64 << 10).min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        self.sent += n as u64;
+        (self.progress)(self.sent * 100 / self.total.max(1));
+        Ok(n)
+    }
+}
+
+/// Kept next to a short from the start of its upload until its end is known and recorded.
+pub const UNFINISHED: &str = "upload_unfinished.json";
+
+/// How an upload that was cut off ended: Some(id) = the video is on YouTube, None = it is not (what had arrived was thrown
+/// away), an error = YouTube could not be asked: nothing may be sent or deleted yet. Asked as the pinned channel.
+pub fn left_over(s: &Settings, dir: &Path) -> Result<Option<String>> {
+    let file = dir.join(UNFINISHED);
+    let Ok(text) = fs::read_to_string(&file) else { return Ok(None) };
+    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+    if let Some(id) = v["id"].as_str() {
+        return Ok(Some(id.into()));
+    }
+    let (Some(session), Some(total)) = (v["session"].as_str(), v["total"].as_u64()) else { bail!("the record of the last upload is damaged: look in YouTube Studio, then delete {}", file.display()) };
+    let auth = format!("Bearer {}", access_token(s)?);
+    let id = match settle_session(session, &auth, total).context("YouTube could not be reached to check the last upload")? {
+        Ended::There(id) => Some(id),
+        Ended::NotThere => None,
+        // The address is gone, which says nothing: look whether a video with that title came in since.
+        Ended::Expired => analytics(s)?["list"].as_array().into_iter().flatten()
+            .find(|x| x["title"] == v["title"] && x["published"].as_str().and_then(parse_rfc3339).is_some_and(|t| t + 120 >= v["at"].as_u64().unwrap_or(0)))
+            .and_then(|x| x["id"].as_str().map(String::from)),
+    };
+    match &id {
+        Some(id) => crate::settings::write_atomic(&file, &json!({"id": id}).to_string())?,
+        None => fs::remove_file(&file)?,
+    }
+    Ok(id)
+}
+
+enum Ended {
+    There(String),
+    NotThere,
+    Expired,
+}
+
+/// Asks a resumable upload address how far it got and, when the video is not complete, throws away what had arrived.
+fn settle_session(session: &str, auth: &str, total: u64) -> Result<Ended> {
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(20)).timeout_write(Duration::from_secs(15)).redirects(0).build();
+    let expired = |code: u16| [404, 410, 499].contains(&code);
+    match agent.put(session).set("Authorization", auth).set("Content-Range", &format!("bytes */{total}")).set("Content-Length", "0").send_bytes(&[]) {
+        Ok(r) => match sent(r)? {
+            Sent::Done(v) => return Ok(Ended::There(v["id"].as_str().context("YouTube returned no video id")?.into())),
+            Sent::Next(n) if n >= total => bail!("YouTube is still receiving it"),
+            Sent::Next(_) => {}
+        },
+        Err(ureq::Error::Status(code, _)) if expired(code) => return Ok(Ended::Expired),
+        Err(e) => return Err(http_err(e)),
+    }
+    match agent.delete(session).set("Authorization", auth).call() {
+        Ok(_) => Ok(Ended::NotThere),
+        Err(ureq::Error::Status(code, _)) if expired(code) => Ok(Ended::NotThere),
+        Err(e) => Err(http_err(e)),
+    }
+}
+
+/// Where a resumable upload stands.
+enum Sent {
+    Done(Value),
+    Next(u64),
+}
+
+fn sent(r: ureq::Response) -> Result<Sent> {
+    if r.status() == 308 {
+        // "bytes=0-1023": the next one is 1024. No header: nothing has arrived.
+        return Ok(Sent::Next(r.header("Range").and_then(|x| x.rsplit('-').next()?.trim().parse::<u64>().ok()).map_or(0, |n| n + 1)));
+    }
+    Ok(Sent::Done(r.into_json()?))
+}
+
+/// Sends the video to its resumable upload address. A connection that stalls or drops is picked up where YouTube says it
+/// stopped, so nothing hangs and nothing is uploaded twice. `limits` = seconds without (an answer, sending).
+fn put_video(session: &str, auth: &str, bytes: &[u8], limits: (u64, u64), progress: &dyn Fn(u64)) -> Result<Value> {
+    let agent = |read: u64, write: u64| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(read)).timeout_write(Duration::from_secs(write)).redirects(0).build();
+    let total = bytes.len() as u64;
+    let ask = |read: u64| agent(read, 10).put(session).set("Authorization", auth).set("Content-Range", &format!("bytes */{total}")).set("Content-Length", "0").send_bytes(&[]);
+    let (mut from, mut tries, mut sure) = (0u64, 0u32, true);
+    loop {
+        if crate::llm::cancelled() {
+            // It may have arrived in full just before: then it is on YouTube, and saying so is the truth.
+            if let Some(Sent::Done(v)) = ask(15).ok().and_then(|r| sent(r).ok()) {
+                return Ok(v);
+            }
+            bail!("cancelled"); // what had arrived is settled by the caller
+        }
+        let r = if sure {
+            let body = Body { data: &bytes[from as usize..], sent: from, total, progress };
+            let mut req = agent(limits.0, limits.1).put(session).set("Authorization", auth).set("Content-Type", "video/mp4").set("Content-Length", &(total - from).to_string());
+            if from > 0 {
+                req = req.set("Content-Range", &format!("bytes {from}-{}/{total}", total - 1));
+            }
+            req.send(body)
+        } else {
+            ask(limits.0)
+        };
+        match r {
+            Ok(r) => match sent(r)? {
+                Sent::Done(v) => return Ok(v),
+                Sent::Next(n) if n >= total => sure = false, // all there, still being put together: ask again
+                Sent::Next(n) => {
+                    if n > from {
+                        tries = 0;
+                    }
+                    (from, sure) = (n, true);
+                }
+            },
+            Err(ureq::Error::Status(code, r)) if code < 500 && code != 429 => return Err(http_err(ureq::Error::Status(code, r))),
+            Err(_) => sure = false,
+        }
+        tries += 1;
+        if tries > 8 {
+            bail!("the connection to YouTube kept dropping. Look in YouTube Studio first: if the video is not there, upload it again");
+        }
+        for _ in 0..(5u64 << tries.min(4)) {
+            if crate::llm::cancelled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(if limits.0 < 10 { 2 } else { 100 }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A pretend YouTube: answers each connection with the next step: (body bytes to read before answering, answer or hang up).
+    fn server(steps: Vec<(usize, Option<&'static str>)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/up", l.local_addr().unwrap());
+        (url, std::thread::spawn(move || {
+            let (mut seen, mut held) = (vec![], vec![]);
+            for (want, answer) in steps {
+                let (mut c, _) = l.accept().unwrap();
+                let (mut head, mut b) = (vec![], [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") {
+                    c.read_exact(&mut b).unwrap();
+                    head.push(b[0]);
+                }
+                let mut left = want;
+                let mut buf = vec![0u8; 65536];
+                while left > 0 {
+                    let n = c.read(&mut buf[..left.min(65536)]).unwrap();
+                    if n == 0 { break; }
+                    left -= n;
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                let line = |k: &str| head.lines().find(|l| l.starts_with(k)).unwrap_or("").to_string();
+                seen.push(format!("{} {} {}", head.split(' ').next().unwrap(), line("content-range:"), line("content-length:")));
+                match answer {
+                    Some("hang") => held.push(c), // kept open, never answered
+                    Some(a) => drop(c.write_all(a.as_bytes())),
+                    None => {}
+                }
+            }
+            seen
+        }))
+    }
+
+    const DONE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"id\":\"vid-1\"}";
+
+    #[test]
+    fn a_dropped_upload_goes_on_where_it_stopped() {
+        let (url, h) = server(vec![
+            (1000, None), // drops in the middle
+            (0, Some("HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-999\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")),
+            (3_000_000 - 1000, Some(DONE)),
+        ]);
+        let last = std::cell::Cell::new(0);
+        let v = put_video(&url, "Bearer x", &vec![7u8; 3_000_000], (2, 2), &|p| last.set(p)).unwrap();
+        assert_eq!((v["id"].as_str(), last.get()), (Some("vid-1"), 100));
+        let seen = h.join().unwrap();
+        assert!(seen[1].contains("bytes */3000000") && seen[2].contains("bytes 1000-2999999/3000000") && seen[2].contains("content-length: 2999000"), "{seen:?}");
+    }
+
+    #[test]
+    fn a_finished_upload_is_never_sent_twice() {
+        // Everything arrives, the answer is lost, and asking shows that it is there.
+        let (url, h) = server(vec![(5000, None), (0, Some(DONE))]);
+        assert_eq!(put_video(&url, "Bearer x", &[1u8; 5000], (2, 2), &|_| ()).unwrap()["id"], "vid-1");
+        assert_eq!(h.join().unwrap().len(), 2);
+        // A refusal is reported at once.
+        let (url, h) = server(vec![(10, Some("HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\nConnection: close\r\n\r\nuploadLimitExceeded"))]);
+        assert!(put_video(&url, "Bearer x", &[1u8; 10], (2, 2), &|_| ()).unwrap_err().to_string().contains("uploadLimitExceeded"));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_hanging_upload_can_be_stopped() {
+        let none = "HTTP/1.1 308 Resume Incomplete\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (url, h) = server(vec![(10, Some("hang")), (0, Some(none)), (0, Some(none)), (0, Some("HTTP/1.1 499 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))]);
+        let _work = crate::active::start("up-stop").unwrap();
+        let stopper = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            crate::active::stop("up-stop", false);
+        });
+        let started = Instant::now();
+        assert_eq!(put_video(&url, "Bearer x", &[1u8; 10], (1, 1), &|_| ()).unwrap_err().to_string(), "cancelled");
+        assert!(started.elapsed().as_secs() < 5);
+        stopper.join().unwrap();
+        assert!(matches!(settle_session(&url, "Bearer x", 10).unwrap(), Ended::NotThere));
+        assert!(h.join().unwrap()[3].starts_with("delete")); // YouTube throws away what had arrived
+        // Unreachable: unknown, never "not there". An address that is gone says nothing either.
+        assert!(settle_session("http://127.0.0.1:9/up", "Bearer x", 10).is_err());
+        let (url, h) = server(vec![(0, Some("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))]);
+        assert!(matches!(settle_session(&url, "Bearer x", 10).unwrap(), Ended::Expired));
+        h.join().unwrap();
+        // All bytes there but no answer yet: wait, do not throw it away.
+        let (url, h) = server(vec![(0, Some("HTTP/1.1 308 x\r\nRange: bytes=0-9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))]);
+        assert!(settle_session(&url, "Bearer x", 10).is_err());
+        h.join().unwrap();
+        // Stopped, but it had arrived in full: the truth is told.
+        let (url, h) = server(vec![(0, Some(DONE))]);
+        assert_eq!(put_video(&url, "Bearer x", &[1u8; 10], (1, 1), &|_| ()).unwrap()["id"], "vid-1");
+        h.join().unwrap();
+    }
+}
+
 /// Uploads `short.mp4` with metadata from `script.json`. `publish_at` (RFC 3339) schedules it: YouTube keeps it
 /// private and publishes it at that time, so this PC does not need to be on.
-pub fn upload(s: &Settings, dir: &Path, privacy: &str, publish_at: Option<&str>) -> Result<String> {
+pub fn upload(s: &Settings, dir: &Path, privacy: &str, publish_at: Option<&str>, progress: &dyn Fn(u64)) -> Result<String> {
     if !["private", "unlisted", "public"].contains(&privacy) {
         bail!("privacy must be private, unlisted or public");
+    }
+    // An earlier try may have arrived after all: then that is the upload.
+    if let Some(id) = left_over(s, dir)? {
+        return Ok(id);
     }
     let bytes = fs::read(dir.join("short.mp4")).context("this short has no video yet")?;
     let script: Value = serde_json::from_str(&fs::read_to_string(dir.join("script.json"))?)?;
@@ -293,19 +541,38 @@ pub fn upload(s: &Settings, dir: &Path, privacy: &str, publish_at: Option<&str>)
 
     debit("upload", COST_UPLOAD)?;
     let auth = format!("Bearer {}", access_token(s)?);
+    crate::llm::check_cancel()?;
     let start = ureq::post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
+        .timeout(API_TIMEOUT)
         .set("Authorization", &auth)
         .set("X-Upload-Content-Type", "video/mp4")
         .set("X-Upload-Content-Length", &bytes.len().to_string())
         .send_json(meta)
         .map_err(http_err)?;
     let session = start.header("Location").context("YouTube did not return an upload URL")?.to_string();
-    let done: Value = ureq::put(&session).set("Authorization", &auth).set("Content-Type", "video/mp4").send_bytes(&bytes).map_err(http_err)?.into_json()?;
-    let id = done["id"].as_str().context("YouTube returned no video id")?.to_string();
+    let kept = json!({"session": session, "total": bytes.len(), "title": title, "at": now_secs()});
+    crate::settings::write_atomic(&dir.join(UNFINISHED), &kept.to_string())?;
+    let id = match put_video(&session, &auth, &bytes, (45, 30), progress).and_then(|v| Ok(v["id"].as_str().context("YouTube returned no video id")?.to_string())) {
+        Ok(id) => id,
+        Err(e) => {
+            let text = e.to_string();
+            if text.starts_with("HTTP 4") && !text.starts_with("HTTP 404") && !text.starts_with("HTTP 410") {
+                let _ = fs::remove_file(dir.join(UNFINISHED)); // refused: nothing is there
+                return Err(e);
+            }
+            match left_over(s, dir) {
+                Ok(Some(id)) => id,
+                Ok(None) => return Err(e),
+                Err(_) => return Err(e.context("YouTube could not be asked whether the video arrived; that is checked before it is tried again")),
+            }
+        }
+    };
+    let _ = crate::settings::write_atomic(&dir.join(UNFINISHED), &json!({"id": id}).to_string()); // until the short's own record is saved
 
     if let Ok(jpg) = fs::read(dir.join("thumbnail.jpg")) {
         // Needs a phone-verified channel; harmless if it fails.
         let _ = ureq::post(&format!("https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={id}"))
+            .timeout(API_TIMEOUT)
             .set("Authorization", &auth)
             .set("Content-Type", "image/jpeg")
             .send_bytes(&jpg);

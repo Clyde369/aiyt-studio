@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod active;
 mod auto;
 mod director;
 mod flow;
@@ -349,6 +350,7 @@ async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post
     blocking(move || {
         let _pin = settings::pin_channel(&pipeline::load_state(&id)?.channel_id);
         let _busy = Busy::wait("Make a Flow short")?;
+        anyhow::ensure!(pipeline::load_state(&id).is_ok(), "this short was deleted");
         flow::ready(&id, clips, &sound)?;
         let (s, log) = (Settings::load(), logger(app.clone()));
         let r = pipeline::build_job(&s, &id, &log);
@@ -418,7 +420,7 @@ async fn reupload(app: AppHandle, id: String) -> Res<()> {
             let _pin = settings::pin_channel(&st.channel_id);
             let log = logger(app.clone());
             log("Writing its titles, description and tags…");
-            if let Err(e) = flow::repackage(&Settings::load(), &id, "") {
+            if let Err(e) = flow::repackage(&Settings::load(), &id, "", true) {
                 log(&format!("  not written: {e:#}. Open it in the Library to write them"));
             }
             let _ = app.emit("jobs-changed", ());
@@ -435,8 +437,9 @@ async fn write_package(app: AppHandle, id: String, about: String) -> Res<()> {
     blocking(move || {
         let st = pipeline::load_state(&id)?;
         anyhow::ensure!(st.video_id.is_empty() && st.status == "draft", "only a finished short that is not on YouTube can be changed");
+        anyhow::ensure!(active::state(&id).is_none(), "this short is being uploaded: stop it first");
         let _pin = settings::pin_channel(&st.channel_id);
-        flow::repackage(&Settings::load(), &id, &about)?;
+        flow::repackage(&Settings::load(), &id, &about, false)?;
         let _ = app.emit("jobs-changed", ());
         Ok(())
     })
@@ -1280,18 +1283,46 @@ fn save_job_meta(id: String, title: String, description: String, tags: Vec<Strin
 }
 
 #[tauri::command]
-async fn delete_job(id: String) -> Res<()> {
+async fn delete_job(app: AppHandle, id: String) -> Res<()> {
     blocking(move || {
-        let dir = pipeline::job_dir(&id)?;
-        anyhow::ensure!(dir.join("job.json").exists(), "not a job folder");
+        anyhow::ensure!(pipeline::job_dir(&id)?.join("job.json").exists(), "not a job folder");
+        // Held from here: no upload can start while it is being deleted.
+        let _hold = match active::start(&id) {
+            Ok(g) => g,
+            // Being made or uploaded: that stops, then it is deleted (it leaves the lists at once).
+            Err(_) if active::stop(&id, true) => {
+                let _ = app.emit("jobs-changed", ());
+                return Ok(());
+            }
+            Err(_) => active::start(&id)?, // ended just now
+        };
+        let st = pipeline::load_state(&id)?;
+        if st.video_id.is_empty() && pipeline::job_dir(&id)?.join(youtube::UNFINISHED).exists() {
+            let _pin = settings::pin_channel(&st.channel_id);
+            if let Some(vid) = youtube::left_over(&Settings::load(), &pipeline::job_dir(&id)?)? {
+                let mut st = st;
+                (st.video_id, st.status, st.privacy, st.uploaded_at) = (vid.clone(), "uploaded".into(), "private".into(), youtube::now_secs());
+                pipeline::save_state(&id, &st)?;
+                let _ = std::fs::remove_file(pipeline::job_dir(&id)?.join(youtube::UNFINISHED));
+                let _ = ledger::reserve(&ledger::topic_key(&st.topic), 0.0, 0.0, &id, &st.topic).and_then(|_| ledger::mark_published(&id, None));
+                anyhow::bail!("not deleted: it had already reached YouTube (https://youtube.com/shorts/{vid}). It is on the Published page now");
+            }
+        }
         if pipeline::load_state(&id).is_ok_and(|st| !st.video_id.is_empty()) {
             anyhow::ensure!(removed_on_youtube(&id), "this short is on YouTube: delete it there first");
             ledger::forget(&id)?;
         }
-        let _ = ledger::release(&id); // unpublished moments become available again
-        Ok(std::fs::remove_dir_all(dir)?)
+        pipeline::erase(&id)
     })
     .await
+}
+
+/// Stops making or uploading one short; it stays in the Library and can be tried again.
+#[tauri::command]
+fn stop_job(app: AppHandle, id: String) -> bool {
+    let was = active::stop(&id, false);
+    let _ = app.emit("jobs-changed", ());
+    was
 }
 
 #[tauri::command]
@@ -1860,6 +1891,8 @@ async fn published_status() -> Res<Value> {
 }
 
 fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Result<()> {
+    let _work = active::start(&item.id)?;
+    active::note("Getting ready to upload…");
     let mut st = pipeline::load_state(&item.id)?;
     // A short only ever goes to the channel it was made for: its login, upload limit and history, whatever channel is
     // picked in the app or pinned by the task that uploads it.
@@ -1870,7 +1903,15 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
         anyhow::bail!("already on YouTube (https://youtube.com/shorts/{})", st.video_id);
     }
     // Never publish the same content twice: same topic/title, or the same moment of a source video.
-    let script: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&item.id)?.join("script.json"))?)?;
+    let mut script: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&item.id)?.join("script.json"))?)?;
+    // Your own video never goes up with its file name: its title, description and tags are written first.
+    if flow::needs_package(&script) {
+        active::note("Writing its title, description and tags…");
+        log(&format!("  writing the title, description and tags of “{}” first…", st.topic));
+        flow::repackage(s, &item.id, "", true).map_err(|e| e.context("not uploaded: its title and tags could not be written. Open it in the Library and write them, or say what is in it and press ✨"))?;
+        script = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&item.id)?.join("script.json"))?)?;
+        st = pipeline::load_state(&item.id)?;
+    }
     let title = script["title"].as_str().unwrap_or(&st.topic).to_string();
     let mut keys = vec![(ledger::topic_key(&title), 0.0, 0.0)];
     if st.source_url.is_empty() {
@@ -1922,7 +1963,18 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
         return queue_it(&mut st, &format!("Queued: this channel's daily upload limit is used up; uploads resume at {} (UTC)", youtube::to_rfc3339(blocked)));
     }
     log(&format!("Uploading “{}”{}…", st.topic, at.as_ref().map(|a| format!(" (scheduled {a})")).unwrap_or_default()));
-    let vid = match youtube::upload(s, &pipeline::job_dir(&item.id)?, &privacy, at.as_deref()) {
+    let shown = std::cell::Cell::new(u64::MAX);
+    let progress = |pct: u64| {
+        if shown.get() != pct / 5 {
+            shown.set(pct / 5);
+            active::note(&if pct >= 100 { "Uploading: YouTube is receiving it…".to_string() } else { format!("Uploading {pct}%") });
+            if let Some(app) = APP.get() {
+                let _ = app.emit("jobs-changed", ());
+            }
+        }
+    };
+    progress(0);
+    let vid = match youtube::upload(s, &pipeline::job_dir(&item.id)?, &privacy, at.as_deref(), &progress) {
         Ok(v) => v,
         Err(e) if e.to_string().contains("uploadLimitExceeded") => {
             // The cap is a rolling 24 hours: it frees up 24 h after the oldest upload in the window. Learn the cap from
@@ -1945,6 +1997,7 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
     st.privacy = privacy.clone();
     // The video is live on YouTube now; if recording that fails, say which video it was so it is not uploaded twice.
     pipeline::save_state(&item.id, &st).map_err(|e| anyhow::anyhow!("uploaded as https://youtube.com/shorts/{vid} but could not record it: {e}"))?;
+    let _ = std::fs::remove_file(pipeline::job_dir(&item.id)?.join(youtube::UNFINISHED));
     if st.source_url.is_empty() {
         ledger::reserve(&ledger::topic_key(&st.topic), 0.0, 0.0, &item.id, &title)?;
     }
@@ -2793,7 +2846,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, reupload, write_package, upload_timers, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

@@ -98,6 +98,7 @@ pub(crate) fn stage(id: &str, k: u32, n: u32, msg: &str, log: &dyn Fn(&str)) {
 }
 
 pub fn build_job(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
+    let _work = crate::active::start(id)?;
     crate::usage::set_job(id);
     let r = build_job_inner(s, id, log);
     crate::usage::set_job("");
@@ -599,6 +600,11 @@ pub fn list_jobs_all() -> Vec<Value> {
             let script: Value = fs::read_to_string(dir.join("script.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let path = |f: &str| dir.join(f).exists().then(|| dir.join(f).to_string_lossy().to_string());
             let mut v = serde_json::to_value(&st).ok()?;
+            match crate::active::state(&id) {
+                Some((_, true)) => return None, // being deleted
+                Some((note, _)) => v["busy"] = note.into(),
+                None => {}
+            }
             v["id"] = id.clone().into();
             v["title"] = script["title"].as_str().unwrap_or(&st.topic).into();
             v["description"] = script["description"].clone();
@@ -621,9 +627,36 @@ pub fn list_jobs_all() -> Vec<Value> {
     jobs
 }
 
+/// Deletes a short that is not on YouTube. Windows may hold a file of a program that was just stopped for a moment.
+pub fn erase(id: &str) -> Result<()> {
+    let dir = job_dir(id)?;
+    if !dir.join("job.json").exists() {
+        bail!("not a job folder");
+    }
+    crate::flow::settle();
+    let _ = crate::ledger::release(id); // unpublished moments become available again
+    let mut r = Ok(());
+    for wait in [0, 300, 1000, 3000] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        r = fs::remove_dir_all(&dir);
+        if r.is_ok() {
+            break;
+        }
+    }
+    Ok(r?)
+}
+
 pub fn save_meta(id: &str, title: &str, description: &str, tags: &[String]) -> Result<()> {
     let path = job_dir(id)?.join("script.json");
     let mut script: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    if script["flow"]["subs"] == true {
+        let (was, now) = (script.clone(), serde_json::json!({"title": title.trim(), "description": description.trim(), "tags": tags}));
+        for k in ["title", "description", "tags"] {
+            if now[k] != was[k] {
+                script["flow"]["own"][k] = now[k].clone();
+            }
+        }
+    }
     script["title"] = title.trim().into();
     script["description"] = description.trim().into();
     script["tags"] = tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().into();
