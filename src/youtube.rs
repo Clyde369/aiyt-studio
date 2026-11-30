@@ -289,7 +289,7 @@ pub fn upload(s: &Settings, dir: &Path, privacy: &str, publish_at: Option<&str>)
     if let Some(at) = publish_at.filter(|a| !a.is_empty()) {
         status = json!({"privacyStatus": "private", "publishAt": at, "selfDeclaredMadeForKids": false, "containsSyntheticMedia": true});
     }
-    let meta = json!({"snippet": {"title": title, "description": description, "tags": tags, "categoryId": "24"}, "status": status});
+    let meta = json!({"snippet": {"title": title, "description": description, "tags": tags, "categoryId": category(&script)}, "status": status});
 
     debit("upload", COST_UPLOAD)?;
     let auth = format!("Bearer {}", access_token(s)?);
@@ -715,6 +715,18 @@ pub fn post_comment(s: &Settings, video_id: &str, text: &str) -> Result<String> 
     let body = json!({"snippet": {"videoId": video_id, "topLevelComment": {"snippet": {"textOriginal": text}}}});
     let v = send(s, "POST", &format!("{API}/commentThreads?part=snippet"), &body)?;
     Ok(v["id"].as_str().unwrap_or_default().to_string())
+}
+
+/// YouTube's category number for the script's own category (entertainment when it has none).
+fn category(script: &Value) -> &'static str {
+    match script["category"].as_str().unwrap_or("").trim().to_lowercase().as_str() {
+        "education" => "27",
+        "science" => "28",
+        "howto" => "26",
+        "people" => "22",
+        "film" => "1",
+        _ => "24",
+    }
 }
 
 /// Subscribers, views and likes right now, cheaply enough to refresh every minute: 2 quota units (the list of

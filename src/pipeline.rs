@@ -451,6 +451,17 @@ fn writer_name(w: &str) -> &str {
     }
 }
 
+/// The publishing package every video gets (keys for the AI's JSON answer).
+pub(crate) const PACK: &str = "\"titles\": array of 3 clearly different candidate titles, curiosity-driven and true, max 70 characters, no hashtags\n\
+     \"title\": the strongest of those three, word for word\n\
+     \"description\": 2 sentences then 3-5 hashtags including #shorts\n\
+     \"tags\": array of 10-15 search tags people actually type\n\
+     \"thumbnail_text\": 2-4 words in ALL CAPS\n\
+     \"cover\": one sentence, which moment to use as the cover and why\n\
+     \"category\": one of entertainment, education, science, howto, people, film\n\
+     \"disclosure\": one short sentence to show viewers (AI-made visuals, fiction, hypothetical, not financial advice; whatever is true for it)\n\
+     \"comment\": a first comment from the channel to pin that sparks replies, e.g. a question, max 150 characters";
+
 pub(crate) fn write_script(s: &Settings, topic: &str, extra_tags: &[String], formula: &str, seconds: u32) -> Result<Value> {
     let seconds = if seconds > 0 { seconds } else { s.seconds }.clamp(15, 170);
     let words = seconds * 5 / 2; // ~2.5 spoken words per second
@@ -474,16 +485,12 @@ pub(crate) fn write_script(s: &Settings, topic: &str, extra_tags: &[String], for
          First sentence is a scroll-stopping hook. Short punchy sentences. Surprising, accurate facts, no filler. \
          {ending}{tag_hint}\
          Return ONLY a JSON object with these keys:\n\
-         \"title\": curiosity-driven title, max 70 characters, no hashtags\n\
-         \"description\": 2 sentences then 3-5 hashtags including #shorts\n\
-         \"tags\": array of 10-15 search tags people actually type\n\
+         {PACK}\n\
          \"narration\": the exact spoken text, plain sentences, no stage directions, no emojis\n\
          \"scenes\": array of 6 vivid, cinematic image-generation prompts in story order, vertical 9:16, no text or letters in the image\n\
          \"keywords\": array of 6 stock-footage search queries in story order, 1-3 concrete visual words each (e.g. \"octopus swimming\")\n\
-         \"thumbnail_text\": 2-4 words in ALL CAPS\n\
          \"hook\": on-screen headline shown at the top for the whole short, max 7 words, a question or bold claim (e.g. \"Could a black hole swallow Earth?\")\n\
-         \"mood\": the background music mood, one of epic, mysterious, tense, uplifting, calm, playful\n\
-         \"comment\": a first comment from the channel that sparks replies, e.g. a question or a fun poll, max 150 characters{cta_key}"
+         \"mood\": the background music mood, one of epic, mysterious, tense, uplifting, calm, playful{cta_key}"
     );
     let mut script = llm::generate_json(s, "script", &prompt)?;
     script["cta"] = cta.into();
@@ -595,7 +602,9 @@ pub fn list_jobs_all() -> Vec<Value> {
             v["description"] = script["description"].clone();
             v["tags"] = script["tags"].clone();
             v["story"] = script["story"].clone();
-            v["issues"] = script["issues"].clone();
+            for k in ["issues", "titles", "cover", "category", "disclosure", "comment", "quality"] {
+                v[k] = script[k].clone();
+            }
             v["video"] = path("short.mp4").into();
             v["thumb"] = path("thumbnail.jpg").into();
             if let Some((tok, calls, who)) = toks.get(&id) {

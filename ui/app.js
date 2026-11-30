@@ -3,7 +3,7 @@
    home network; the PC does the work. Otherwise everything runs in this app as usual. */
 const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
 const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
-const LOCAL_CMDS = new Set(['remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login']);
+const LOCAL_CMDS = new Set(['notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 /** Signs in again (sessions last 12 hours and end when the PC app restarts); the code itself never crosses the network. */
 async function remoteSignIn() {
@@ -279,6 +279,7 @@ function show(page) {
   }
   if (page === 'stories') loadStories();
   if (page === 'flow') loadFlow();
+  if (page === 'news') openNews();
   if (page === 'director') loadDirector();
 }
 $$('nav button').forEach((b) => (b.onclick = () => show(b.dataset.page)));
@@ -570,7 +571,7 @@ function subline(j) {
   if (j.status === 'failed') return j.error;
   if (j.status === 'generating') return j.stage || 'Generating…';
   if (j.status === 'queued') return 'Waiting in the queue';
-  if (j.status === 'flow') return 'Waiting on the Flow page';
+  if (j.status === 'flow') return flowBusy.get(j.id) || 'Waiting on the Flow page';
   return `Made ${fmt(new Date(j.created * 1000))}`;
 }
 const PUBLISHED = ['uploaded', 'scheduled'];
@@ -584,6 +585,7 @@ function jobCard(j) {
       ${j.status === 'generating' && j.steps ? `<div class="prog"><div class="meter"><i style="width:${Math.round((100 * j.step) / j.steps)}%"></i></div>Step ${j.step}/${j.steps} · ${esc(j.stage)}</div>` : `<div class="sub">${esc(subline(j))}</div>`}
       ${ytLine(j)}
       ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
+      ${j.quality && j.quality.total != null && !j.video_id ? `<span class="badge ${j.quality.total >= 80 ? 'good' : 'mid'}" title="${esc(j.quality.weak || '')}">score ${esc(j.quality.total)}</span>` : ''}
       ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">🧠 ${num(j.tokens)} tokens</div>` : ''}
       <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${j.video_id ? '' : '<button data-act="del" class="danger">Delete</button>'}</div></div></div>`;
 }
@@ -669,6 +671,7 @@ function openModal(j) {
   $('#mTitle').value = j.title || '';
   $('#mDesc').value = j.description || '';
   $('#mTags').value = (j.tags || []).join(', ');
+  $('#mPack').innerHTML = packHtml(j);
   $('#mStatus').className = `badge ${j.status}`;
   $('#mStatus').textContent = j.status;
   $('#mError').textContent = j.error || (j.video_id ? 'Already on YouTube: edit it in YouTube Studio.' : '');
@@ -676,6 +679,19 @@ function openModal(j) {
   $('#mSave').classList.toggle('hidden', !!j.video_id || j.description == null);
   $('#modal').classList.remove('hidden');
 }
+/** The rest of the publishing package: other titles to pick, first comment, cover, disclosure, category, score. */
+function packHtml(j) {
+  const q = j.quality && j.quality.total != null ? j.quality : null;
+  const line = (k, v) => (v ? `<div><b>${k}</b> ${esc(v)}</div>` : '');
+  const titles = arr(j.titles).filter((t) => typeof t === 'string');
+  return (titles.length ? `<div><b>Titles</b> ${titles.map((t) => `<button class="chip" data-title="${esc(t)}" title="Use this title">${esc(t)}</button>`).join('')}</div>` : '')
+    + line('First comment', j.comment) + line('Cover', j.cover) + line('Disclosure', j.disclosure) + line('Category', j.category)
+    + (q ? `<div><b>Score</b> ${esc(q.total)} of 100 <span class="muted">${Object.entries(q.parts || {}).map(([k, v]) => `${esc(k.replace('_', ' '))} ${esc(v)}`).join(' · ')}</span>${q.weak ? `<br><span class="muted">${esc(q.weak)}</span>` : ''}</div>` : '');
+}
+$('#mPack').onclick = (e) => {
+  const b = e.target.closest('[data-title]');
+  if (b && !$('#mSave').classList.contains('hidden')) $('#mTitle').value = b.dataset.title;
+};
 function closeModal() {
   const v = $('#mVideo');
   v.pause();
@@ -1778,6 +1794,110 @@ listen('smart-pick', () => {
   toast('🔥 One of your shorts is blowing up. A follow-up pick is waiting on the Create page.');
 });
 
+/* ---------- News: every channel ---------- */
+let news = null, newsHtml = '';
+const newsMaking = new Set();
+const NEWS_ICON = { views: '🔥', likes: '👍', comments: '💬', milestone: '🏁' };
+const DID = { live: ['Live', 'good'], uploaded: ['Uploaded', 'good'], scheduled: ['Scheduled', 'mid'], making: ['Making', 'generating'], ready: ['Ready', 'draft'], held: ['Needs your OK', 'mid'], waiting: ['Waiting to upload', 'mid'], failed: ['Failed', 'bad'] };
+const ago = (t) => {
+  const m = Math.max(0, Math.round((Date.now() / 1000 - t) / 60));
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`;
+};
+async function loadNews() {
+  const r = await call('news_list', {}, { quiet: true }).catch(() => null);
+  if (!r) return;
+  news = r;
+  const unread = arr(r.events).filter((e) => !e.seen && e.status !== 'dismissed').length;
+  $('#newsUnread').textContent = unread > 99 ? '99+' : unread;
+  $('#newsUnread').classList.toggle('hidden', !unread);
+  renderNews();
+}
+function renderNews() {
+  const chans = arr(news.channels), title = (id) => (chans.find((c) => c.id === id) || {}).title || '';
+  const top = [...chans].sort((a, b) => (b.views_24h || 0) - (a.views_24h || 0))[0];
+  $('#newsChannels').innerHTML = chans.map((c) => `<div class="card news-chan">
+      <div class="row between"><b class="ellip">${esc(c.title || c.id)}</b>${top === c && c.views_24h > 0 ? '<span class="badge good" title="Most new views in the last day">strongest</span>' : ''}</div>
+      <div class="big">+${num(c.views_24h)}</div><div class="muted small">views in the last day</div>
+      <div class="meter" title="Subscribers: 1,000 are needed for the Partner Program"><i style="width:${Math.min(100, (c.subs || 0) / 10)}%"></i></div>
+      <div class="small muted">${c.subs == null ? 'no numbers yet' : `${num(c.subs)} of 1,000 subscribers${c.subs_week ? ` · ${c.subs_week > 0 ? '+' : ''}${num(c.subs_week)} this week` : ''}`}</div></div>`).join('');
+  const events = arr(news.events).filter((e) => e.status !== 'dismissed');
+  const html = events.length ? events.map((e) => {
+    const p = e.video && news.plans && news.plans[e.video.id], story = (chans.find((c) => c.id === e.channel) || {}).story;
+    const making = e.status === 'making' || newsMaking.has(e.id);
+    return `<div class="card news-ev${e.seen ? '' : ' new'}" data-news="${esc(e.id)}"><div class="news-icon" aria-hidden="true">${NEWS_ICON[e.kind] || '📣'}</div><div class="grow">
+      <div class="row between"><b>${esc(e.title)}</b><span class="small muted">${esc(title(e.channel) || e.channel_title)} · ${ago(e.t)}</span></div>
+      <div class="small">${esc(e.text)}</div>
+      ${e.video && p && e.status === 'new' ? `<div class="small news-plan"><b>Next:</b> ${esc(p.topic)}${p.formula ? ` <span class="muted">· formula: ${esc(p.formula)}</span>` : ''}</div>` : ''}
+      <div class="row wrap" style="margin-top:8px">${!e.video ? '' : e.status === 'made' ? '<span class="badge good">video made</span>' : making ? '<span class="badge generating">being made…</span>'
+        : `<span class="small">Make a video from this formula?</span>${story ? '' : '<button class="small primary" data-nmake="app">In the app</button>'}<button class="small${story ? ' primary' : ''}" data-nmake="flow">With Google Flow</button>`}
+        ${e.video ? `<button class="ghost small" data-link="https://youtube.com/shorts/${esc(e.video.id)}">Watch ↗</button>` : ''}
+        ${making ? '' : '<button class="ghost small" data-ndrop title="Remove from the list">Dismiss</button>'}</div></div></div>`;
+  }).join('') : '<div class="card muted">Nothing unusual yet. When a video gets far more views, likes or comments than its channel normally does, it shows up here and you get a notification.</div>';
+  if (html !== newsHtml) $('#newsEvents').innerHTML = newsHtml = html;
+  const did = arr(news.activity);
+  $('#newsActivity').innerHTML = did.length ? did.map((a) => {
+    const [word, cls] = DID[a.kind] || [a.kind, ''];
+    const note = a.kind === 'scheduled' && a.note ? `goes live ${fmt(new Date(a.note))}` : a.note;
+    return `<div class="news-row"><span class="badge ${cls}">${esc(word)}</span><span class="grow"><b>${esc(a.title)}</b>${note ? ` <span class="small muted">${esc(note)}</span>` : ''}</span><span class="small muted">${esc(title(a.channel))} · ${ago(a.t)}</span></div>`;
+  }).join('') : '<span class="muted">Nothing in the last 3 days.</span>';
+}
+async function openNews() {
+  await loadNews();
+  const newest = Math.max(0, ...arr(news && news.events).map((e) => e.t));
+  if (newest) call('news_seen', { until: newest }, { quiet: true }).catch(() => {});
+  $('#newsUnread').classList.add('hidden');
+  const m = await call('mission_get', {}, { quiet: true }).catch(() => null);
+  if (!m || $('#goalCard').contains(document.activeElement)) return; // never over what you are typing
+  $('#goalText').value = m.goal;
+  $('#goalChannel').value = m.channel;
+  $('#goalTitle').textContent = m.title ? `(${m.title})` : '';
+}
+$('#newsRefresh').onclick = () => task('Checking every channel…', async () => {
+  const n = await call('news_check');
+  await openNews();
+  if (!n) toast('Nothing new');
+});
+$('#goalSave').onclick = async () => {
+  await call('mission_set', { goal: $('#goalText').value, channel: $('#goalChannel').value });
+  document.activeElement?.blur();
+  toast('Saved: every AI works to this from now on');
+  openNews();
+};
+$('#newsEvents').onclick = async (e) => {
+  const card = e.target.closest('[data-news]'), id = card && card.dataset.news;
+  if (!id) return;
+  if (e.target.closest('[data-ndrop]')) {
+    await call('news_dismiss', { id });
+    return loadNews();
+  }
+  const make = e.target.closest('[data-nmake]');
+  if (!make || newsMaking.has(id)) return;
+  const how = make.dataset.nmake, ev = arr(news.events).find((x) => x.id === id);
+  newsMaking.add(id);
+  renderNews();
+  try {
+    await task(how === 'flow' ? 'Writing a Flow script on that formula…' : 'Making a video on that formula…', async () => {
+      await call('news_make', { id, how, clips: 3 });
+      if (how === 'app') return toast('Done: it is in the Library of that channel');
+      if (ev && ev.channel === $('#chanSel').value) show('flow');
+      toast(`Prompts ready on the Flow page${ev ? ` of ${(arr(news.channels).find((c) => c.id === ev.channel) || {}).title || 'that channel'}` : ''}`);
+    });
+  } finally {
+    newsMaking.delete(id);
+    loadNews();
+  }
+};
+listen('news', (e) => {
+  const list = arr(e.payload);
+  for (const n of list.slice(0, 3)) {
+    toast(`${NEWS_ICON[n.kind] || '📣'} ${n.title}`);
+    call('notify', { title: n.title, body: `${n.channel_title}: ${n.text}${n.video ? ' Make a video from this formula? Open News.' : ''}` }, { quiet: true }).catch(() => {});
+  }
+  $('#page-news').classList.contains('active') ? openNews() : loadNews();
+});
+listen('jobs-changed', () => $('#page-news').classList.contains('active') && loadNews());
+loadNews();
+
 /* ---------- trends: hot in your niche ---------- */
 function renderNiche() {
   const list = arr(trendData.niche_videos);
@@ -1856,12 +1976,13 @@ listen('auto-changed', () => loadAuto());
 let flowJobs = [], flowHtml = '';
 const flowNames = new Map(); // short id -> file names you picked, one per clip
 const flowPrefs = new Map(); // short id -> {sound, post}: your choices survive a redraw
+const upNames = new Map(); // short id -> the video's file name
 const flowBusy = new Map(); // short id -> what its card says while clips are sent or the short is made
 function renderFlow() {
   const html = flowJobs.length ? flowJobs.map((j) => {
     const names = flowNames.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: !j.subs };
     const making = flowBusy.has(j.id) || ['generating', 'queued'].includes(j.status), n = arr(j.scenes).length, have = arr(j.have);
-    const badge = making ? flowBusy.get(j.id) || j.stage || 'making…' : j.status === 'failed' ? 'failed' : j.subs ? `subtitles · ${n} video${n > 1 ? 's' : ''}` : `needs ${n} clip${n > 1 ? 's' : ''} · about ${n * 10} credits`;
+    const badge = making ? flowBusy.get(j.id) || j.stage || 'making…' : j.status === 'failed' ? 'failed' : j.subs ? `your video · ${n} file${n > 1 ? 's' : ''}` : `needs ${n} clip${n > 1 ? 's' : ''} · about ${n * 10} credits`;
     return `<div class="card" data-flow="${esc(j.id)}">
       <div class="row between"><h3 style="margin:0">${esc(j.title)}</h3><span class="badge ${j.status === 'failed' ? 'failed' : 'flow'}">${esc(badge)}</span></div>
       ${j.status === 'failed' ? `<p class="note err">${esc(j.error)}</p>` : ''}
@@ -1876,7 +1997,7 @@ function renderFlow() {
       <div class="row wrap" style="margin-top:12px">
         ${j.subs ? '' : `<select data-fsound aria-label="Voice"><option value="flow" ${pref.sound === 'flow' ? 'selected' : ''}>Voice from the Flow clips</option><option value="voice" ${pref.sound === 'voice' ? 'selected' : ''}>The app's voice over the clips</option></select>`}
         <label class="row"><input type="checkbox" data-fpost ${pref.post ? 'checked' : ''} /> <span>Schedule it on YouTube when ready</span></label>
-        <button class="primary" data-fmake ${making ? 'disabled' : ''}>${j.subs ? 'Add subtitles' : 'Make the short'}</button>
+        <button class="primary" data-fmake ${making ? 'disabled' : ''}>${j.subs ? 'Add to Library' : 'Make the short'}</button>
         <button class="danger" data-fdel ${making ? 'disabled' : ''}>Delete</button></div></div>`;
   }).join('') : '<div class="card muted">No Flow shorts waiting on this channel. Write one above.</div>';
   if (html !== flowHtml) $('#flList').innerHTML = flowHtml = html; // untouched when nothing changed, so an open menu stays open
@@ -1890,6 +2011,7 @@ async function loadFlow() {
 function flowSay(id, text) {
   text ? flowBusy.set(id, text) : flowBusy.delete(id);
   renderFlow();
+  $('#subsSay').textContent = [...flowBusy].map(([k, v]) => `${upNames.get(k) || 'Short'}: ${v}`).join(' · ');
 }
 listen('jobs-changed', () => $('#page-flow').classList.contains('active') && loadFlow());
 $('#btnFlow').onclick = () => task('Flow: writing a script and prompts…', async () => {
@@ -1988,15 +2110,16 @@ $('#flList').addEventListener('click', async (e) => {
   const missing = Array.from({ length: n }, (_, i) => i).filter((i) => !arr(j.have)[i]);
   if (missing.length) return toast(`Add ${j.subs ? 'video' : 'clip'} ${missing.map((i) => i + 1).join(', ')} first`, true);
   const sound = card.querySelector('[data-fsound]')?.value || 'flow', post = card.querySelector('[data-fpost]').checked;
-  withFlow(j.id, j.subs ? 'Adding subtitles…' : 'Making a Flow short…', () => makeFlow(j.id, n, sound, post));
+  withFlow(j.id, j.subs ? 'Making your short…' : 'Making a Flow short…', () => makeFlow(j.id, n, sound, post));
 });
 
-/* your own finished videos: subtitles only */
+/* your own finished videos (Library page) */
 let subsFiles = [];
 function renderSubs() {
   $('#subsFiles').innerHTML = subsFiles.map((f, i) => `<div class="row between fl-scene"><span class="small">${i + 1}. ${esc(f.name)}</span><button class="ghost small" data-sdrop="${i}" aria-label="Remove ${esc(f.name)}">✕</button></div>`).join('');
   $('#btnSubs').disabled = !subsFiles.length;
 }
+$('#btnToUpload').onclick = () => show('library');
 $('#btnSubsPick').onclick = () => pickVideos(true, (files) => {
   if (subsFiles.length + files.length > 8) toast('Up to 8 videos at a time: the first 8 are kept', true);
   subsFiles = [...subsFiles, ...files].slice(0, 8);
@@ -2009,24 +2132,27 @@ $('#subsFiles').onclick = (e) => {
   renderSubs();
 };
 $('#btnSubs').onclick = async () => {
-  const files = subsFiles, post = $('#subsPost').checked, shorts = $('#subsMode').value === 'join' ? [files] : files.map((f) => [f]);
+  const files = subsFiles, post = $('#subsPost').checked, burn = $('#subsBurn').checked, about = $('#subsAbout').value.trim(), shorts = $('#subsMode').value === 'join' ? [files] : files.map((f) => [f]);
   subsFiles = [];
   renderSubs();
   // All are set up first, so every one belongs to the channel you pressed this on even if you switch channels meanwhile;
   // then sent to the PC (after that you may close the page), then made one after the other.
   const made = [];
   for (const group of shorts) {
-    const id = await call('flow_add', { name: group[0].name, clips: group.length }).catch(() => null);
+    const id = await call('flow_add', { name: group[0].name, clips: group.length, burn, about }).catch(() => null);
     if (id) {
       flowPrefs.set(id, { sound: 'flow', post });
+      upNames.set(id, group[0].name);
       made.push([id, group]);
     } else subsFiles.push(...group); // nothing was made of these: keep them chosen
   }
   renderSubs();
+  if (!subsFiles.length) $('#subsAbout').value = ''; // it was about these videos
   await loadFlow();
+  loadJobs();
   const ready = [];
   for (const [id, group] of made) if (await withFlow(id, 'Sending videos to your PC…', () => sendClips(id, 0, group))) ready.push([id, group.length]);
-  for (const [id, n] of ready) withFlow(id, 'Adding subtitles…', () => makeFlow(id, n, 'flow', post));
+  for (const [id, n] of ready) withFlow(id, 'Making your short…', () => makeFlow(id, n, 'flow', post));
 };
 
 /* ---------- full autopilot (every channel) ---------- */

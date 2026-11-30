@@ -456,8 +456,9 @@ pub fn clip_ass(s: &Settings, hook: &str, intro: &str, intro_dur: f64, speech: &
 }
 
 /// `cut.mp4` from clip_1.mp4 … clip_n.mp4: one after the other with their own sound, at an even loudness. `fill` = cut to
-/// full-screen vertical; else nothing is cut off (one video keeps its shape, several get bars).
-pub fn join_clips(s: &Settings, dir: &Path, n: usize, fill: bool) -> Result<()> {
+/// full-screen vertical; else nothing is cut off (one video keeps its shape, several get bars). `mute`: the length of each
+/// clip that has no sound (0 = it has): it gets silence.
+pub fn join_clips(s: &Settings, dir: &Path, n: usize, fill: bool, mute: &[f64]) -> Result<()> {
     let shape = match (fill, n) {
         (true, _) => format!("scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"),
         (_, 1) => "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
@@ -467,12 +468,16 @@ pub fn join_clips(s: &Settings, dir: &Path, n: usize, fill: bool) -> Result<()> 
     let mut filter = String::new();
     for i in 0..n {
         args.extend(["-i".into(), format!("clip_{}.mp4", i + 1)]);
+        let silent = mute.get(i).copied().unwrap_or(0.0);
+        let from = if silent > 0.0 { format!("anullsrc=r=48000:cl=stereo,atrim=duration={silent:.3},") } else { format!("[{i}:a]") };
         filter += &format!(
-            "[{i}:v]{shape},setsar=1,fps={FPS},format=yuv420p,setpts=PTS-STARTPTS[v{i}];             [{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];"
+            "[{i}:v]{shape},setsar=1,fps={FPS},format=yuv420p,setpts=PTS-STARTPTS[v{i}];{from}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];"
         );
     }
     filter += &(0..n).map(|i| format!("[v{i}][a{i}]")).collect::<String>();
-    filter += &format!("concat=n={n}:v=1:a=1[v][j];[j]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]");
+    // Complete silence cannot be brought to a loudness.
+    let level = if n > 0 && mute.len() >= n && mute[..n].iter().all(|m| *m > 0.0) { "anull" } else { "loudnorm=I=-16:TP=-1.5:LRA=11" };
+    filter += &format!("concat=n={n}:v=1:a=1[v][j];[j]{level},aresample=48000[a]");
     args.extend(["-filter_complex".into(), filter, "-map".into(), "[v]".into(), "-map".into(), "[a]".into()]);
     encode(s, dir, args, &["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "cut.mp4"])
 }

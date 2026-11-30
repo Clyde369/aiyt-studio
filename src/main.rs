@@ -8,6 +8,8 @@ mod growth;
 mod ledger;
 mod llm;
 mod media;
+mod mission;
+mod news;
 mod pipeline;
 mod remote;
 mod settings;
@@ -306,7 +308,7 @@ async fn flow_plan(app: AppHandle, topic: String, clips: u32) -> Res<String> {
         } else if fresh_topics(std::slice::from_ref(&topic), &log).is_empty() {
             anyhow::bail!("that topic is already on this channel");
         }
-        let id = flow::plan(&s, &topic, clips, &log)?;
+        let id = flow::plan(&s, &topic, clips, &formula::channel_text(), &log)?;
         let _ = app.emit("jobs-changed", ());
         Ok(id)
     })
@@ -328,13 +330,13 @@ async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool)
     blocking(move || flow::chunk(&id, n, offset, &data, last)).await
 }
 
-/// A short from your own finished videos (subtitles only); its videos follow with flow_chunk.
+/// A short from your own finished videos (with or without subtitles); its videos follow with flow_chunk.
 #[tauri::command]
-async fn flow_add(app: AppHandle, name: String, clips: usize) -> Res<String> {
+async fn flow_add(app: AppHandle, name: String, clips: usize, burn: bool, about: String) -> Res<String> {
     let channel = settings::active_channel();
     blocking(move || {
         let _pin = settings::pin_channel(&channel);
-        let id = flow::add(&name, clips)?;
+        let id = flow::add(&name, clips, burn, &about)?;
         let _ = app.emit("jobs-changed", ());
         Ok(id)
     })
@@ -356,8 +358,8 @@ async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post
             return Ok(());
         }
         let script: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&id)?.join("script.json"))?)?;
-        if director::has_blocker(&script) || !flow::heard_ok(&id) {
-            log("⏳ Not scheduled: a check failed (see the notes on it). Watch it in the Library, then post it there");
+        if news::held(&script) || !flow::heard_ok(&id) {
+            log("⏳ Not scheduled: a check failed or it scored too low (see the notes on it). Watch it in the Library, then post it there");
             return Ok(());
         }
         let r = upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(next_release(&s)) }, &log);
@@ -481,7 +483,8 @@ async fn setup_gpu_voice(app: AppHandle) -> Res<()> {
     .await
 }
 
-/// Automations only post by themselves when the channel's auto-publish is on and pre-flight found no blocker;
+/// Automations only post by themselves when the channel's auto-publish is on, pre-flight found no blocker and the script
+/// scored enough;
 /// otherwise the short waits in the Library for the user.
 fn may_publish(s: &Settings, id: &str, log: &dyn Fn(&str)) -> bool {
     if !s.auto_publish {
@@ -491,6 +494,10 @@ fn may_publish(s: &Settings, id: &str, log: &dyn Fn(&str)) -> bool {
     let script: Value = pipeline::job_dir(id).ok().and_then(|d| std::fs::read_to_string(d.join("script.json")).ok()).and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
     if director::has_blocker(&script) {
         log("⏳ Not posted: pre-flight found a blocker. Check the short in the Library");
+        return false;
+    }
+    if news::held(&script) {
+        log(&format!("⏳ Not posted: it scored {} of 100 and {} is the minimum. It waits for your approval in the Library", script["quality"]["total"], director::MIN_QUALITY));
         return false;
     }
     true
@@ -531,7 +538,11 @@ fn find_shorts(s: &Settings, n: usize, director_limit: u64, log: &dyn Fn(&str)) 
         }
     }
     let topics: Vec<String> = fresh_topics(&topics, log).into_iter().take(n).collect();
-    ids.extend(topics.iter().map(|t| pipeline::create_job(t, &[])).collect::<anyhow::Result<Vec<_>>>()?);
+    let formula_of = |t: &str| smart.iter().find(|p| p["formula"].is_object() && p["topic"].as_str().is_some_and(|x| x.trim() == t));
+    ids.extend(topics.iter().map(|t| match formula_of(t) {
+        Some(p) => pipeline::create_job_with(t, &[], &formula::brief(p), formula::length(p)),
+        None => pipeline::create_job(t, &[]),
+    }).collect::<anyhow::Result<Vec<_>>>()?);
     Ok(ids)
 }
 
@@ -867,7 +878,163 @@ fn dismiss_pick(video_id: String) -> Res<()> {
 #[tauri::command]
 async fn check_growth(app: AppHandle) -> Res<usize> {
     fresh();
-    blocking(move || growth::check(&Settings::load(), &logger(app))).await
+    blocking(move || {
+        let (news, made) = growth::check(&Settings::load(), false, &logger(app.clone()))?;
+        if !news.is_empty() {
+            let _ = app.emit("news", news);
+        }
+        Ok(made)
+    })
+    .await
+}
+
+// ---------- News (every channel) ----------
+
+/// Events, what the app did lately, and each channel's last day. Local files only: no YouTube calls.
+#[tauri::command]
+async fn news_list() -> Res<Value> {
+    blocking(|| {
+        let mut channels = vec![];
+        let mut plans = json!({});
+        each_channel(|c| {
+            let s = Settings::load();
+            let mut v = growth::last_day();
+            (v["id"], v["title"], v["story"], v["auto_publish"]) = (json!(c.id), json!(c.title), json!(s.story.enabled), json!(s.auto_publish));
+            channels.push(v);
+            for p in growth::picks().iter().filter(|p| p["status"] == "new" && p["formula"].is_object()) {
+                plans[p["video_id"].as_str().unwrap_or("")] = json!({"topic": p["topic"], "why": p["why"], "formula": p["formula"]["name"]});
+            }
+        });
+        let jobs = pipeline::list_jobs_all();
+        Ok(json!({"events": news::list().into_iter().take(100).collect::<Vec<_>>(), "plans": plans, "channels": channels, "activity": news::activity(&jobs, youtube::now_secs())}))
+    })
+    .await
+}
+
+/// Looks at every channel's numbers now (also every 30 minutes on its own). No AI.
+#[tauri::command]
+async fn news_check(app: AppHandle) -> Res<usize> {
+    blocking(move || {
+        let (mut all, mut failed) = (vec![], None);
+        each_channel(|_| {
+            if youtube::is_connected() {
+                match growth::check(&Settings::load(), true, &logger(app.clone())) {
+                    Ok((news, _)) => all.extend(news),
+                    Err(e) => failed = Some(e),
+                }
+            }
+        });
+        let n = all.len();
+        if n > 0 {
+            let _ = app.emit("news", all);
+        } else if let Some(e) = failed {
+            return Err(e);
+        }
+        Ok(n)
+    })
+    .await
+}
+
+#[tauri::command]
+fn news_seen(until: u64) -> Res<()> {
+    news::seen(until).map_err(err)
+}
+
+#[tauri::command]
+fn news_dismiss(id: String) -> Res<bool> {
+    news::set_status(&id, "new", "dismissed").map_err(err)
+}
+
+/// Makes a video on the formula of the one in this news item, on its own channel: in the app ("app": made and left in the
+/// Library for you) or with Google Flow ("flow": script and prompts on the Flow page). Returns the short's id.
+#[tauri::command]
+async fn news_make(app: AppHandle, id: String, how: String, clips: u32) -> Res<String> {
+    fresh();
+    blocking(move || {
+        let ev = news::get(&id)?;
+        let channel = ev["channel"].as_str().unwrap_or("").to_string();
+        anyhow::ensure!(ev["video"].is_object(), "there is no video in this news item");
+        anyhow::ensure!(settings::channels().iter().any(|c| c.id == channel), "that channel is not in the app any more");
+        anyhow::ensure!(["app", "flow"].contains(&how.as_str()), "unknown choice");
+        let _pin = settings::pin_channel(&channel);
+        anyhow::ensure!(how == "flow" || !Settings::load().story.enabled, "this is a story channel: use Google Flow, or its Stories page");
+        anyhow::ensure!(news::set_status(&id, "new", "making")?, "a video is already being made from this");
+        let r = make_from_news(&app, &ev, &how, clips);
+        let _ = news::set_status(&id, "making", if r.is_ok() { "made" } else { "new" });
+        let _ = app.emit("jobs-changed", ());
+        r
+    })
+    .await
+}
+
+fn make_from_news(app: &AppHandle, ev: &Value, how: &str, clips: u32) -> anyhow::Result<String> {
+    let (s, log) = (Settings::load(), logger(app.clone()));
+    let video = ev["video"]["id"].as_str().unwrap_or("");
+    let plan = match growth::picks().into_iter().find(|p| p["video_id"] == video && p["status"] == "new" && p["formula"].is_object()) {
+        Some(p) => p,
+        None => {
+            log(&format!("Working out the formula of “{}”…", ev["video"]["title"].as_str().unwrap_or("")));
+            let mut p = growth::follow_up(&s, &ev["video"], ev["text"].as_str().unwrap_or(""))?;
+            (p["video_id"], p["video_title"], p["rate"], p["ratio"], p["comments"]) = (json!(video), ev["video"]["title"].clone(), ev["rate"].clone(), ev["ratio"].clone(), ev["video"]["comments"].clone());
+            (p["created"], p["status"]) = (json!(youtube::now_secs()), json!("new"));
+            growth::add_pick(p.clone())?;
+            p
+        }
+    };
+    let topic = plan["topic"].as_str().unwrap_or("").trim().chars().take(300).collect::<String>();
+    if fresh_topics(std::slice::from_ref(&topic), &log).is_empty() {
+        growth::set_status(video, "dismissed")?; // the next press plans another one
+        anyhow::bail!("“{topic}” is already on this channel. Press again for another idea");
+    }
+    let brief = formula::brief(&plan);
+    growth::set_status(video, "made")?; // the autopilot must not make it as well
+    let done = if how == "flow" {
+        flow::plan(&s, &topic, clips, &brief, &log)
+    } else {
+        (|| {
+            let _busy = Busy::wait("Make a video from the news")?;
+            let job = pipeline::create_job_with(&topic, &[], &brief, formula::length(&plan))?;
+            let _ = app.emit("jobs-changed", ());
+            run_queue(app, &s, "script", std::slice::from_ref(&job), &log, |_, _| Ok(())); // a failed one stays in the Library with Retry
+            Ok(job)
+        })()
+    };
+    if done.is_err() {
+        let _ = growth::set_status(video, "new");
+    }
+    done
+}
+
+#[tauri::command]
+fn mission_get() -> Value {
+    mission::get()
+}
+
+#[tauri::command]
+fn mission_set(goal: String, channel: String) -> Res<()> {
+    mission::set(&goal, &channel).map_err(err)
+}
+
+/// A notification from this computer's own screen (never relayed: each screen shows its own).
+#[tauri::command]
+async fn notify(app: AppHandle, title: String, body: String) -> Res<()> {
+    let id = app.config().identifier.clone();
+    blocking(move || {
+        let mut n = notify_rust::Notification::new();
+        n.summary(&title).body(&body);
+        // The installed app's own identity; a test build has none and shows it as a plain one.
+        #[cfg(windows)]
+        if !cfg!(debug_assertions) {
+            n.app_id(&id);
+        }
+        #[cfg(target_os = "macos")]
+        let _ = notify_rust::set_application(&id); // only the first call counts
+        #[cfg(not(any(windows, target_os = "macos")))]
+        n.appname(&id);
+        n.show()?;
+        Ok(())
+    })
+    .await
 }
 
 /// Trends page: today's rising Google searches + YouTube's trending chart.
@@ -2399,6 +2566,7 @@ fn main() {
             let _ = settings::CONFIG_DIR.set(cfg);
             let _ = settings::OUT_DIR.set(out);
             keep_old_voices(); // needs the folders above
+            news::unstick();
             remote::start(app.handle().clone());
             // Engagement comments for shorts that went live (scheduled ones go live while the PC may be off).
             let handle = app.handle().clone();
@@ -2417,19 +2585,30 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(90));
-                // A remote screen: the PC runs the automations. Outside the autopilot's making hours: the AI follow-up
-                // planning waits for those hours so the PC stays light.
-                if remote::client_mode() || auto::quiet(&Settings::load().autopilot) {
+                // A remote screen: the PC runs the automations.
+                if remote::client_mode() {
                     continue;
                 }
+                // Outside the autopilot's making hours only the numbers are looked at (the news); the AI follow-up
+                // planning waits for those hours so the PC stays light.
+                let light = auto::quiet(&Settings::load().autopilot);
                 each_channel(|_| {
-                    if !youtube::is_connected() {
+                    if !youtube::is_connected() || youtube::quota_used() > 0.9 {
                         return;
                     }
-                    match growth::check(&Settings::load(), &logger(handle.clone())) {
-                        Ok(n) if n > 0 => drop(handle.emit("smart-pick", n)),
-                        Ok(_) => {}
-                        Err(e) => logger(handle.clone())(&format!("  smart-pick check skipped: {e:#}")),
+                    match growth::check(&Settings::load(), light, &logger(handle.clone())) {
+                        Ok((news, picks)) => {
+                            if !news.is_empty() {
+                                let _ = handle.emit("news", news);
+                            }
+                            if picks > 0 {
+                                let _ = handle.emit("smart-pick", picks);
+                            }
+                        }
+                        Err(e) => logger(handle.clone())(&format!("  news check skipped: {e:#}")),
+                    }
+                    if light {
+                        return;
                     }
                     if let Err(e) = growth::tune_cta(&Settings::load(), &logger(handle.clone())) {
                         let _ = e; // usually just "needs the Analytics permission"; nothing to tune yet
@@ -2528,7 +2707,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, upload_timers,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, upload_timers, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

@@ -50,13 +50,13 @@ pub fn preset(title: &str, s: &Settings) -> Preset {
             promise: "Follow for the next launch-window update (or a clearly named recurring mission tracker)".into(),
             placement: "after the first verified fact, in the last 3-5 seconds".into() }
     } else if t.contains("wattwise") {
-        Preset { queries: q(["home energy saving tips shorts", "reduce electricity bill home shorts", "water heater energy saving shorts", "home appliance watts explained shorts"]),
-            matches: "Household electricity use, efficiency, or safe energy-saving experiments".into(), band: (25, 45), kind: "energy",
-            promise: "Follow for the next appliance we measure (or a follow-up using a specified tariff)".into(),
-            placement: "after the actionable saving or measurement, in the last 3-5 seconds".into() }
+        Preset { queries: q(["DIY engineering challenge shorts", "how machines work explained shorts", "mechanical principles engineering shorts", "how it is made manufacturing shorts"]),
+            matches: "Engineering, mechanics, technology, manufacturing or practical science, including DIY builds".into(), band: (25, 45), kind: "energy",
+            promise: "Follow for the next machine or build we take on (name it)".into(),
+            placement: "after the explanation or result, in the last 3-5 seconds".into() }
     } else if t.contains("cash creator") {
-        Preset { queries: q(["personal finance basics shorts", "investing risk explained shorts", "crypto risk explained shorts", "budgeting money habits shorts"]),
-            matches: "Personal finance education, market concepts, or crypto risk education".into(), band: (30, 50), kind: "finance",
+        Preset { queries: q(["financial psychology explained shorts", "money math thought experiment shorts", "money misconceptions explained shorts", "economics explained shorts"]),
+            matches: "Money, financial education, wealth, economics or financial psychology".into(), band: (30, 50), kind: "finance",
             promise: "Follow for the next risk check in this beginner series (name the specific topic)".into(),
             placement: "after the educational payoff, in the last 3-5 seconds; keep any disclaimer separate from the call".into() }
     } else if t.contains("calming") {
@@ -64,7 +64,12 @@ pub fn preset(title: &str, s: &Settings) -> Preset {
             matches: "Sound-first, low-arousal ambience or ASMR".into(), band: (20, 45), kind: "ambience",
             promise: "Follow for a new calming loop every week".into(),
             placement: "in the description or a quiet single-line end caption; never a spoken interruption or end sound".into() }
-    } else if t.contains("dreadbyte") || s.story.enabled {
+    } else if t.contains("dreadbyte") && !s.story.enabled {
+        Preset { queries: q(["analog horror shorts", "found footage horror story shorts", "psychological horror short story shorts", "cosmic horror shorts"]),
+            matches: "Original fictional horror: psychological, analog, found-footage or cosmic".into(), band: (8, 60), kind: "story",
+            promise: "Subscribe for the next file in the archive (name the creature or the recording)".into(),
+            placement: "immediately after the final reveal".into() }
+    } else if s.story.enabled {
         Preset { queries: q(["8 bit pixel horror story shorts", "pixel art horror series shorts", "retro game horror story shorts", "animated micro horror part 1 shorts"]),
             matches: "Pixel-art or retro-game-style original narrative horror, including episodic work".into(), band: (35, 60), kind: "story",
             promise: "Subscribe to see the next part (name it: e.g. Part 3: the voice behind the door); for a finale, name the next planned story".into(),
@@ -82,7 +87,7 @@ fn niche(s: &Settings) -> String {
     if !q.is_empty() { q.to_string() } else { s.channel_about.split(['.', '\n']).next().unwrap_or("").trim().chars().take(60).collect() }
 }
 
-fn channel_title() -> String {
+pub(crate) fn channel_title() -> String {
     let id = crate::settings::active_channel();
     crate::settings::channels().into_iter().find(|c| c.id == id).map(|c| c.title).unwrap_or_default()
 }
@@ -736,7 +741,7 @@ pub fn brief(s: &Settings, log: &dyn Fn(&str)) -> Result<Value> {
 }
 
 fn write_packages(s: &Settings, p: &Preset, top: &[Value], evidence: &[Value], story: bool) -> Result<Vec<Value>> {
-    let schema = r#"{"title":"max 70 chars","description":"2 sentences then 3-5 hashtags including #shorts","tags":["10-15 search tags"],"narration":"exact spoken text, no stage directions","scenes":["6 vertical image prompts, no text in images"],"keywords":["6 stock-footage searches, 1-3 words"],"thumbnail_text":"2-4 words ALL CAPS","hook":"on-screen headline max 7 words","mood":"epic|mysterious|tense|uplifting|calm|playful","comment":"","cta_line":"the exact subscribe sentence used"}"#;
+    let schema = r#"{"title":"max 70 chars","description":"2 sentences then 3-5 hashtags including #shorts","titles":["3 candidate titles, the first is the title"],"tags":["10-15 search tags"],"cover":"which moment to use as the cover","category":"entertainment|education|science|howto|people|film","disclosure":"one true sentence for viewers","narration":"exact spoken text, no stage directions","scenes":["6 vertical image prompts, no text in images"],"keywords":["6 stock-footage searches, 1-3 words"],"thumbnail_text":"2-4 words ALL CAPS","hook":"on-screen headline max 7 words","mood":"epic|mysterious|tense|uplifting|calm|playful","comment":"","cta_line":"the exact subscribe sentence used"}"#;
     let story_rule = if story {
         " This is a story channel: set extras.story={\"premise\":\"\",\"ending\":\"\",\"characters\":[],\"parts\":[{\"part_number\":1,\"goal\":\"\",\"beats\":[],\"cliffhanger\":\"\"}]} with 3-5 parts released in order, and make script part 1 of the series."
     } else { "" };
@@ -758,7 +763,7 @@ fn write_packages(s: &Settings, p: &Preset, top: &[Value], evidence: &[Value], s
             continue; // malformed: dropped, not invented
         }
         // Evidence ids belong in extras, never in anything spoken or shown ("[W3]" would be read out by the voice).
-        let mut script: Value = ["title", "description", "tags", "narration", "scenes", "keywords", "thumbnail_text", "hook", "mood", "cta_line"]
+        let mut script: Value = ["title", "titles", "cover", "category", "disclosure", "description", "tags", "narration", "scenes", "keywords", "thumbnail_text", "hook", "mood", "cta_line"]
             .iter().map(|k| (k.to_string(), script[*k].clone())).collect::<serde_json::Map<_, _>>().into();
         for k in ["narration", "title", "description", "hook", "thumbnail_text", "cta_line"] {
             if let Some(t) = script[k].as_str() {
@@ -898,8 +903,21 @@ pub fn rules_block(s: &Settings, script: &Value) -> bool {
     has_blocker(&json!({"issues": rules(s, &preset(&channel_title(), s), script, &rule_facts())}))
 }
 
+/// A short that scores under this is not posted by itself.
+pub const MIN_QUALITY: u64 = 80;
+const SCORES: [(&str, u64); 7] = [("hook", 20), ("retention", 20), ("originality", 20), ("value", 15), ("audio_subs", 10), ("visuals", 10), ("packaging", 5)];
+
+/// The AI's marks, each held to its maximum and added up here (None when any is missing).
+fn quality(v: &Value) -> Option<Value> {
+    let marks: Vec<(&str, u64)> = SCORES.iter().map(|(k, max)| Some((*k, v["score"][*k].as_f64().filter(|x| x.is_finite() && *x >= 0.0)?.round().min(*max as f64) as u64))).collect::<Option<_>>()?;
+    let total: u64 = marks.iter().map(|m| m.1).sum();
+    let parts: serde_json::Map<String, Value> = marks.iter().map(|m| (m.0.to_string(), m.1.into())).collect();
+    Some(json!({"total": total, "parts": parts, "weak": v["weak"].as_str().unwrap_or("").chars().take(300).collect::<String>()}))
+}
+
 /// The full pre-flight for a normal short, before its voice is recorded: the rules, then one AI review that may
-/// rewrite narrowly (original kept), then the rules again. Blockers stop the short from being made.
+/// rewrite narrowly (original kept), then the rules again. Blockers stop the short from being made. A script that scores
+/// under the minimum gets one more rewrite aimed at its weak points.
 pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
     let retry_blocked = script["preflight"]["blocked"] == true;
     if script["preflight"].is_object() && !retry_blocked {
@@ -907,10 +925,38 @@ pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
     }
     let p = preset(&channel_title(), s);
     let facts = rule_facts();
-    let found = rules(s, &p, script, &facts);
+    let original = json!({"title": script["title"], "hook": script["hook"], "narration": script["narration"], "cta_line": script["cta_line"], "thumbnail_text": script["thumbnail_text"]});
+    let mut best = review_script(s, &p, &facts, script, "", log);
+    let total = |q: &Value| q["total"].as_u64();
+    if total(&best.1).is_some_and(|t| t < MIN_QUALITY) && !has_blocker(&json!({"issues": best.0})) {
+        log(&format!("  scored {} of 100 (at least {MIN_QUALITY} needed): one rewrite for its weak points…", best.1["total"]));
+        let before = script.clone();
+        let note = format!("It scored {} of 100; at least {MIN_QUALITY} is needed. Weak: {}. Rewrite it in revised_script so those points are clearly stronger: \
+            same topic, same length, same spoken subscribe line if it has one, no new claims.\n", best.1["total"], json!(best.1["weak"]));
+        let again = review_script(s, &p, &facts, script, &note, log);
+        if total(&again.1) > total(&best.1) && !has_blocker(&json!({"issues": again.0})) {
+            let fixed = best.2.into_iter().chain(again.2).collect();
+            best = (again.0, again.1, fixed);
+        } else {
+            *script = before;
+        }
+    }
+    let (mut issues, quality, fixed) = best;
+    if let Some(t) = total(&quality).filter(|t| *t < MIN_QUALITY) {
+        issues.push(issue("quality", "warning", "", None, &format!("Scored {t} of 100 (at least {MIN_QUALITY} to be posted by itself): {}", quality["weak"].as_str().unwrap_or("")), "Improve it or post it yourself from the Library"));
+    }
+    let blocked = has_blocker(&json!({"issues": issues}));
+    script["preflight"] = json!({"fixed": fixed, "original": original, "blocked": blocked, "at": youtube::now_secs()});
+    script["quality"] = quality;
+    script["issues"] = issues.into();
+}
+
+/// One review: (issues, quality or null, what it rewrote in `script`).
+fn review_script(s: &Settings, p: &Preset, facts: &Value, script: &mut Value, note: &str, log: &dyn Fn(&str)) -> (Vec<Value>, Value, Vec<&'static str>) {
+    let found = rules(s, p, script, facts);
     let checklist = "contract, hook (premise within 2 s), length, pacing (first value within 5 s, no 8 s stretch without a new beat), clarity (one core promise, terms defined), \
         subscribe (concrete channel-fit reason, valid placement), title (title, cover text and first line name the same subject and payoff; blocker if materially misleading), \
-        repetition, finance (every material claim sourced, no guarantees, predictions or buy/sell directives), energy_safety, reuse_rights, horror_audience (no graphic gore), \
+        repetition, finance (every material claim sourced, no guarantees, predictions or buy/sell directives), energy_safety, reuse_rights (the pictures, voice and music are made by this app or licensed stock, so their rights are settled; blocker only when the script itself takes a real work, character, brand or footage of somebody else), horror_audience (no graphic gore), \
         niche_fit (blocker below 75), synthetic_media (realistic altered news depictions need disclosure)";
     let ai = llm::generate_json(s, "script", &format!(
         "{PREAMBLE}\nChannel: {}\nNiche: {}. Subscribe promise: {} Placement: {}. Target length {}-{} s.\nChecklist: {checklist}\n\
@@ -919,17 +965,21 @@ pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
          A specific number or factual claim that the sources do not support must not stop the short: rewrite it in revised_script as a general, accurate, \
          clearly hedged statement (or remove it) and report it as a warning. Only guarantees, price predictions, personal buy/sell directives, unsafe \
          instructions, graphic content, rights or disclosure problems are blockers. Never clear rights, audience or disclosure blockers by assuming facts. \
-         Do not add unsupported claims.\n\
-         Output {{\"issues\":[{{\"code\":\"\",\"severity\":\"blocker|warning|tip\",\"field_path\":\"\",\"quote\":null,\"occurrence\":null,\"reason\":\"\",\"fix\":\"\",\"auto_fixable\":false,\"evidence_ids\":[]}}],\
+         Do not add unsupported claims.\n{note}\
+         Then mark the script as it stands after your revision, strictly and honestly (most are 60-85): hook 0-20, retention 0-20, originality 0-20, value (payoff) 0-15, \
+         audio_subs (does it sound natural and read well as subtitles) 0-10, visuals (the planned pictures) 0-10, packaging (title and cover) 0-5; \
+         in \"weak\" say in one sentence what costs it the most.\n\
+         Output {{\"score\":{{\"hook\":0,\"retention\":0,\"originality\":0,\"value\":0,\"audio_subs\":0,\"visuals\":0,\"packaging\":0}},\"weak\":\"\",\"issues\":[{{\"code\":\"\",\"severity\":\"blocker|warning|tip\",\"field_path\":\"\",\"quote\":null,\"occurrence\":null,\"reason\":\"\",\"fix\":\"\",\"auto_fixable\":false,\"evidence_ids\":[]}}],\
          \"revised_script\":null or {{\"title\":\"\",\"hook\":\"\",\"narration\":\"\",\"cta_line\":\"\",\"thumbnail_text\":\"\"}},\"needs_human_review\":false,\"missing_data\":[]}}",
         s.channel_about.trim(), niche(s), p.promise, p.placement, p.band.0, p.band.1,
-        json!({"title": script["title"], "hook": script["hook"], "thumbnail_text": script["thumbnail_text"], "narration": script["narration"]}),
+        json!({"title": script["title"], "hook": script["hook"], "thumbnail_text": script["thumbnail_text"], "narration": script["narration"], "scenes": script["scenes"]}),
         serde_json::to_string(&script["evidence"]).unwrap_or_default(), serde_json::to_string(&found).unwrap_or_default(), serde_json::to_string(&facts["titles"]).unwrap_or_default()));
     let mut issues = found;
     let mut fixed = vec![];
-    let original = json!({"title": script["title"], "hook": script["hook"], "narration": script["narration"], "cta_line": script["cta_line"], "thumbnail_text": script["thumbnail_text"]});
+    let mut marks = Value::Null;
     match ai {
         Ok(v) => {
+            marks = quality(&v).unwrap_or_default();
             let rev = &v["revised_script"];
             for k in ["narration", "title", "hook", "cta_line", "thumbnail_text"] {
                 if let Some(x) = rev[k].as_str().map(str::trim).filter(|x| x.len() > 1 && Some(*x) != script[k].as_str()) {
@@ -937,7 +987,7 @@ pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
                     fixed.push(k);
                 }
             }
-            issues = if fixed.is_empty() { issues } else { rules(s, &p, script, &facts) };
+            issues = if fixed.is_empty() { issues } else { rules(s, p, script, facts) };
             // AI findings the rules cannot see are kept unless the rewrite addressed them. Only rights, graphic content and
             // disclosure stay hard stops from the AI; its claim and niche judgments are warnings (guarantees, predictions
             // and buy/sell directives are caught by the rules above and still block).
@@ -959,9 +1009,7 @@ pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {
     if !fixed.is_empty() {
         log(&format!("  pre-flight improved the {}", fixed.join(", ")));
     }
-    let blocked = has_blocker(&json!({"issues": issues}));
-    script["preflight"] = json!({"fixed": fixed, "original": original, "blocked": blocked, "at": youtube::now_secs()});
-    script["issues"] = issues.into();
+    (issues, marks, fixed)
 }
 
 pub fn has_blocker(script: &Value) -> bool {
@@ -1402,6 +1450,15 @@ mod tests {
         assert!(codes.contains(&"hook") && codes.contains(&"subscribe") && codes.contains(&"finance") && codes.contains(&"repetition"), "{codes:?}");
         assert!(issues.iter().any(|i| i["code"] == "finance" && i["quote"] == "guaranteed"));
         assert!(has_blocker(&json!({"issues": issues})));
+    }
+
+    #[test]
+    fn quality_is_added_up_here() {
+        let v = json!({"score": {"hook": 99, "retention": 20, "originality": 10, "value": 15, "audio_subs": 10, "visuals": 9.6, "packaging": 5}, "weak": "slow"});
+        let q = quality(&v).unwrap();
+        assert_eq!((q["total"].as_u64(), q["parts"]["hook"].as_u64(), q["weak"].as_str()), (Some(90), Some(20), Some("slow")));
+        assert!(quality(&json!({"score": {"hook": 20}})).is_none() && quality(&json!({})).is_none());
+        assert!(crate::news::held(&json!({"quality": {"total": 79}})) && !crate::news::held(&json!({"quality": {"total": 80}})) && !crate::news::held(&json!({})));
     }
 
     #[test]

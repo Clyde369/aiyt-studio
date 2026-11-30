@@ -284,6 +284,14 @@ nav button.hot::after { content: "🔥"; margin-left: auto; font-size: 12px; }
 .chan-chip .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
 .chan-chip .dot.ok { background: var(--ok); }
 .chan-chip em { font-style: normal; color: var(--warn); } .chan-chip em.on { color: #86efac; }
+.unread { margin-left: auto; background: var(--accent); color: #fff; border-radius: 999px; font-size: 11px; padding: 1px 7px; }
+.news-channels { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.news-chan { margin: 0; padding: 14px; } .news-chan .big { font-size: 22px; font-weight: 700; margin-top: 6px; } .news-chan .meter { margin: 8px 0 4px; }
+.news-ev { display: flex; gap: 14px; } .news-ev.new { border-color: var(--accent2); } .news-icon { font-size: 22px; line-height: 1.2; } .news-plan { margin-top: 6px; }
+.news-row { display: flex; gap: 10px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--border); } .news-row:first-child { border-top: 0; } .news-row .grow { min-width: 0; overflow-wrap: anywhere; }
+#goalCard { margin-top: 20px; } #goalCard summary { cursor: pointer; }
+.job .meta > .badge { align-self: flex-start; justify-self: start; width: fit-content; }
+.pack { font-size: 12.5px; margin-top: 10px; display: grid; gap: 6px; } .pack .chip { text-align: left; color: inherit; }
 .chan-chip [data-cd] { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chan-chip.sel { border-color: var(--accent2); box-shadow: inset 0 0 0 1px var(--accent2); }
 .chan-chip.more { color: var(--text); }

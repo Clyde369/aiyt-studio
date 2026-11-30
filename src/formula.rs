@@ -198,7 +198,7 @@ fn clean(text: &str, max: usize) -> String {
         .collect()
 }
 
-fn length(f: &Value) -> u32 {
+pub fn length(f: &Value) -> u32 {
     f["formula"]["length_seconds"].as_f64().map(|x| (x.round() as u32).clamp(15, 90)).unwrap_or(0)
 }
 
