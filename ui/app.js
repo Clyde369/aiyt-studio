@@ -576,6 +576,8 @@ function subline(j) {
 }
 const PUBLISHED = ['uploaded', 'scheduled'];
 let pubFilter = 'all';
+/** On YouTube once, but removed there. */
+const offYt = (j) => !!j.video_id && (j.removed || ['missing', 'deleted'].includes((ytState[j.video_id] || {}).state));
 function jobCard(j) {
   return `<div class="job ${selected.has(j.id) ? 'sel' : ''}" data-id="${esc(j.id)}">
     <div class="thumb" data-act="open">${j.thumb ? `<img src="${esc(convertFileSrc(j.thumb))}" loading="lazy" alt="">` : j.status === 'generating' ? '<span class="spinner"></span>' : 'No preview'}
@@ -587,7 +589,7 @@ function jobCard(j) {
       ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
       ${j.quality && j.quality.total != null && !j.video_id ? `<span class="badge ${j.quality.total >= 80 ? 'good' : 'mid'}" title="${esc(j.quality.weak || '')}">score ${esc(j.quality.total)}</span>` : ''}
       ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">🧠 ${num(j.tokens)} tokens</div>` : ''}
-      <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${j.video_id ? '' : '<button data-act="del" class="danger">Delete</button>'}</div></div></div>`;
+      <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${offYt(j) ? '<button data-act="again" class="primary" title="Puts it back in the Library with its title, description and tags">Upload again</button>' : ''}${j.video_id && !offYt(j) ? '' : '<button data-act="del" class="danger">Delete</button>'}</div></div></div>`;
 }
 function renderJobs() {
   for (const id of [...selected]) if (!jobs.some((j) => j.id === id && uploadable(j))) selected.delete(id);
@@ -623,6 +625,12 @@ $('#jobs').onclick = $('#pubJobs').onclick = async (e) => {
     toast('In YouTube Studio: find the comment from your channel, click ⋮ and choose Pin');
     return call('open_link', { url: `https://studio.youtube.com/video/${j.video_id}/comments` });
   }
+  if (act === 'again') return task('Getting it ready to upload again…', async () => {
+    await call('reupload', { id });
+    await loadJobs();
+    show('library');
+    toast('Back in the Library: check its title and tags, tick it and upload');
+  });
   if (act === 'retry') return task(`Retrying “${j.title}”…`, () => call('retry_job', { id }));
   if (act === 'del') {
     if (!el.dataset.armed) {
@@ -664,8 +672,11 @@ $('#btnSchedule').onclick = () => {
 };
 
 /* ---------- preview / edit modal ---------- */
+const canWrite = (j) => j.status === 'draft' && !j.video_id && !j.pending_upload;
 function openModal(j) {
   modalJob = j;
+  $('#mAbout').value = '';
+  $('#mWriteRow').classList.toggle('hidden', !canWrite(j));
   const v = $('#mVideo');
   j.video ? (v.src = convertFileSrc(j.video)) : v.removeAttribute('src');
   $('#mTitle').value = j.title || '';
@@ -702,6 +713,21 @@ function closeModal() {
 $('#mClose').onclick = closeModal;
 $('#modal').onclick = (e) => e.target.id === 'modal' && closeModal();
 document.addEventListener('keydown', (e) => e.key === 'Escape' && closeModal());
+$('#mWrite').onclick = () => {
+  const id = modalJob.id;
+  return task('Writing titles, description and tags…', async () => {
+    await call('write_package', { id, about: $('#mAbout').value.trim() });
+    await loadJobs();
+    const j = jobs.find((x) => x.id === id);
+    if (!j || modalJob.id !== id || $('#modal').classList.contains('hidden')) return;
+    modalJob = j;
+    $('#mTitle').value = j.title || '';
+    $('#mDesc').value = j.description || '';
+    $('#mTags').value = (j.tags || []).join(', ');
+    $('#mPack').innerHTML = packHtml(j);
+    toast('Written and saved: change anything you like');
+  });
+};
 $('#mSave').onclick = async () => {
   await call('save_job_meta', { id: modalJob.id, title: $('#mTitle').value, description: $('#mDesc').value, tags: splitTags($('#mTags').value) });
   toast('Saved');
@@ -2137,9 +2163,16 @@ $('#btnSubs').onclick = async () => {
   renderSubs();
   // All are set up first, so every one belongs to the channel you pressed this on even if you switch channels meanwhile;
   // then sent to the PC (after that you may close the page), then made one after the other.
+  const own = { title: $('#subsTitle').value.trim(), description: $('#subsDesc').value.trim(), tags: splitTags($('#subsTags').value) };
+  const hasOwn = own.title || own.description || own.tags.length;
+  if (hasOwn && shorts.length > 1) {
+    subsFiles = files;
+    renderSubs();
+    return toast('Your own title, description and tags fit one short: choose one video, or join them', true);
+  }
   const made = [];
   for (const group of shorts) {
-    const id = await call('flow_add', { name: group[0].name, clips: group.length, burn, about }).catch(() => null);
+    const id = await call('flow_add', { own, name: group[0].name, clips: group.length, burn, about }).catch(() => null);
     if (id) {
       flowPrefs.set(id, { sound: 'flow', post });
       upNames.set(id, group[0].name);
@@ -2147,7 +2180,7 @@ $('#btnSubs').onclick = async () => {
     } else subsFiles.push(...group); // nothing was made of these: keep them chosen
   }
   renderSubs();
-  if (!subsFiles.length) $('#subsAbout').value = ''; // it was about these videos
+  if (!subsFiles.length) ['#subsAbout', '#subsTitle', '#subsDesc', '#subsTags'].forEach((k) => ($(k).value = '')); // they were about these videos
   await loadFlow();
   loadJobs();
   const ready = [];

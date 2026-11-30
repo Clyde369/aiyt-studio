@@ -331,6 +331,10 @@
           <button class="primary" id="btnSubs" disabled>Add to Library</button></div>
         <label class="lbl" for="subsAbout">What is in it? <span class="hint">optional; helps when nobody speaks in it</span></label>
         <input id="subsAbout" maxlength="600" placeholder="e.g. Rain on a tin roof at night, no talking" />
+        <details id="subsOwn" style="margin-top:10px"><summary class="small">Use my own title, description and tags <span class="hint">for one short; whatever you leave empty the AI writes</span></summary>
+          <label class="lbl" for="subsTitle">Title</label><input id="subsTitle" maxlength="100" />
+          <label class="lbl" for="subsDesc">Description</label><textarea id="subsDesc" rows="3" maxlength="4500"></textarea>
+          <label class="lbl" for="subsTags">Tags <span class="hint">comma separated</span></label><input id="subsTags" maxlength="1500" /></details>
         <div id="subsFiles"></div>
         <p class="note" id="subsSay" aria-live="polite"></p>
         <p class="note">The AI writes three titles, the description, hashtags, tags, a first comment and a cover tip from what is said. If nobody speaks it uses your note and what Gemini sees in 4 frames. Up to 8 videos, 3 minutes a short. Every upload is marked as AI-made.</p>
@@ -482,6 +486,7 @@
       <label class="lbl">Title</label><input id="mTitle" maxlength="100" />
       <label class="lbl">Description</label><textarea id="mDesc" rows="6"></textarea>
       <label class="lbl">Tags <span class="hint">comma separated</span></label><textarea id="mTags" rows="3"></textarea>
+      <div class="row" id="mWriteRow" style="margin-top:10px"><input id="mAbout" maxlength="600" placeholder="What is in it? (optional)" aria-label="What is in the video" /><button id="mWrite">✨ Write them for me</button></div>
       <div id="mPack" class="pack"></div>
       <p class="note err" id="mError"></p>
       <div class="row end"><button id="mYoutube" class="ghost hidden">Open on YouTube</button><button class="primary" id="mSave">Save</button></div>

@@ -979,6 +979,17 @@ pub fn monetization(s: &Settings) -> Result<Value> {
     }))
 }
 
+/// True only when YouTube says twice that the video does not exist: to its owner (the pinned channel) and to everyone.
+/// A private or scheduled video, another account's, or any error counts as still there.
+pub fn gone(s: &Settings, video_id: &str) -> bool {
+    let state = processing_status(s, &[video_id.to_string()]).map(|v| v[video_id]["state"].clone()).unwrap_or_default();
+    if state != "missing" && state != "deleted" {
+        return false;
+    }
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    matches!(ureq::get("https://www.youtube.com/oembed").query("format", "json").query("url", &url).call(), Err(ureq::Error::Status(404, _)))
+}
+
 /// uploadStatus / failure / rejection / privacy for videos (50 per call, 1 quota unit each call).
 pub fn processing_status(s: &Settings, ids: &[String]) -> Result<Value> {
     let mut out = serde_json::Map::new();

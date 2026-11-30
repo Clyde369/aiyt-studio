@@ -1,5 +1,6 @@
 //! Remembers what content has been used, so the same moment of a video (or the same topic) is never made
-//! or uploaded twice. Entries for published shorts are kept forever, even if the job folder is deleted.
+//! or uploaded twice. Entries for published shorts are kept, even if the job folder is deleted, until the video is
+//! removed on YouTube (`forget`).
 
 use crate::settings::{config_dir, write_atomic};
 use anyhow::Result;
@@ -104,14 +105,22 @@ pub fn release(job: &str) -> Result<()> {
     save(&e)
 }
 
-/// Is this exact content already on the channel (from another job)? Returns the title it was published as.
-pub fn published_conflict(job: &str, keys: &[(String, f64, f64)]) -> Option<String> {
+/// The video was removed on YouTube: its content may be used and uploaded again.
+pub fn forget(job: &str) -> Result<()> {
+    let _g = LOCK.lock().unwrap();
+    let mut e = load();
+    e.retain(|x| x.job != job);
+    save(&e)
+}
+
+/// Is this exact content already published (from another job)? Returns that job and the title it was published as.
+pub fn published_conflict(job: &str, keys: &[(String, f64, f64)]) -> Option<(String, String)> {
     let all = load();
     keys.iter().find_map(|(key, s, en)| {
         all.iter()
             .filter(|x| x.published && x.job != job && &x.key == key)
             .find(|x| key.starts_with("topic:") || overlaps_used(&[(x.start, x.end)], (*s, *en)))
-            .map(|x| x.title.clone())
+            .map(|x| (x.job.clone(), x.title.clone()))
     })
 }
 
@@ -146,7 +155,7 @@ mod tests {
         reserve(&key, 300.0, 340.0, "jobB", "Clip B").unwrap();
         mark_published("jobA", Some((&topic_key("Clip A"), "Clip A"))).unwrap();
         // jobA's moment is taken for everyone else; an untouched part is fine.
-        assert_eq!(published_conflict("jobC", &[(key.clone(), 110.0, 150.0)]).as_deref(), Some("Clip A"));
+        assert_eq!(published_conflict("jobC", &[(key.clone(), 110.0, 150.0)]), Some(("jobA".into(), "Clip A".into())));
         assert!(published_conflict("jobC", &[(key.clone(), 200.0, 240.0)]).is_none());
         // Same title again is blocked even from a different video.
         assert!(published_conflict("jobD", &[(topic_key("clip a!"), 0.0, 0.0)]).is_some());
@@ -155,6 +164,9 @@ mod tests {
         release("jobA").unwrap();
         let used = used_ranges(&key);
         assert!(used.contains(&(100.0, 150.0)) && !used.contains(&(300.0, 340.0)), "{used:?}");
+        // Removed on YouTube: free again.
+        forget("jobA").unwrap();
+        assert!(published_conflict("jobC", &[(key.clone(), 110.0, 150.0), (topic_key("Clip A"), 0.0, 0.0)]).is_none());
     }
 }
 
@@ -164,7 +176,7 @@ pub fn seed_published(jobs: &[serde_json::Value]) {
     let known: std::collections::HashSet<String> = load().into_iter().filter(|e| e.published).map(|e| e.job).collect();
     for j in jobs {
         let (Some(id), Some(vid)) = (j["id"].as_str(), j["video_id"].as_str()) else { continue };
-        if vid.is_empty() || known.contains(id) {
+        if vid.is_empty() || j["removed"] == true || known.contains(id) {
             continue;
         }
         let title = j["title"].as_str().unwrap_or("").to_string();

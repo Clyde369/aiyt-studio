@@ -181,7 +181,8 @@ fn write_plan(s: &Settings, id: &str, topic: &str, clips: u32, formula: &str, lo
 
 /// A short from videos you already have: `clips` videos joined, with or without subtitles of what is said in them (`burn`).
 /// `about`: what you say is in it (for videos without speech). Its clips arrive with `chunk` like any Flow short's.
-pub fn add(name: &str, clips: usize, burn: bool, about: &str) -> Result<String> {
+/// `own`: your own {title, description, tags} (empty ones are written by the AI).
+pub fn add(name: &str, clips: usize, burn: bool, about: &str, own: &Value) -> Result<String> {
     if !(1..=MAX_CLIPS).contains(&clips) {
         bail!("up to {MAX_CLIPS} videos in one short");
     }
@@ -190,12 +191,55 @@ pub fn add(name: &str, clips: usize, burn: bool, about: &str) -> Result<String> 
     let name = if name.is_empty() { "My video".to_string() } else { name };
     let id = pipeline::create_job(&name, &[])?;
     let scenes = vec![json!({"line": "", "prompt": ""}); clips];
-    let script = json!({"title": name, "description": "", "tags": [], "narration": "", "hook": "", "flow": {"subs": true, "burn": burn, "about": about.trim().chars().take(600).collect::<String>(), "scenes": scenes, "sound": "flow"}});
+    let script = json!({"title": name, "description": "", "tags": [], "narration": "", "hook": "", "flow": {"subs": true, "burn": burn, "about": about.trim().chars().take(600).collect::<String>(), "own": clean_own(own), "scenes": scenes, "sound": "flow"}});
     fs::write(pipeline::job_dir(&id)?.join("script.json"), serde_json::to_string_pretty(&script)?)?;
     let mut st = pipeline::load_state(&id)?;
     st.status = "flow".into();
     pipeline::save_state(&id, &st)?;
     Ok(id)
+}
+
+fn clean_own(own: &Value) -> Value {
+    let text = |k: &str, max: usize| own[k].as_str().unwrap_or("").trim().chars().take(max).collect::<String>();
+    let tags: Vec<String> = own["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| t.trim().chars().take(60).collect()).filter(|t: &String| !t.is_empty()).take(30).collect();
+    json!({"title": text("title", 100), "description": text("description", 4500), "tags": tags})
+}
+
+/// Puts your own title, description and tags over what the AI wrote.
+fn apply_own(script: &mut Value) {
+    let own = script["flow"]["own"].clone();
+    for k in ["title", "description"] {
+        if own[k].as_str().is_some_and(|x| !x.is_empty()) {
+            script[k] = own[k].clone();
+        }
+    }
+    if own["tags"].as_array().is_some_and(|t| !t.is_empty()) {
+        script["tags"] = own["tags"].clone();
+    }
+}
+
+/// Writes the publishing package of a finished short again (from what is said in it, else what is seen in it, and a note).
+pub fn repackage(s: &Settings, id: &str, about: &str) -> Result<()> {
+    let dir = pipeline::job_dir(id)?;
+    let mut script = script_of(id)?;
+    let (heard, kept) = (script["narration"].as_str().unwrap_or("").to_string(), script["flow"]["about"].as_str().unwrap_or("").to_string());
+    let about = if about.trim().is_empty() { kept } else { about.trim().chars().take(600).collect() };
+    let seen = if words(&heard) >= 3 { Ok(String::new()) } else { media::duration(&dir.join("short.mp4")).and_then(|d| look(s, &dir, "short.mp4", d)) };
+    let seen = if about.is_empty() { seen? } else { seen.unwrap_or_default() };
+    describe(s, &mut script, &heard, &about, &seen)?;
+    if let Some(a) = script["issues"].as_array_mut() {
+        a.retain(|i| i["code"] != "subs_title");
+    }
+    fs::write(dir.join("script.json"), serde_json::to_string_pretty(&script)?)?;
+    if script["flow"]["subs"] == true {
+        let mut st = pipeline::load_state(id)?;
+        st.topic = script["title"].as_str().unwrap_or(&st.topic).to_string();
+        pipeline::save_state(id, &st)?;
+        if dir.join("cut.mp4").exists() {
+            media::thumbnail(&dir, script["thumbnail_text"].as_str().unwrap_or(""))?;
+        }
+    }
+    Ok(())
 }
 
 fn script_of(id: &str) -> Result<Value> {
@@ -422,13 +466,15 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         if !script["titles"].is_array() {
             let seen = if spoken { String::new() } else {
                 log("Looking at the pictures…");
-                look(s, &dir, dur).unwrap_or_else(|e| {
+                look(s, &dir, "cut.mp4", dur).unwrap_or_else(|e| {
                     log(&format!("  could not look at it: {e:#}"));
                     String::new()
                 })
             };
             log("Writing the titles, description and tags…");
-            if let Err(e) = describe(s, &mut script, if spoken { &heard } else { "" }, &about, &seen) {
+            let wrote = describe(s, &mut script, if spoken { &heard } else { "" }, &about, &seen);
+            apply_own(&mut script);
+            if let Err(e) = wrote.or_else(|e| if script["flow"]["own"]["title"].as_str().is_some_and(|t| !t.is_empty()) { Ok(()) } else { Err(e) }) {
                 log(&format!("  no title written: {e:#}"));
                 script["flow"]["heard"] = json!(0.0);
                 issues.push(json!({"code": "subs_title", "severity": "warning", "reason": "No title could be written, so it has the file's name", "fix": "Say what is in it when you add it, or write the title in the Library before you post it"}));
@@ -465,11 +511,11 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
 }
 
 /// What can be seen in a video nobody speaks in.
-fn look(s: &Settings, dir: &Path, dur: f64) -> Result<String> {
+fn look(s: &Settings, dir: &Path, video: &str, dur: f64) -> Result<String> {
     let mut frames = vec![];
     for k in 0..4 {
         let name = format!("look_{k}.jpg");
-        media::ffmpeg(dir, &["-ss", &format!("{:.2}", dur * (k as f64 + 0.5) / 4.0), "-i", "cut.mp4", "-frames:v", "1", "-vf", "scale=512:-2", "-q:v", "5", &name])?;
+        media::ffmpeg(dir, &["-ss", &format!("{:.2}", dur * (k as f64 + 0.5) / 4.0), "-i", video, "-frames:v", "1", "-vf", "scale=512:-2", "-q:v", "5", &name])?;
         frames.push(fs::read(dir.join(&name))?);
         let _ = fs::remove_file(dir.join(&name));
     }
@@ -502,6 +548,16 @@ fn describe(s: &Settings, script: &mut Value, heard: &str, about: &str, seen: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn your_own_words_win() {
+        let mut script = json!({"title": "AI", "description": "AI text", "tags": ["ai"], "flow": {"own": clean_own(&json!({"title": " Mine ", "tags": ["a", "", 3]}))}});
+        apply_own(&mut script);
+        assert_eq!((script["title"].as_str(), script["description"].as_str(), script["tags"].clone()), (Some("Mine"), Some("AI text"), json!(["a"])));
+        let mut script = json!({"title": "AI", "tags": ["ai"], "flow": {"own": clean_own(&Value::Null)}});
+        apply_own(&mut script);
+        assert_eq!((script["title"].as_str(), script["tags"].clone()), (Some("AI"), json!(["ai"])));
+    }
 
     #[test]
     fn lines_fit_a_clip_and_keep_every_word() {
@@ -626,7 +682,7 @@ fn subs_live() {
         println!("{}", fs::read_to_string(dir.join("captions.ass")).unwrap().lines().filter(|l| l.starts_with("Dialogue")).map(|l| format!("{} {}", &l[12..34], l.rsplit('}').next().unwrap_or(""))).collect::<Vec<_>>().join("\n"));
     };
     // Swapped Flow clips.
-    let id = add("swapped.mp4", 3, true, "").unwrap();
+    let id = add("swapped.mp4", 3, true, "", &Value::Null).unwrap();
     let dir = pipeline::job_dir(&id).unwrap();
     fs::copy(root.join("clips/script.json"), dir.join("script.json")).unwrap();
     (1..=3).for_each(|n| send(&id, n, &root.join(format!("clips/clip_{n}.mp4"))));
@@ -636,7 +692,7 @@ fn subs_live() {
     assert!(heard_ok(&id) && fs::read(dir.join("clip_2.mp4")).unwrap() == fs::read(root.join("clips/clip_3.mp4")).unwrap());
     // One landscape video of the user's own, subtitles only.
     media::ffmpeg(&root.join("clips"), &["-i", "clip_1.mp4", "-vf", "crop=720:404,scale=1280:720", "-c:a", "copy", "own.mp4"]).unwrap();
-    let id = add("my_own-video.final.mp4", 1, true, "").unwrap();
+    let id = add("my_own-video.final.mp4", 1, true, "", &Value::Null).unwrap();
     assert!(ready(&id, 1, "voice").is_err() && ready(&id, 1, "flow").is_err()); // no app voice, and no video yet
     send(&id, 1, &root.join("clips/own.mp4"));
     assert!(ready(&id, 1, "voice").is_err());
@@ -645,7 +701,7 @@ fn subs_live() {
     show(&id);
     assert_eq!(pipeline::load_state(&id).unwrap().status, "draft");
     // Several joined.
-    let id = add("part.mp4", 2, true, "").unwrap();
+    let id = add("part.mp4", 2, true, "", &Value::Null).unwrap();
     send(&id, 1, &root.join("clips/own.mp4"));
     send(&id, 2, &root.join("clips/clip_2.mp4"));
     ready(&id, 2, "flow").unwrap();
@@ -683,7 +739,7 @@ fn own_live() {
         }
     };
     for (name, files, about) in [("Rain.mp4", vec!["mute.mp4"], "Rain on a tin roof at night, no talking"), ("Mixed.mp4", vec!["mute.mp4", "clip_2.mp4"], ""), ("Nothing.mp4", vec!["mute.mp4"], "")] {
-        let id = add(name, files.len(), false, about).unwrap();
+        let id = add(name, files.len(), false, about, &Value::Null).unwrap();
         files.iter().enumerate().for_each(|(k, f)| send(&id, k + 1, &clips.join(f)));
         ready(&id, files.len(), "flow").unwrap();
         pipeline::build_job(&s, &id, &log).unwrap();
@@ -706,5 +762,19 @@ fn look_live() {
     let dir = root.join("look");
     fs::create_dir_all(&dir).unwrap();
     fs::copy(root.join("clips/clip_1.mp4"), dir.join("cut.mp4")).unwrap();
-    println!("SEEN {}", look(&Settings::load(), &dir, 8.0).unwrap());
+    println!("SEEN {}", look(&Settings::load(), &dir, "cut.mp4", 8.0).unwrap());
+}
+
+/// The package for a finished short in AIYT_FLOW_TEST\out (AIYT_JOB = its folder): `cargo test repackage_live -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn repackage_live() {
+    let root = std::path::PathBuf::from(std::env::var("AIYT_FLOW_TEST").unwrap());
+    let _ = crate::settings::CONFIG_DIR.set(root.join("cfg"));
+    let _ = crate::settings::OUT_DIR.set(root.join("out"));
+    let id = std::env::var("AIYT_JOB").unwrap();
+    repackage(&Settings::load(), &id, "").unwrap();
+    let v = script_of(&id).unwrap();
+    println!("TITLES {} DESCRIPTION {} TAGS {} COMMENT {} CATEGORY {}", v["titles"], v["description"], v["tags"], v["comment"], v["category"]);
 }

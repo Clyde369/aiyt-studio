@@ -32,6 +32,8 @@ pub struct JobState {
     pub group: String,
     pub part: u32,
     pub parts: u32,
+    /// The video was removed on YouTube (the card offers to upload it again).
+    pub removed: bool,
     /// Waiting for YouTube's daily upload limit to reset: upload again with these settings ("" = publish now).
     pub pending_upload: bool,
     pub pending_privacy: String,

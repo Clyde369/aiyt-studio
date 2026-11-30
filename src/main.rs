@@ -332,11 +332,11 @@ async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool)
 
 /// A short from your own finished videos (with or without subtitles); its videos follow with flow_chunk.
 #[tauri::command]
-async fn flow_add(app: AppHandle, name: String, clips: usize, burn: bool, about: String) -> Res<String> {
+async fn flow_add(app: AppHandle, name: String, clips: usize, burn: bool, about: String, own: Value) -> Res<String> {
     let channel = settings::active_channel();
     blocking(move || {
         let _pin = settings::pin_channel(&channel);
-        let id = flow::add(&name, clips, burn, &about)?;
+        let id = flow::add(&name, clips, burn, &about, &own)?;
         let _ = app.emit("jobs-changed", ());
         Ok(id)
     })
@@ -369,6 +369,80 @@ async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post
     .await
 }
 
+/// Whether YouTube no longer has this job's video. Asked as the channel it was uploaded to.
+fn removed_on_youtube(job: &str) -> bool {
+    let Ok(st) = pipeline::load_state(job) else { return false };
+    if st.removed {
+        return true;
+    }
+    if st.video_id.is_empty() || st.channel_id.is_empty() {
+        return false;
+    }
+    let _pin = settings::pin_channel(&st.channel_id);
+    youtube::is_connected() && youtube::gone(&Settings::load(), &st.video_id)
+}
+
+/// The title of the same content if it is still on YouTube (from another job). A video you removed there is forgotten.
+fn live_conflict(id: &str, keys: &[(String, f64, f64)], log: &dyn Fn(&str)) -> Option<String> {
+    loop {
+        let (job, title) = ledger::published_conflict(id, keys)?;
+        if !removed_on_youtube(&job) || ledger::forget(&job).is_err() {
+            return Some(title);
+        }
+        if let Ok(mut st) = pipeline::load_state(&job) {
+            st.removed = true;
+            let _ = pipeline::save_state(&job, &st);
+        }
+        log(&format!("  “{title}” was removed on YouTube, so it may go up again"));
+    }
+}
+
+/// A short whose video you removed on YouTube goes back to the Library as a draft with its title, description and tags
+/// (written now if it had none), ready to be uploaded again.
+#[tauri::command]
+async fn reupload(app: AppHandle, id: String) -> Res<()> {
+    fresh();
+    blocking(move || {
+        let st = pipeline::load_state(&id)?;
+        anyhow::ensure!(!st.video_id.is_empty(), "this short is not on YouTube yet: upload it from the Library");
+        anyhow::ensure!(pipeline::job_dir(&id)?.join("short.mp4").exists(), "its video file is no longer on this PC: add the video again");
+        anyhow::ensure!(removed_on_youtube(&id), "YouTube still has this video. Delete it in YouTube Studio first, wait a minute and press this again");
+        ledger::forget(&id)?;
+        let mut st = pipeline::load_state(&id)?;
+        (st.video_id, st.comment_id, st.publish_at, st.privacy, st.error) = Default::default();
+        (st.removed, st.pending_upload, st.status) = (false, false, "draft".into());
+        pipeline::save_state(&id, &st)?;
+        let _ = app.emit("jobs-changed", ());
+        let script: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&id)?.join("script.json"))?)?;
+        if script["tags"].as_array().is_none_or(|t| t.is_empty()) {
+            let _pin = settings::pin_channel(&st.channel_id);
+            let log = logger(app.clone());
+            log("Writing its titles, description and tags…");
+            if let Err(e) = flow::repackage(&Settings::load(), &id, "") {
+                log(&format!("  not written: {e:#}. Open it in the Library to write them"));
+            }
+            let _ = app.emit("jobs-changed", ());
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Titles, description and tags for a short that is not on YouTube, from what is said and seen in it and your note.
+#[tauri::command]
+async fn write_package(app: AppHandle, id: String, about: String) -> Res<()> {
+    fresh();
+    blocking(move || {
+        let st = pipeline::load_state(&id)?;
+        anyhow::ensure!(st.video_id.is_empty() && st.status == "draft", "only a finished short that is not on YouTube can be changed");
+        let _pin = settings::pin_channel(&st.channel_id);
+        flow::repackage(&Settings::load(), &id, &about)?;
+        let _ = app.emit("jobs-changed", ());
+        Ok(())
+    })
+    .await
+}
+
 /// Drops empty topics, repeats within the batch, and topics already published on the channel.
 fn fresh_topics(topics: &[String], log: &dyn Fn(&str)) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -376,7 +450,7 @@ fn fresh_topics(topics: &[String], log: &dyn Fn(&str)) -> Vec<String> {
         .iter()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty() && seen.insert(ledger::topic_key(t)))
-        .filter(|t| match ledger::published_conflict("", &[(ledger::topic_key(t), 0.0, 0.0)]) {
+        .filter(|t| match live_conflict("", &[(ledger::topic_key(t), 0.0, 0.0)], log) {
             Some(_) => {
                 log(&format!("  skipped “{t}”: already published"));
                 false
@@ -1206,13 +1280,18 @@ fn save_job_meta(id: String, title: String, description: String, tags: Vec<Strin
 }
 
 #[tauri::command]
-fn delete_job(id: String) -> Res<()> {
-    let dir = pipeline::job_dir(&id).map_err(err)?;
-    if !dir.join("job.json").exists() {
-        return Err("not a job folder".into());
-    }
-    let _ = ledger::release(&id); // unpublished moments become available again
-    std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
+async fn delete_job(id: String) -> Res<()> {
+    blocking(move || {
+        let dir = pipeline::job_dir(&id)?;
+        anyhow::ensure!(dir.join("job.json").exists(), "not a job folder");
+        if pipeline::load_state(&id).is_ok_and(|st| !st.video_id.is_empty()) {
+            anyhow::ensure!(removed_on_youtube(&id), "this short is on YouTube: delete it there first");
+            ledger::forget(&id)?;
+        }
+        let _ = ledger::release(&id); // unpublished moments become available again
+        Ok(std::fs::remove_dir_all(dir)?)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1799,7 +1878,7 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
     } else {
         keys.push((ledger::source_key(&st.source_url), script["start"].as_f64().unwrap_or(0.0), script["end"].as_f64().unwrap_or(0.0)));
     }
-    if let Some(dupe) = ledger::published_conflict(&item.id, &keys) {
+    if let Some(dupe) = live_conflict(&item.id, &keys, log) {
         anyhow::bail!("not uploaded: this is the same content as “{dupe}”, which is already on your channel");
     }
     let mut privacy = item.privacy.clone();
@@ -2714,7 +2793,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, upload_timers, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, reupload, write_package, upload_timers, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
