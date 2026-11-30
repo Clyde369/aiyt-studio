@@ -421,7 +421,7 @@ async function refreshChannel() {
   renderWriters();
   applyPlatform();
   loadRemote();
-  if (!info.tools.ffmpeg) toast(`FFmpeg was not found. Install it with: ${isMac() ? 'brew install ffmpeg' : 'winget install Gyan.FFmpeg'}`, true);
+  if (!info.tools.ffmpeg) toast(`FFmpeg was not found. Install it with: ${isMac() ? 'brew install ffmpeg-full' : 'winget install Gyan.FFmpeg'}`, true);
   else if (isMac() && !info.tools.whisper) toast('For subtitles and the story voice check, also install Whisper: brew install whisper-cpp', true);
 }
 
