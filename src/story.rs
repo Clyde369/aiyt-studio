@@ -867,7 +867,7 @@ fn line_ok(want: &str, got: &str) -> bool {
 }
 
 /// Share of the wanted words that were heard, in order (longest common subsequence).
-fn similar(want: &str, got: &str) -> f64 {
+pub(crate) fn similar(want: &str, got: &str) -> f64 {
     let (w, g) = (heard_words(want), heard_words(got));
     if w.is_empty() {
         return 1.0;

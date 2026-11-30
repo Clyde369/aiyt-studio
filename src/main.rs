@@ -2,6 +2,7 @@
 
 mod auto;
 mod director;
+mod flow;
 mod formula;
 mod growth;
 mod ledger;
@@ -284,6 +285,75 @@ async fn generate(app: AppHandle, topics: Vec<String>, tags: Vec<String>) -> Res
     .await
 }
 
+// ---------- Google Flow shorts ----------
+
+/// Script and Flow prompts for this channel. An empty topic: the AI picks one that fits the channel.
+#[tauri::command]
+async fn flow_plan(app: AppHandle, topic: String, clips: u32) -> Res<String> {
+    fresh();
+    let channel = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&channel); // stays on this channel if you switch while it writes
+        let (s, log) = (Settings::load(), logger(app.clone()));
+        let mut topic = topic.trim().chars().take(300).collect::<String>();
+        if topic.is_empty() {
+            log("Flow: picking an idea for this channel…");
+            let (title, description) = if youtube::is_connected() { youtube::channel_profile(&s)? } else { (String::new(), s.channel_about.clone()) };
+            let recent = youtube::my_titles(&s).unwrap_or_default();
+            let v = pipeline::channel_ideas(&s, &title, &description, &recent, 5)?;
+            let ideas: Vec<String> = v["ideas"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+            topic = fresh_topics(&ideas, &log).into_iter().next().ok_or_else(|| anyhow::anyhow!("no new idea found: type a topic"))?;
+        } else if fresh_topics(std::slice::from_ref(&topic), &log).is_empty() {
+            anyhow::bail!("that topic is already on this channel");
+        }
+        let id = flow::plan(&s, &topic, clips, &log)?;
+        let _ = app.emit("jobs-changed", ());
+        Ok(id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn flow_list() -> Res<Vec<Value>> {
+    let channel = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&channel);
+        Ok(flow::list())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool) -> Res<u64> {
+    blocking(move || flow::chunk(&id, n, offset, &data, last)).await
+}
+
+/// The clips are in: make the short and, if wanted, schedule it at its channel's next release time.
+#[tauri::command]
+async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post: bool) -> Res<()> {
+    blocking(move || {
+        let _pin = settings::pin_channel(&pipeline::load_state(&id)?.channel_id);
+        let _busy = Busy::wait("Make a Flow short")?;
+        flow::ready(&id, clips, &sound)?;
+        let (s, log) = (Settings::load(), logger(app.clone()));
+        let r = pipeline::build_job(&s, &id, &log);
+        let _ = app.emit("jobs-changed", ());
+        r?;
+        if !post {
+            return Ok(());
+        }
+        let script: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&id)?.join("script.json"))?)?;
+        if director::has_blocker(&script) || !flow::heard_ok(&id) {
+            log("⏳ Not scheduled: the voice in the clips does not match the script well enough, or a check failed. Watch it in the Library, then post it there");
+            return Ok(());
+        }
+        let r = upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(next_release(&s)) }, &log);
+        let _ = app.emit("jobs-changed", ());
+        r
+    })
+    .await
+}
+
 /// Drops empty topics, repeats within the batch, and topics already published on the channel.
 fn fresh_topics(topics: &[String], log: &dyn Fn(&str)) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -496,6 +566,14 @@ fn target(s: &Settings) -> u32 {
     s.pilot_per_day.unwrap_or(s.autopilot.per_day)
 }
 
+/// The pinned channel's next release time: the first posting time after its latest one in the next few days.
+fn next_release(s: &Settings) -> String {
+    let now = youtube::now_secs();
+    let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
+        .filter_map(youtube::parse_rfc3339).filter(|t| *t <= now + AHEAD).max();
+    youtube::to_rfc3339(auto::next_post(target(s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &s.autopilot.post_hours))
+}
+
 /// Why the autopilot is not making a short for the pinned channel right now (None = it can).
 fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<String> {
     let ap = &s.autopilot;
@@ -586,10 +664,7 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
         if story_part { Err(anyhow::anyhow!("story part “{topic}” is held back: check it in the Library")) } else { Ok(true) }
     } else {
         // The next posting time after this channel's latest one in the next few days.
-        let now = youtube::now_secs();
-        let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
-            .filter_map(youtube::parse_rfc3339).filter(|t| *t <= now + AHEAD).max();
-        let at = youtube::to_rfc3339(auto::next_post(target(&s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &s.autopilot.post_hours));
+        let at = next_release(&s);
         match upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(at.clone()) }, &log) {
             Ok(()) => {
                 let up = pipeline::load_state(&id).map(|j| !j.video_id.is_empty()).unwrap_or(false);
@@ -2424,7 +2499,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

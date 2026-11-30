@@ -893,6 +893,11 @@ pub fn rules(s: &Settings, p: &Preset, script: &Value, facts: &Value) -> Vec<Val
     out
 }
 
+/// Whether the built-in rules alone (no AI) would stop this script.
+pub fn rules_block(s: &Settings, script: &Value) -> bool {
+    has_blocker(&json!({"issues": rules(s, &preset(&channel_title(), s), script, &rule_facts())}))
+}
+
 /// The full pre-flight for a normal short, before its voice is recorded: the rules, then one AI review that may
 /// rewrite narrowly (original kept), then the rules again. Blockers stop the short from being made.
 pub fn preflight(s: &Settings, script: &mut Value, log: &dyn Fn(&str)) {

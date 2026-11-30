@@ -113,7 +113,7 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         (own.voice, own.kokoro_voice, own.piper_voice) = (st.voice.clone(), st.kokoro_voice.clone(), st.piper_voice.clone());
     }
     let s = &own;
-    let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
+    let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if crate::flow::own_sound(&job_dir(id)?) { crate::flow::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
     st.status = if result.is_ok() { "draft".into() } else { "failed".into() };
     st.error = match &result {
         Err(_) if llm::cancelled() => "Cancelled. Press Retry to continue, or Delete to start over.".into(),
@@ -447,7 +447,7 @@ fn writer_name(w: &str) -> &str {
     }
 }
 
-fn write_script(s: &Settings, topic: &str, extra_tags: &[String], formula: &str, seconds: u32) -> Result<Value> {
+pub(crate) fn write_script(s: &Settings, topic: &str, extra_tags: &[String], formula: &str, seconds: u32) -> Result<Value> {
     let seconds = if seconds > 0 { seconds } else { s.seconds }.clamp(15, 170);
     let words = seconds * 5 / 2; // ~2.5 spoken words per second
     let tag_hint = if extra_tags.is_empty() { String::new() } else { format!("Proven tags in this niche (reuse the relevant ones): {}\n", extra_tags.join(", ")) };

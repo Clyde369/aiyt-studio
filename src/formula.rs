@@ -17,6 +17,11 @@ pub fn load() -> Option<Value> {
     fs::read_to_string(path()).ok().and_then(|x| serde_json::from_str(&x).ok())
 }
 
+/// This channel's winning formula as script instructions ("" = none, or one made from other people's clips).
+pub fn channel_text() -> String {
+    load().filter(|f| !clip_based(f)).map(|f| brief(&f)).unwrap_or_default()
+}
+
 fn save(v: &Value) -> Result<()> {
     write_atomic(&path(), &serde_json::to_string_pretty(v)?)
 }

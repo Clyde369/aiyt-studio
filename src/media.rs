@@ -456,6 +456,22 @@ pub fn clip_ass(s: &Settings, hook: &str, intro: &str, intro_dur: f64, speech: &
     house_ass(s, hook, &segs, dur, None)
 }
 
+/// `cut.mp4` from clip_1.mp4 … clip_n.mp4: full-screen vertical, one after the other with their own sound, at an even loudness.
+pub fn join_clips(s: &Settings, dir: &Path, n: usize) -> Result<()> {
+    let mut args: Vec<String> = vec![];
+    let mut filter = String::new();
+    for i in 0..n {
+        args.extend(["-i".into(), format!("clip_{}.mp4", i + 1)]);
+        filter += &format!(
+            "[{i}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},format=yuv420p,setpts=PTS-STARTPTS[v{i}];             [{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];"
+        );
+    }
+    filter += &(0..n).map(|i| format!("[v{i}][a{i}]")).collect::<String>();
+    filter += &format!("concat=n={n}:v=1:a=1[v][j];[j]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]");
+    args.extend(["-filter_complex".into(), filter, "-map".into(), "[v]".into(), "-map".into(), "[a]".into()]);
+    encode(s, dir, args, &["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "cut.mp4"])
+}
+
 /// `short.mp4` from `cut.mp4`: blurred full-screen backdrop, original framed in the middle, captions on top,
 /// and the AI intro (`voice.wav`, if any) over the start with the original audio ducked underneath.
 pub fn render_clip(s: &Settings, dir: &Path, intro_dur: f64, dur: f64) -> Result<()> {
