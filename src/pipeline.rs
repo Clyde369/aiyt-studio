@@ -108,6 +108,7 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     (st.step, st.steps, st.stage) = (0, if st.source_url.is_empty() { 5 } else { 7 }, "Starting…".into());
     st.error.clear();
     save_state(id, &st)?;
+    crate::flow::settle();
     let mut own = s.clone();
     if !st.voice.is_empty() {
         (own.voice, own.kokoro_voice, own.piper_voice) = (st.voice.clone(), st.kokoro_voice.clone(), st.piper_voice.clone());

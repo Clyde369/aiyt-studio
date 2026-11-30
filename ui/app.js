@@ -1834,10 +1834,11 @@ listen('auto-changed', () => loadAuto());
 /* ---------- Google Flow shorts ---------- */
 let flowJobs = [];
 const flowFiles = new Map(); // short id -> [File or undefined, one per prompt]
+const flowPrefs = new Map(); // short id -> {sound, post}: your choices survive a redraw
 const flowBusy = new Set();
 function renderFlow() {
   $('#flList').innerHTML = flowJobs.length ? flowJobs.map((j) => {
-    const files = flowFiles.get(j.id) || [];
+    const files = flowFiles.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: true };
     const making = flowBusy.has(j.id) || ['generating', 'queued'].includes(j.status);
     return `<div class="card" data-flow="${esc(j.id)}">
       <div class="row between"><h3 style="margin:0">${esc(j.title)}</h3><span class="badge ${j.status === 'failed' ? 'failed' : 'flow'}">${esc(making ? j.stage || 'making…' : j.status === 'failed' ? 'failed' : `needs ${arr(j.scenes).length} clips · about ${arr(j.scenes).length * 10} credits`)}</span></div>
@@ -1848,8 +1849,8 @@ function renderFlow() {
           <label class="small muted"><span>${files[i] ? `✔ ${esc(files[i].name)}` : i < j.have ? '✔ already added' : 'Add the clip:'}</span> <input type="file" accept="video/mp4,video/quicktime,video/webm" data-fclip="${i}" aria-label="Clip ${i + 1} video" ${making ? 'disabled' : ''} /></label></div></div>
         <div class="small">“${esc(c.line)}”</div><pre>${esc(c.prompt)}</pre></div>`).join('')}
       <div class="row wrap" style="margin-top:12px">
-        <select data-fsound aria-label="Voice"><option value="flow">Voice from the Flow clips</option><option value="voice">The app's voice over the clips</option></select>
-        <label class="row"><input type="checkbox" data-fpost checked /> <span>Schedule it on YouTube when ready</span></label>
+        <select data-fsound aria-label="Voice"><option value="flow" ${pref.sound === 'flow' ? 'selected' : ''}>Voice from the Flow clips</option><option value="voice" ${pref.sound === 'voice' ? 'selected' : ''}>The app's voice over the clips</option></select>
+        <label class="row"><input type="checkbox" data-fpost ${pref.post ? 'checked' : ''} /> <span>Schedule it on YouTube when ready</span></label>
         <button class="primary" data-fmake ${making ? 'disabled' : ''}>Make the short</button>
         <button class="danger" data-fdel ${making ? 'disabled' : ''}>Delete</button></div></div>`;
   }).join('') : '<div class="card muted">No Flow shorts waiting on this channel. Write one above.</div>';
@@ -1868,6 +1869,8 @@ $('#btnFlow').onclick = () => task('Flow: writing a script and prompts…', asyn
   toast('Prompts ready: copy them into Flow');
 });
 $('#flList').addEventListener('change', (e) => {
+  const card = e.target.closest('[data-flow]');
+  if (card && e.target.closest('[data-fsound], [data-fpost]')) flowPrefs.set(card.dataset.flow, { sound: card.querySelector('[data-fsound]').value, post: card.querySelector('[data-fpost]').checked });
   const el = e.target.closest('[data-fclip]');
   if (!el || !el.files[0]) return;
   const id = el.closest('[data-flow]').dataset.flow, files = flowFiles.get(id) || [];
@@ -1894,6 +1897,7 @@ $('#flList').addEventListener('click', async (e) => {
   if (copy) return navigator.clipboard.writeText(arr(j.scenes)[+copy.dataset.fcopy].prompt).then(() => toast(`Prompt ${+copy.dataset.fcopy + 1} copied`));
   const del = e.target.closest('[data-fdel]');
   if (del) {
+    if (flowBusy.has(j.id)) return toast('This short is being made', true);
     if (!del.dataset.armed) {
       del.dataset.armed = '1';
       del.textContent = 'Sure?';

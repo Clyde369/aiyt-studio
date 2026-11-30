@@ -21,6 +21,19 @@ const MAX_CLIP_BYTES: u64 = 400 << 20;
 /// Below this share of the script heard in the finished video, it is not posted by itself.
 const HEARD_OK: f64 = 0.7;
 
+/// Held while a piece of a clip is checked and written, and while a short is handed over to be made: a clip can never
+/// change under a build, and two senders can never mix their pieces.
+static CLIPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn clips_lock() -> std::sync::MutexGuard<'static, ()> {
+    CLIPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Called once a short is marked as being made: waits for a piece being written right now; later ones are refused.
+pub fn settle() {
+    drop(clips_lock());
+}
+
 fn words(t: &str) -> usize {
     t.split_whitespace().count()
 }
@@ -203,11 +216,12 @@ fn is_video(head: &[u8]) -> bool {
 /// Receives clip `n` in pieces (so it works from the Mac screen too). `offset` must continue where the last piece
 /// ended; `last` puts the finished file in place, so a broken upload is never used.
 pub fn chunk(id: &str, n: usize, offset: u64, data: &str, last: bool) -> Result<u64> {
-    open_job(id)?;
     if !(1..=MAX_CLIPS).contains(&n) {
         bail!("up to {MAX_CLIPS} clips");
     }
     let bytes = B64.decode(data).context("the clip arrived damaged; add it again")?;
+    let _lock = clips_lock();
+    open_job(id)?;
     let dir = pipeline::job_dir(id)?;
     receive(&dir.join(format!("clip_{n}.part")), &dir.join(format!("clip_{n}.mp4")), offset, &bytes, last)
 }
@@ -236,6 +250,7 @@ fn receive(part: &Path, done: &Path, offset: u64, bytes: &[u8], last: bool) -> R
 
 /// The clips are in: remember how many and whose voice to use, and clear what an earlier try made from other clips.
 pub fn ready(id: &str, clips: usize, sound: &str) -> Result<()> {
+    let _lock = clips_lock();
     let mut script = open_job(id)?;
     let dir = pipeline::job_dir(id)?;
     if !(1..=MAX_CLIPS).contains(&clips) || (1..=clips).any(|n| !dir.join(format!("clip_{n}.mp4")).exists()) {
@@ -253,7 +268,9 @@ pub fn ready(id: &str, clips: usize, sound: &str) -> Result<()> {
     script["flow"]["sound"] = sound.into();
     script["flow"]["heard"] = Value::Null;
     fs::write(dir.join("script.json"), serde_json::to_string_pretty(&script)?)?;
-    Ok(())
+    let mut st = pipeline::load_state(id)?;
+    st.status = "generating".into(); // from here no clip can change until the short is made
+    pipeline::save_state(id, &st)
 }
 
 /// True for a Flow short that keeps the Flow clips' own voice (the others use the app's voice over the clips).
@@ -394,6 +411,7 @@ fn flow_live() {
     }
     assert!(ready(&id, 3, "flow").is_err()); // clip 3 is missing
     ready(&id, 2, "flow").unwrap();
+    assert!(chunk(&id, 1, 0, &B64.encode(b"\0\0\0\x18ftypmp42"), true).is_err()); // being made: no clip may change
     pipeline::build_job(&s, &id, &log).unwrap();
     let made = script_of(&id).unwrap();
     println!("HEARD {} OK {} ISSUES {}", made["flow"]["heard"], heard_ok(&id), made["issues"]);
