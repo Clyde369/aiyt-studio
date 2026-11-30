@@ -328,6 +328,19 @@ async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool)
     blocking(move || flow::chunk(&id, n, offset, &data, last)).await
 }
 
+/// A short from your own finished videos (subtitles only); its videos follow with flow_chunk.
+#[tauri::command]
+async fn flow_add(app: AppHandle, name: String, clips: usize) -> Res<String> {
+    let channel = settings::active_channel();
+    blocking(move || {
+        let _pin = settings::pin_channel(&channel);
+        let id = flow::add(&name, clips)?;
+        let _ = app.emit("jobs-changed", ());
+        Ok(id)
+    })
+    .await
+}
+
 /// The clips are in: make the short and, if wanted, schedule it at its channel's next release time.
 #[tauri::command]
 async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post: bool) -> Res<()> {
@@ -344,7 +357,7 @@ async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post
         }
         let script: Value = serde_json::from_str(&std::fs::read_to_string(pipeline::job_dir(&id)?.join("script.json"))?)?;
         if director::has_blocker(&script) || !flow::heard_ok(&id) {
-            log("⏳ Not scheduled: the voice in the clips does not match the script well enough, or a check failed. Watch it in the Library, then post it there");
+            log("⏳ Not scheduled: a check failed (see the notes on it). Watch it in the Library, then post it there");
             return Ok(());
         }
         let r = upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(next_release(&s)) }, &log);
@@ -1541,6 +1554,22 @@ fn director_pass(app: &AppHandle) {
     }
     let _ = app.emit("director-changed", ());
 }
+/// Seconds until each channel can upload again (0 = now) and why. Local files only: no YouTube calls.
+#[tauri::command]
+async fn upload_timers() -> Res<Vec<Value>> {
+    blocking(|| {
+        let now = youtube::now_secs();
+        let quota = if quota_out() { youtube::quota_resets(now) } else { 0 };
+        let mut out = vec![];
+        each_channel(|c| {
+            let limit = blocked_until();
+            out.push(json!({"id": c.id, "left": limit.max(quota).saturating_sub(now), "quota": quota > limit}));
+        });
+        Ok(out)
+    })
+    .await
+}
+
 /// Every channel at a glance: live totals, the last 28 and 7 days, uploads today and what each is doing.
 #[tauri::command]
 async fn channels_overview(full: Option<bool>) -> Res<Vec<Value>> {
@@ -2499,7 +2528,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, upload_timers,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

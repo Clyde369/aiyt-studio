@@ -159,6 +159,21 @@ pub fn quota_day(now: u64) -> String {
     rfc3339(now - offset * 3600)[..10].to_string()
 }
 
+/// When today's quota starts again (the next midnight Pacific time).
+pub fn quota_resets(now: u64) -> u64 {
+    let day = quota_day(now);
+    (1..=25).map(|h| (now / 3600 + h) * 3600).find(|t| quota_day(*t) != day).unwrap_or(now + 86400)
+}
+
+#[cfg(test)]
+#[test]
+fn quota_resets_at_midnight_pacific() {
+    let at = |x: &str| parse_rfc3339(x).unwrap();
+    assert_eq!(quota_resets(at("2026-11-30T13:20:00Z")), at("2026-12-01T08:00:00Z"));
+    assert_eq!(quota_resets(at("2026-11-30T07:59:59Z")), at("2026-11-30T08:00:00Z"));
+    assert_eq!(quota_resets(at("2026-07-01T08:00:00Z")), at("2026-07-02T07:00:00Z")); // summer time
+}
+
 fn ledger_path() -> std::path::PathBuf {
     config_dir().join("quota_ledger.json")
 }

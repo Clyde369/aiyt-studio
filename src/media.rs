@@ -451,19 +451,24 @@ pub fn clip_ass(s: &Settings, hook: &str, intro: &str, intro_dur: f64, speech: &
     if intro_dur > 0.0 && !intro.trim().is_empty() {
         segs.push((0.0, intro_dur, intro.to_string()));
     }
-    let cue = |t: &str| (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('*') && t.ends_with('*')) || t.starts_with('♪'); // "(music)", "[applause]", "*bang*"
-    segs.extend(speech.iter().filter(|s| s.0 >= intro_dur - 0.2 && s.0 < dur && !cue(s.2.trim())).map(|(a, b, t)| (*a, b.min(dur), t.clone())));
+    segs.extend(speech.iter().filter(|s| s.0 >= intro_dur - 0.2 && s.0 < dur && !crate::tools::is_cue(&s.2)).map(|(a, b, t)| (*a, b.min(dur), t.clone())));
     house_ass(s, hook, &segs, dur, None)
 }
 
-/// `cut.mp4` from clip_1.mp4 … clip_n.mp4: full-screen vertical, one after the other with their own sound, at an even loudness.
-pub fn join_clips(s: &Settings, dir: &Path, n: usize) -> Result<()> {
+/// `cut.mp4` from clip_1.mp4 … clip_n.mp4: one after the other with their own sound, at an even loudness. `fill` = cut to
+/// full-screen vertical; else nothing is cut off (one video keeps its shape, several get bars).
+pub fn join_clips(s: &Settings, dir: &Path, n: usize, fill: bool) -> Result<()> {
+    let shape = match (fill, n) {
+        (true, _) => format!("scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"),
+        (_, 1) => "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+        _ => format!("scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"),
+    };
     let mut args: Vec<String> = vec![];
     let mut filter = String::new();
     for i in 0..n {
         args.extend(["-i".into(), format!("clip_{}.mp4", i + 1)]);
         filter += &format!(
-            "[{i}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},format=yuv420p,setpts=PTS-STARTPTS[v{i}];             [{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];"
+            "[{i}:v]{shape},setsar=1,fps={FPS},format=yuv420p,setpts=PTS-STARTPTS[v{i}];             [{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];"
         );
     }
     filter += &(0..n).map(|i| format!("[v{i}][a{i}]")).collect::<String>();

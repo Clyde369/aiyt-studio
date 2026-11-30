@@ -303,6 +303,129 @@ pub fn transcribe_chunked(dir: &Path, input: &str, out_srt: &str, model_rel: &st
     Ok(parse_srt(&fs::read_to_string(dir.join(out_srt)).unwrap_or_default()))
 }
 
+/// Listens twice: short stretches give fine timing (but cut words in half), long ones give the right words.
+/// Returns subtitle segments with both.
+pub fn hear(dir: &Path, input: &str, out_srt: &str, lang: &str, log: &dyn Fn(&str)) -> Result<Vec<(f64, f64, String)>> {
+    let speech = |v: Vec<(f64, f64, String)>| v.into_iter().filter(|x| !is_cue(&x.2)).collect::<Vec<_>>();
+    let timed = speech(transcribe(dir, input, out_srt, lang, log)?);
+    let whole = speech(transcribe_chunked(dir, input, "whole.srt", "../.aiyt-tools/ggml-base.bin", lang, 30, log)?);
+    let _ = fs::remove_file(dir.join("whole.srt"));
+    let words: Vec<String> = whole.iter().flat_map(|x| x.2.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    let from: Vec<f64> = whole.iter().flat_map(|x| vec![x.0; x.2.split_whitespace().count()]).collect();
+    Ok(align(&words, &from, &timed))
+}
+
+/// "(music)", "[applause]", "*bang*", "♪": sounds, not speech.
+pub fn is_cue(t: &str) -> bool {
+    let t = t.trim();
+    (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('[') && t.ends_with(']')) || (t.starts_with('*') && t.ends_with('*')) || t.starts_with('♪')
+}
+
+/// `words` (right) put on the times of `timed` (finely timed): subtitle segments with both. Where the two disagree too
+/// much to place the words, the timed segments are returned as they are. `from` (may be empty) = when each word's sentence
+/// starts: a short stretch can begin in the pause before it, and its subtitle must not show that early.
+pub fn align(words: &[String], from: &[f64], timed: &[(f64, f64, String)]) -> Vec<(f64, f64, String)> {
+    let key = |w: &str| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let mut at: Vec<(f64, f64, String)> = vec![]; // each timed word, by its share of the segment's letters
+    for (a, b, text) in timed {
+        let ws: Vec<&str> = text.split_whitespace().collect();
+        let total: usize = ws.iter().map(|w| w.chars().count() + 1).sum();
+        let mut t = *a;
+        for w in ws {
+            let e = t + (b - a) * (w.chars().count() + 1) as f64 / total as f64;
+            at.push((t, e, key(w)));
+            t = e;
+        }
+    }
+    let keys: Vec<String> = words.iter().map(|w| key(w)).collect();
+    let (n, m) = (keys.len(), at.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for k in (0..m).rev() {
+            dp[i][k] = if keys[i] == at[k].2 { dp[i + 1][k + 1] + 1 } else { dp[i + 1][k].max(dp[i][k + 1]) };
+        }
+    }
+    if n == 0 || f64::from(dp[0][0]) < 0.4 * n as f64 {
+        return timed.to_vec();
+    }
+    let mut pair: Vec<Option<usize>> = vec![None; n]; // the timed word each word is
+    let (mut i, mut k) = (0, 0);
+    while i < n && k < m {
+        if keys[i] == at[k].2 {
+            pair[i] = Some(k);
+            (i, k) = (i + 1, k + 1);
+        } else if dp[i + 1][k] >= dp[i][k + 1] {
+            i += 1;
+        } else {
+            k += 1;
+        }
+    }
+    let mut placed: Vec<(f64, f64, &str)> = vec![];
+    let mut i = 0;
+    while i < n {
+        if let Some(k) = pair[i] {
+            placed.push((at[k].0, at[k].1, words[i].as_str()));
+            i += 1;
+            continue;
+        }
+        // A run of words heard differently: over the time of what was heard there instead, else squeezed in between.
+        let end = (i..n).find(|x| pair[*x].is_some()).unwrap_or(n);
+        let k0 = if i == 0 { 0 } else { pair[i - 1].map_or(0, |k| k + 1) };
+        let k1 = if end == n { m } else { pair[end].unwrap_or(m) };
+        // A pause in there belongs between two sentences: the words before and after it are placed on their own sides.
+        let pause = (k0.max(1)..(k1 + 1).min(m)).max_by(|x, y| (at[*x].0 - at[*x - 1].1).total_cmp(&(at[*y].0 - at[*y - 1].1))).filter(|x| at[*x].0 - at[*x - 1].1 > 0.7);
+        let stop = |x: usize| words[x].ends_with(['.', '!', '?']);
+        let cut = if i > 0 && stop(i - 1) { Some(i) } else { (i..end).find(|x| stop(*x)).map(|x| x + 1) };
+        let sides = match (pause, cut) {
+            (Some(p), Some(c)) => vec![(i, c, k0, p), (c, end, p, k1)],
+            _ => vec![(i, end, k0, k1)],
+        };
+        for (side, (x0, x1, t0, t1)) in sides.into_iter().enumerate() {
+            let room = 0.4 * (x1 - x0) as f64;
+            let before = if t0 == 0 { 0.0 } else { at[t0 - 1].1 };
+            let (a, b) = if t0 < t1 {
+                (at[t0].0, at[t1 - 1].1)
+            } else if (side == 1 || t0 == 0) && t1 < m {
+                ((at[t1].0 - room).max(before), at[t1].0)
+            } else {
+                (before, (before + room).min(if t1 < m { at[t1].0 } else { f64::MAX }))
+            };
+            let step = (b - a).max(0.0) / (x1 - x0).max(1) as f64;
+            placed.extend((x0..x1).map(|x| (a + step * (x - x0) as f64, a + step * (x - x0 + 1) as f64, words[x].as_str())));
+        }
+        i = end;
+    }
+    let early = |p: &[(f64, f64, &str)], x: usize| from.get(x).is_some_and(|f| p[x].0 < f - 0.05);
+    let mut i = 0;
+    while i < n {
+        let end = (i..n).find(|x| !early(&placed, *x)).unwrap_or(n);
+        if end > i {
+            let start = from[end - 1];
+            let next = placed.get(end).map_or(placed[end - 1].1, |p| p.0);
+            let step = ((next - start) / (end - i) as f64).clamp(0.15, 0.5);
+            for x in i..end {
+                let a = (start + step * (x - i) as f64).max(from[x]);
+                placed[x] = (a, a + step, placed[x].2);
+            }
+        }
+        i = end + 1;
+    }
+    let mut out: Vec<(f64, f64, String)> = vec![];
+    for (a, b, w) in placed {
+        match out.last_mut() {
+            Some(l) if a - l.1 < 0.5 && b - l.0 < 3.5 && !l.2.ends_with(['.', '!', '?']) => {
+                l.1 = b.max(l.1);
+                l.2 = format!("{} {w}", l.2);
+            }
+            last => {
+                let a = last.map_or(a, |l| a.max(l.1));
+                out.push((a, b.max(a + 0.1), w.to_string()));
+            }
+        }
+    }
+    out
+}
+
 /// FFmpeg 8 builds with `--enable-whisper` (e.g. Gyan's Windows build) have the filter; Homebrew's macOS build does not.
 fn ffmpeg_has_whisper() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -341,6 +464,30 @@ pub fn download_for_analysis(url: &str, dir: &Path, log: &dyn Fn(&str)) -> Resul
         bail!("could not download that video (private, age-restricted, or the site changed; try again later)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn subtitles_get_the_right_words_at_the_heard_times() {
+    let w = |t: &str| t.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let seg = |a: f64, b: f64, t: &str| (a, b, t.to_string());
+    // What Whisper really made of one of the user's videos, in short stretches.
+    let timed = [seg(8.0, 11.0, "Follow for the next video."), seg(17.9, 20.9, "MSL MSTR shares, not Bitcoin, while weakest"), seg(20.9, 23.8, "The doctor could limit financing.")];
+    let words = w("Follow for the next check. Funds might sell MSTR shares, not Bitcoin, while weaker stock demand could limit financing.");
+    let out = align(&words, &[], &timed);
+    assert_eq!(out.iter().map(|x| x.2.as_str()).collect::<Vec<_>>().join(" "), words.join(" "));
+    assert!(out.windows(2).all(|p| p[0].1 <= p[1].0 + 1e-9) && out.iter().all(|x| x.0 < x.1), "{out:?}");
+    let funds = out.iter().find(|x| x.2.contains("Funds")).unwrap();
+    assert!(funds.0 >= 17.0, "{out:?}"); // not during the pause before it
+    assert!(out.last().unwrap().1 <= 23.9 && out[0].0 == 8.0);
+    // "Follow…" is really said from 9.0 on: it must not show before that.
+    let from: Vec<f64> = (0..words.len()).map(|i| if i < 5 { 9.0 } else { 17.5 }).collect();
+    let late = align(&words, &from, &timed);
+    assert!(late[0].0 == 9.0 && late.windows(2).all(|p| p[0].1 <= p[1].0 + 1e-9 && p[0].0 < p[0].1), "{late:?}");
+    assert_eq!(late.iter().map(|x| x.2.as_str()).collect::<Vec<_>>().join(" "), words.join(" "));
+    assert_eq!(align(&w("totally other words here"), &[], &timed), timed.to_vec()); // cannot be placed: as heard
+    assert!(align(&[], &[], &[]).is_empty() && align(&w("ghost"), &[], &[]).is_empty());
+    assert!(is_cue("[applause]") && !is_cue("hello (there) you"));
 }
 
 /// SRT (or yt-dlp's converted auto-captions) -> segments, with markup and rolling duplicates removed.

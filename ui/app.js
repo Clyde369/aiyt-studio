@@ -570,7 +570,7 @@ function subline(j) {
   if (j.status === 'failed') return j.error;
   if (j.status === 'generating') return j.stage || 'Generating…';
   if (j.status === 'queued') return 'Waiting in the queue';
-  if (j.status === 'flow') return 'Waiting for its Google Flow clips (Flow page)';
+  if (j.status === 'flow') return 'Waiting on the Flow page';
   return `Made ${fmt(new Date(j.created * 1000))}`;
 }
 const PUBLISHED = ['uploaded', 'scheduled'];
@@ -1663,17 +1663,38 @@ listen('director-changed', () => $('#page-director').classList.contains('active'
 async function loadStrip() {
   const list = arr(await invoke('channels_overview', { full: false }).catch(() => null));
   if (list.length < 1) return ($('#chanStrip').innerHTML = '');
-  const now = Date.now() / 1000;
   $('#chanStrip').innerHTML = list.map((c) => {
     const st = c.stats || {};
     const stat = (v, k) => `<span><b>${v == null ? '–' : num(v)}</b> ${k}</span>`;
-    const flag = !c.connected ? '<em>not linked</em>' : c.error ? '<em title="' + esc(c.error) + '">needs attention</em>'
-      : c.blocked_until > now ? '<em title="YouTube\'s daily upload limit is used up">⏳ limit</em>' : c.autorun ? '<em class="on">🔁 auto</em>' : '';
+    const flag = !c.connected ? '<em>not linked</em>' : (c.error ? '<em title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">🔁 auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
     return `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
       <span class="dot${c.connected && !c.error ? ' ok' : ''}"></span><b class="name">${esc(c.title || c.id)}</b>
       ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`;
   }).join('') + '<button class="chan-chip more" data-ch="__an" title="Retention, 28 and 7-day views per channel">More ›</button>';
+  tickTimers();
 }
+// Upload countdown per channel: asked for once a minute (local, no YouTube calls), counted down here every second.
+const upTimers = new Map(); // channel id -> {at: this device's clock when it can upload again, quota}
+const hms = (s) => `${s >= 3600 ? `${Math.floor(s / 3600)}h ` : ''}${s >= 60 ? `${String(Math.floor(s / 60) % 60).padStart(2, '0')}m ` : ''}${String(s % 60).padStart(2, '0')}s`;
+function tickTimers() {
+  $$('#chanStrip [data-cd]').forEach((el) => {
+    const t = upTimers.get(el.dataset.cd);
+    if (!t) return;
+    const left = Math.ceil((t.at - Date.now()) / 1000);
+    el.classList.toggle('on', left <= 0);
+    el.textContent = left > 0 ? `⏳ ${hms(left)}` : '✓ can upload';
+    el.title = left > 0 ? `${t.quota ? "YouTube's daily API quota is used up" : "This channel hit YouTube's daily upload limit"}: uploads start again around ${fmt(new Date(t.at))}` : 'No upload limit is known for this channel right now';
+  });
+}
+async function loadTimers() {
+  const list = await call('upload_timers', {}, { quiet: true }).catch(() => null);
+  for (const c of arr(list)) upTimers.set(c.id, { at: Date.now() + c.left * 1000, quota: c.quota });
+  tickTimers();
+}
+loadTimers();
+setInterval(loadTimers, 60 * 1000);
+setInterval(tickTimers, 1000);
+listen('jobs-changed', loadTimers);
 $('#chanStrip').onclick = async (e) => {
   const b = e.target.closest('[data-ch]');
   if (!b) return;
@@ -1832,34 +1853,43 @@ $('#btnAutoNow').onclick = () => {
 listen('auto-changed', () => loadAuto());
 
 /* ---------- Google Flow shorts ---------- */
-let flowJobs = [];
-const flowFiles = new Map(); // short id -> [File or undefined, one per prompt]
+let flowJobs = [], flowHtml = '';
+const flowNames = new Map(); // short id -> file names you picked, one per clip
 const flowPrefs = new Map(); // short id -> {sound, post}: your choices survive a redraw
-const flowBusy = new Set();
+const flowBusy = new Map(); // short id -> what its card says while clips are sent or the short is made
 function renderFlow() {
-  $('#flList').innerHTML = flowJobs.length ? flowJobs.map((j) => {
-    const files = flowFiles.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: true };
-    const making = flowBusy.has(j.id) || ['generating', 'queued'].includes(j.status);
+  const html = flowJobs.length ? flowJobs.map((j) => {
+    const names = flowNames.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: !j.subs };
+    const making = flowBusy.has(j.id) || ['generating', 'queued'].includes(j.status), n = arr(j.scenes).length, have = arr(j.have);
+    const badge = making ? flowBusy.get(j.id) || j.stage || 'making…' : j.status === 'failed' ? 'failed' : j.subs ? `subtitles · ${n} video${n > 1 ? 's' : ''}` : `needs ${n} clip${n > 1 ? 's' : ''} · about ${n * 10} credits`;
     return `<div class="card" data-flow="${esc(j.id)}">
-      <div class="row between"><h3 style="margin:0">${esc(j.title)}</h3><span class="badge ${j.status === 'failed' ? 'failed' : 'flow'}">${esc(making ? j.stage || 'making…' : j.status === 'failed' ? 'failed' : `needs ${arr(j.scenes).length} clips · about ${arr(j.scenes).length * 10} credits`)}</span></div>
+      <div class="row between"><h3 style="margin:0">${esc(j.title)}</h3><span class="badge ${j.status === 'failed' ? 'failed' : 'flow'}">${esc(badge)}</span></div>
       ${j.status === 'failed' ? `<p class="note err">${esc(j.error)}</p>` : ''}
       ${arr(j.issues).length ? `<details class="card-issues"><summary><span class="badge mid">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
-      ${arr(j.scenes).map((c, i) => `<div class="fl-scene"><div class="row between wrap"><b>Clip ${i + 1} of ${arr(j.scenes).length}</b><div class="row wrap">
-          <button class="ghost small" data-fcopy="${i}">Copy prompt</button>
-          <label class="small muted"><span>${files[i] ? `✔ ${esc(files[i].name)}` : i < j.have ? '✔ already added' : 'Add the clip:'}</span> <input type="file" accept="video/mp4,video/quicktime,video/webm" data-fclip="${i}" aria-label="Clip ${i + 1} video" ${making ? 'disabled' : ''} /></label></div></div>
-        <div class="small">“${esc(c.line)}”</div><pre>${esc(c.prompt)}</pre></div>`).join('')}
+      <div class="row wrap" style="margin:8px 0"><button data-fadd="0" ${making ? 'disabled' : ''}>${n > 1 ? `Add all ${n} ${j.subs ? 'videos' : 'clips'}…` : 'Add the video…'}</button>
+        <span class="small muted">${have.slice(0, n).filter(Boolean).length} of ${n} on your PC${n > 1 && !j.subs ? ' · any order: the app sorts them by what is said' : ''}</span></div>
+      ${arr(j.scenes).map((c, i) => `<div class="fl-scene"><div class="row between wrap"><b>${j.subs ? 'Video' : 'Clip'} ${i + 1} of ${n}</b><div class="row wrap">
+          ${c.prompt ? `<button class="ghost small" data-fcopy="${i}">Copy prompt</button>` : ''}
+          <span class="small muted">${have[i] ? `✔ ${esc(names[i] || 'added')}` : 'not added yet'}</span>
+          <button class="ghost small" data-fadd="${i}" data-fone ${making ? 'disabled' : ''}>${have[i] ? 'Replace…' : 'Add…'}</button></div></div>
+        ${c.line ? `<div class="small">“${esc(c.line)}”</div><pre>${esc(c.prompt)}</pre>` : ''}</div>`).join('')}
       <div class="row wrap" style="margin-top:12px">
-        <select data-fsound aria-label="Voice"><option value="flow" ${pref.sound === 'flow' ? 'selected' : ''}>Voice from the Flow clips</option><option value="voice" ${pref.sound === 'voice' ? 'selected' : ''}>The app's voice over the clips</option></select>
+        ${j.subs ? '' : `<select data-fsound aria-label="Voice"><option value="flow" ${pref.sound === 'flow' ? 'selected' : ''}>Voice from the Flow clips</option><option value="voice" ${pref.sound === 'voice' ? 'selected' : ''}>The app's voice over the clips</option></select>`}
         <label class="row"><input type="checkbox" data-fpost ${pref.post ? 'checked' : ''} /> <span>Schedule it on YouTube when ready</span></label>
-        <button class="primary" data-fmake ${making ? 'disabled' : ''}>Make the short</button>
+        <button class="primary" data-fmake ${making ? 'disabled' : ''}>${j.subs ? 'Add subtitles' : 'Make the short'}</button>
         <button class="danger" data-fdel ${making ? 'disabled' : ''}>Delete</button></div></div>`;
   }).join('') : '<div class="card muted">No Flow shorts waiting on this channel. Write one above.</div>';
+  if (html !== flowHtml) $('#flList').innerHTML = flowHtml = html; // untouched when nothing changed, so an open menu stays open
 }
 async function loadFlow() {
   const r = await call('flow_list', {}, { quiet: true }).catch(() => null);
   if (!r) return;
   flowJobs = arr(r);
-  if (!flowBusy.size) renderFlow(); // while clips are being added the card shows its own progress
+  renderFlow();
+}
+function flowSay(id, text) {
+  text ? flowBusy.set(id, text) : flowBusy.delete(id);
+  renderFlow();
 }
 listen('jobs-changed', () => $('#page-flow').classList.contains('active') && loadFlow());
 $('#btnFlow').onclick = () => task('Flow: writing a script and prompts…', async () => {
@@ -1868,16 +1898,20 @@ $('#btnFlow').onclick = () => task('Flow: writing a script and prompts…', asyn
   await loadFlow();
   toast('Prompts ready: copy them into Flow');
 });
-$('#flList').addEventListener('change', (e) => {
-  const card = e.target.closest('[data-flow]');
-  if (card && e.target.closest('[data-fsound], [data-fpost]')) flowPrefs.set(card.dataset.flow, { sound: card.querySelector('[data-fsound]').value, post: card.querySelector('[data-fpost]').checked });
-  const el = e.target.closest('[data-fclip]');
-  if (!el || !el.files[0]) return;
-  const id = el.closest('[data-flow]').dataset.flow, files = flowFiles.get(id) || [];
-  files[+el.dataset.fclip] = el.files[0];
-  flowFiles.set(id, files);
-  el.parentElement.querySelector('span').textContent = `✔ ${el.files[0].name}`;
-});
+/** One file window for the whole page: the list may be redrawn while it is open and nothing you pick is lost. */
+let flowPicked = null;
+function pickVideos(many, then) {
+  const el = $('#flPick');
+  flowPicked = then;
+  el.multiple = many;
+  el.value = '';
+  el.click();
+}
+$('#flPick').onchange = (e) => {
+  const files = [...e.target.files], then = flowPicked;
+  flowPicked = null;
+  if (files.length && then) then(files);
+};
 /** Sends a clip to the app in 1 MB pieces (the same way from this PC and from a remote screen). */
 async function sendClip(id, n, file, say) {
   const STEP = 1 << 20;
@@ -1889,12 +1923,55 @@ async function sendClip(id, n, file, say) {
     say(Math.min(100, Math.round((100 * (at + STEP)) / file.size)));
   }
 }
+/** Sends files as clips `from`+1, +2 … of a short. They are on the PC as soon as this ends: a refresh loses nothing. */
+async function sendClips(id, from, files) {
+  const names = flowNames.get(id) || [];
+  flowNames.set(id, names);
+  for (const [k, file] of files.entries()) {
+    const n = from + k + 1;
+    flowSay(id, `adding ${n}…`);
+    await sendClip(id, n, file, (p) => flowSay(id, `adding ${n}: ${p}%`));
+    names[n - 1] = file.name;
+    await loadFlow();
+  }
+}
+async function makeFlow(id, clips, sound, post) {
+  flowSay(id, 'making…');
+  await call('flow_make', { id, clips, sound, post });
+  toast(post ? 'Short made: see the Library and Published' : 'Short ready in the Library');
+}
+/** Runs `fn` for a short with its card locked; the other shorts stay usable. */
+async function withFlow(id, label, fn) {
+  if (flowBusy.has(id)) return;
+  document.activeElement?.blur(); // task() ties a run to the focused button: one button may start several shorts
+  flowSay(id, 'starting…');
+  try {
+    return await task(label, async () => (await fn(), true));
+  } finally {
+    flowSay(id, '');
+    loadFlow();
+    loadJobs();
+  }
+}
+$('#flList').addEventListener('change', (e) => {
+  const card = e.target.closest('[data-flow]');
+  if (card && e.target.closest('[data-fsound], [data-fpost]')) flowPrefs.set(card.dataset.flow, { sound: card.querySelector('[data-fsound]')?.value || 'flow', post: card.querySelector('[data-fpost]').checked });
+});
 $('#flList').addEventListener('click', async (e) => {
   const card = e.target.closest('[data-flow]');
   const j = card && flowJobs.find((x) => x.id === card.dataset.flow);
   if (!j) return;
+  const n = arr(j.scenes).length;
   const copy = e.target.closest('[data-fcopy]');
   if (copy) return navigator.clipboard.writeText(arr(j.scenes)[+copy.dataset.fcopy].prompt).then(() => toast(`Prompt ${+copy.dataset.fcopy + 1} copied`));
+  const add = e.target.closest('[data-fadd]');
+  if (add) {
+    const from = +add.dataset.fadd, room = 'fone' in add.dataset ? 1 : n;
+    return pickVideos(room > 1, (files) => {
+      if (files.length > room) return toast(`This short takes ${room} video${room > 1 ? 's' : ''}; you picked ${files.length}`, true);
+      withFlow(j.id, 'Adding clips…', () => sendClips(j.id, from, files));
+    });
+  }
   const del = e.target.closest('[data-fdel]');
   if (del) {
     if (flowBusy.has(j.id)) return toast('This short is being made', true);
@@ -1904,30 +1981,53 @@ $('#flList').addEventListener('click', async (e) => {
       return setTimeout(() => { delete del.dataset.armed; del.textContent = 'Delete'; }, 3000);
     }
     await call('delete_job', { id: j.id });
-    flowFiles.delete(j.id);
+    flowNames.delete(j.id);
     return loadFlow();
   }
-  const make = e.target.closest('[data-fmake]');
-  if (!make || flowBusy.has(j.id)) return;
-  const files = flowFiles.get(j.id) || [], n = arr(j.scenes).length;
-  const missing = Array.from({ length: n }, (_, i) => i).filter((i) => !files[i] && i >= j.have);
-  if (missing.length) return toast(`Add clip ${missing.map((i) => i + 1).join(', ')} first`, true);
-  const sound = card.querySelector('[data-fsound]').value, post = card.querySelector('[data-fpost]').checked;
-  flowBusy.add(j.id);
-  try {
-    await task('Making a Flow short…', async () => {
-      for (let i = 0; i < n; i++) if (files[i]) await sendClip(j.id, i + 1, files[i], (p) => (make.textContent = `Adding clip ${i + 1}: ${p}%`));
-      flowFiles.delete(j.id);
-      make.textContent = 'Making…';
-      await call('flow_make', { id: j.id, clips: n, sound, post });
-      toast(post ? 'Flow short made: see the Library and Published' : 'Flow short ready in the Library');
-    });
-  } finally {
-    flowBusy.delete(j.id);
-    loadFlow();
-    loadJobs();
-  }
+  if (!e.target.closest('[data-fmake]') || flowBusy.has(j.id)) return;
+  const missing = Array.from({ length: n }, (_, i) => i).filter((i) => !arr(j.have)[i]);
+  if (missing.length) return toast(`Add ${j.subs ? 'video' : 'clip'} ${missing.map((i) => i + 1).join(', ')} first`, true);
+  const sound = card.querySelector('[data-fsound]')?.value || 'flow', post = card.querySelector('[data-fpost]').checked;
+  withFlow(j.id, j.subs ? 'Adding subtitles…' : 'Making a Flow short…', () => makeFlow(j.id, n, sound, post));
 });
+
+/* your own finished videos: subtitles only */
+let subsFiles = [];
+function renderSubs() {
+  $('#subsFiles').innerHTML = subsFiles.map((f, i) => `<div class="row between fl-scene"><span class="small">${i + 1}. ${esc(f.name)}</span><button class="ghost small" data-sdrop="${i}" aria-label="Remove ${esc(f.name)}">✕</button></div>`).join('');
+  $('#btnSubs').disabled = !subsFiles.length;
+}
+$('#btnSubsPick').onclick = () => pickVideos(true, (files) => {
+  if (subsFiles.length + files.length > 8) toast('Up to 8 videos at a time: the first 8 are kept', true);
+  subsFiles = [...subsFiles, ...files].slice(0, 8);
+  renderSubs();
+});
+$('#subsFiles').onclick = (e) => {
+  const x = e.target.closest('[data-sdrop]');
+  if (!x) return;
+  subsFiles.splice(+x.dataset.sdrop, 1);
+  renderSubs();
+};
+$('#btnSubs').onclick = async () => {
+  const files = subsFiles, post = $('#subsPost').checked, shorts = $('#subsMode').value === 'join' ? [files] : files.map((f) => [f]);
+  subsFiles = [];
+  renderSubs();
+  // All are set up first, so every one belongs to the channel you pressed this on even if you switch channels meanwhile;
+  // then sent to the PC (after that you may close the page), then made one after the other.
+  const made = [];
+  for (const group of shorts) {
+    const id = await call('flow_add', { name: group[0].name, clips: group.length }).catch(() => null);
+    if (id) {
+      flowPrefs.set(id, { sound: 'flow', post });
+      made.push([id, group]);
+    } else subsFiles.push(...group); // nothing was made of these: keep them chosen
+  }
+  renderSubs();
+  await loadFlow();
+  const ready = [];
+  for (const [id, group] of made) if (await withFlow(id, 'Sending videos to your PC…', () => sendClips(id, 0, group))) ready.push([id, group.length]);
+  for (const [id, n] of ready) withFlow(id, 'Adding subtitles…', () => makeFlow(id, n, 'flow', post));
+};
 
 /* ---------- full autopilot (every channel) ---------- */
 function renderPilot(r) {

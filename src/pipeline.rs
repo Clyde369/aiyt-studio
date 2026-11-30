@@ -115,6 +115,9 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     }
     let s = &own;
     let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if crate::flow::own_sound(&job_dir(id)?) { crate::flow::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
+    if let Ok(now) = load_state(id) {
+        st.topic = now.topic; // your own video is named after what is said in it
+    }
     st.status = if result.is_ok() { "draft".into() } else { "failed".into() };
     st.error = match &result {
         Err(_) if llm::cancelled() => "Cancelled. Press Retry to continue, or Delete to start over.".into(),

@@ -99,6 +99,17 @@
           <button data-link="https://labs.google/flow">Open Google Flow ↗</button></div>
         <p class="note">In Flow choose a vertical (9:16) video of 8 seconds and paste one prompt per clip. Flow lists Veo 3.1 Lite at 10 credits a clip. The app tells YouTube the short is AI-made when it goes up.</p>
       </div>
+      <div class="card">
+        <h3 style="margin-top:0">Already have the video? <span class="hint">subtitles only, no script needed</span></h3>
+        <div class="row wrap">
+          <button id="btnSubsPick">Choose videos…</button>
+          <select id="subsMode" aria-label="What to make"><option value="each">Each video is its own short</option><option value="join">Join them into one short</option></select>
+          <label class="row"><input type="checkbox" id="subsPost" /> <span>Schedule on YouTube when ready</span></label>
+          <button class="primary" id="btnSubs" disabled>Add subtitles</button></div>
+        <div id="subsFiles"></div>
+        <p class="note">Goes to the selected channel. The app listens to each video, burns in the subtitles and writes a title and description from what is said. Up to 8 videos, 3 minutes a short. Every upload is marked as AI-made.</p>
+      </div>
+      <input type="file" id="flPick" style="position:fixed;left:-9999px" accept="video/mp4,video/quicktime,video/webm" multiple aria-hidden="true" tabindex="-1" />
       <div id="flList"></div>
     </section>
     <!-- AUTOPILOT -->
