@@ -909,6 +909,75 @@ fn own_live() {
     }
 }
 
+/// The whole Video Factory round except Flow itself: the real AI writes, the credits are approved, clips (a test picture with
+/// the app's voice saying the lines, out of order) are found in a folder, brought in, and made into a short. AIYT_FACTORY_TEST
+/// = an empty folder, AIYT_TOOLS = .aiyt-tools: `cargo test factory_live -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore]
+#[cfg(unix)]
+fn factory_live() {
+    use crate::factory;
+    let root = std::path::PathBuf::from(std::env::var("AIYT_FACTORY_TEST").unwrap());
+    let _ = crate::settings::CONFIG_DIR.set(root.join("cfg"));
+    let _ = crate::settings::OUT_DIR.set(root.join("out"));
+    let dl = root.join("Downloads");
+    for d in [root.join("cfg"), root.join("out"), dl.clone()] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let _ = std::os::unix::fs::symlink(std::env::var("AIYT_TOOLS").unwrap(), root.join("out/.aiyt-tools"));
+    let log = |m: &str| println!("{m}");
+    let s = Settings { writer: "ollama".into(), channel_about: "Original soundscapes and the science of sound".into(), ..Default::default() };
+    println!("WRITER {:?}", s.pick("script"));
+    let now = crate::youtube::now_secs;
+    let model = factory::models(now())[0]["id"].as_str().unwrap().to_string();
+    let id = plan(&s, "Why an ocean cave sounds so loud inside", 2, "", &log).unwrap();
+    set_cost(&id, &model, factory::estimate(&model, 1, now()).unwrap()).unwrap();
+    let bytes = B64.encode([&[0, 0, 0, 24][..], b"ftypmp42"].concat());
+    assert!(chunk(&id, 1, 0, &bytes, true, true).unwrap_err().to_string().contains("approve"));
+    assert!(ready(&id, 1, "flow").is_err());
+    approve(&id, 0).unwrap();
+    assert!(approve(&id, 0).is_err());
+    let scenes = script_of(&id).unwrap()["flow"]["scenes"].as_array().unwrap().clone();
+    let n = scenes.len();
+    println!("CLIPS {n} TODAY {}", factory::credits(now(), 0).unwrap()["today"]);
+    for (k, c) in scenes.iter().enumerate() {
+        fs::write(dl.join("narration.txt"), c["line"].as_str().unwrap()).unwrap();
+        media::voice(&s, &dl, &log).unwrap();
+        let to = format!("clip {}.mp4", n - k); // the last line is downloaded first
+        media::ffmpeg(&dl, &["-f", "lavfi", "-i", &format!("testsrc2=size=720x1280:rate=24:duration=8,hue=h={}", k * 90), "-i", "voice.wav", "-af", "apad", "-t", "8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &to]).unwrap();
+        fs::remove_file(dl.join("voice.wav")).unwrap();
+    }
+    let dl = fs::canonicalize(dl).unwrap();
+    let found = factory::scan_in(&dl, 0, now() + 10).unwrap();
+    println!("FOUND {found:?}");
+    assert_eq!(found.len(), n);
+    let send = |f: &Value, slot: usize| -> Result<u64> {
+        let (name, size) = (f["name"].as_str().unwrap(), f["size"].as_u64().unwrap());
+        let (mut at, mut r) = (0, Ok(0));
+        while at < size {
+            r = chunk(&id, slot, at, &factory::read_in(&dl, name, at)?, at + (1 << 20) >= size, true);
+            if r.is_err() { break; }
+            at += 1 << 20;
+        }
+        r
+    };
+    for (k, f) in found.iter().enumerate() {
+        send(f, k + 1).unwrap();
+    }
+    assert!(send(&found[0], n).unwrap_err().to_string().contains("already clip")); // never twice
+    assert_eq!(factory::known().len(), n);
+    println!("CREDITS {}", factory::credits(now(), 0).unwrap());
+    ready(&id, n, "flow").unwrap();
+    pipeline::build_job(&s, &id, &log).unwrap();
+    let dir = pipeline::job_dir(&id).unwrap();
+    let made = script_of(&id).unwrap();
+    println!("MADE {} s · TITLES {} TAGS {} QUALITY {} HEARD {} ISSUES {}", media::duration(&dir.join("short.mp4")).unwrap(), made["titles"], made["tags"], made["quality"]["total"], made["flow"]["heard"], made["issues"]);
+    assert!(dir.join("thumbnail.jpg").exists() && pipeline::load_state(&id).unwrap().status == "draft");
+    factory::release(&id, now()).unwrap();
+    println!("AFTER {}", factory::credits(now(), 0).unwrap()["log"]);
+}
+
 /// What Gemini sees in a video: needs GEMINI_API_KEY and AIYT_FLOW_TEST (`cargo test look_live -- --ignored --nocapture`).
 #[cfg(test)]
 #[test]

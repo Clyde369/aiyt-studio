@@ -233,7 +233,7 @@ fn modified(m: &fs::Metadata) -> u64 {
 }
 
 /// Finished videos that arrived in `dir` since `since`, oldest first.
-fn scan_in(dir: &Path, since: u64, now: u64) -> Result<Vec<Value>> {
+pub(crate) fn scan_in(dir: &Path, since: u64, now: u64) -> Result<Vec<Value>> {
     let mut out: Vec<(u64, Value)> = vec![];
     let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
     for e in fs::read_dir(dir)?.flatten() {
@@ -268,7 +268,7 @@ pub fn scan(since: u64, now: u64) -> Result<Vec<Value>> {
 }
 
 /// One megabyte of a file a scan offered.
-fn read_in(dir: &Path, name: &str, offset: u64) -> Result<String> {
+pub(crate) fn read_in(dir: &Path, name: &str, offset: u64) -> Result<String> {
     let (len, t, _) = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned().context("that file was not offered")?;
     let path = dir.join(name);
     let meta = fs::symlink_metadata(&path)?;

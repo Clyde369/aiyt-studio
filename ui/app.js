@@ -2030,7 +2030,7 @@ const upNames = new Map(); // short id -> the video's file name
 const flowBusy = new Map(); // short id -> what its card says while clips are sent or the short is made
 function renderFlow() {
   const html = flowJobs.length ? flowJobs.map((j) => {
-    const names = flowNames.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: !j.subs };
+    const names = flowNames.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: false };
     const making = flowBusy.has(j.id) || ['generating', 'queued'].includes(j.status), n = arr(j.scenes).length, have = arr(j.have);
     const badge = making ? flowBusy.get(j.id) || j.stage || 'making…' : j.status === 'failed' ? 'failed' : j.subs ? `your video · ${n} file${n > 1 ? 's' : ''}` : j.approved === false ? 'needs your approval' : `needs ${n} clip${n > 1 ? 's' : ''}`;
     return `<div class="card" data-flow="${esc(j.id)}">
@@ -2204,7 +2204,7 @@ function renderFactory() {
   $('#btnFlow').textContent = flow ? '✨ Write script and prompts' : '✨ Make the short';
   $('#vfCost').textContent = flow ? (m ? `up to about ${n * m.per_clip_8s} credits (estimate)` : '') : 'no Flow credits';
   $('#vfNote').textContent = !flow ? 'Made completely by the app and left in the Library for you.' : !vf.models.length ? 'The computer that runs your channels needs the new version first.'
-    : `${m && m.use ? `${m.name}: ${m.use}. ` : ''}Writing costs no credits. You approve each short, then press Generate in Flow (vertical, 8 seconds). Google permits no app to do that part for you.`;
+    : `${m && m.use ? `${m.name}: ${m.use}. ` : ''}Writing costs no credits. You approve each short, then press Generate in Flow (vertical, 8 seconds). Google offers no way for an app to do that part on your plan.`;
   if (!c) return;
   const v = c.verified, l = c.limits;
   $('#vfSum').textContent = `${num(c.today)}${l.daily ? ` of ${num(l.daily)}` : ''} today · ${num(c.month)}${l.monthly ? ` of ${num(l.monthly)}` : ''} in 30 days (counted by this app) · ${v ? `you read ${v.credits} ${ago(v.t)}, about ${v.estimated_now} left (estimate)` : 'balance in Flow not entered'}`;
