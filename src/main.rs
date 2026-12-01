@@ -2696,7 +2696,7 @@ fn mac_path() {
 
 /// Only one AIYT Studio at a time (two copies would run the same automations twice). The first copy holds a local
 /// port; a second copy asks it to come to the front and quits. Another program on that port is never mistaken for us.
-const INSTANCE_PORT: u16 = 47821;
+const INSTANCE_PORT: u16 = if option_env!("AIYT_TEST_COPY").is_some() { 47831 } else { 47821 };
 
 fn single_instance() -> Option<std::net::TcpListener> {
     use std::io::{Read, Write};
