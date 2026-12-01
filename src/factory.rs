@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -53,21 +53,22 @@ fn credit_path() -> PathBuf {
 /// {limits: {daily, monthly, batch}, verified: {credits, t}, log: [{t, job, kind, credits, model}]}; a limit of 0 = no limit.
 fn load() -> Result<Value> {
     let path = credit_path();
-    let mut v = match fs::read_to_string(&path) {
+    let v = match fs::read_to_string(&path) {
         // A damaged record must not look like "nothing spent yet".
         Ok(x) => serde_json::from_str(&x).with_context(|| format!("the credit record is damaged: {}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"limits": {"daily": 50, "monthly": 1000, "batch": 100}, "log": []})),
         Err(e) => return Err(e.into()),
     };
-    for (k, d) in [("daily", 50), ("monthly", 1000), ("batch", 100)] {
-        if !v["limits"][k].is_u64() {
-            v["limits"][k] = d.into();
-        }
-    }
-    if !v["log"].is_array() {
-        v["log"] = json!([]);
+    if !sound(&v) {
+        bail!("the credit record is damaged: {}", path.display());
     }
     Ok(v)
+}
+
+fn sound(v: &Value) -> bool {
+    let entry = |e: &Value| e["t"].is_u64() && e["job"].is_string() && e["credits"].is_u64() && ["reserved", "spent", "released"].contains(&e["kind"].as_str().unwrap_or(""));
+    ["daily", "monthly", "batch"].iter().all(|k| v["limits"][*k].is_u64()) && v["log"].as_array().is_some_and(|a| a.iter().all(entry))
+        && (v["verified"].is_null() || v["verified"]["credits"].is_u64() && v["verified"]["t"].is_u64())
 }
 
 fn save(v: &Value) -> Result<()> {
@@ -97,7 +98,8 @@ fn starts(now: u64, tz_offset_min: i64) -> (u64, u64) {
 
 /// What is known about the credits. `verified` is what you read off Flow yourself; the rest is this app's own count.
 pub fn credits(now: u64, tz_offset_min: i64) -> Result<Value> {
-    let v = load()?;
+    let mut v = load()?;
+    free_gone(&mut v, now, &job_exists);
     let log = v["log"].as_array().cloned().unwrap_or_default();
     let (day, month) = starts(now, tz_offset_min);
     let verified = v["verified"]["credits"].as_u64().map(|c| {
@@ -140,34 +142,49 @@ fn within(v: &Value, cost: u64, now: u64, tz_offset_min: i64) -> Result<()> {
     Ok(())
 }
 
-fn push(v: &mut Value, now: u64, job: &str, kind: &str, credits: u64, model: &str) {
+fn push(v: &mut Value, now: u64, job: &str, kind: &str, credits: u64, model: &str, sha: &str) {
     if let Some(a) = v["log"].as_array_mut() {
-        a.push(json!({"t": now, "job": job, "kind": kind, "credits": credits, "model": model}));
+        a.push(json!({"t": now, "job": job, "kind": kind, "credits": credits, "model": model, "sha": sha}));
     }
+}
+
+/// What was set aside for a short that no longer exists is free again.
+fn free_gone(v: &mut Value, now: u64, exists: &dyn Fn(&str) -> bool) {
+    let log = v["log"].as_array().cloned().unwrap_or_default();
+    let mut jobs: Vec<String> = log.iter().filter(|e| e["kind"] == "reserved").filter_map(|e| e["job"].as_str().map(String::from)).collect();
+    jobs.sort();
+    jobs.dedup();
+    for j in jobs.iter().filter(|j| open(&log, j) > 0 && !exists(j)) {
+        push(v, now, j, "released", open(&log, j), "", "");
+    }
+}
+
+fn job_exists(job: &str) -> bool {
+    crate::pipeline::job_dir(job).is_ok_and(|d| d.exists())
 }
 
 /// Your approval: the credits are set aside. Once per short.
 pub fn reserve(job: &str, cost: u64, model: &str, now: u64, tz_offset_min: i64) -> Result<()> {
     let _l = lock();
     let mut v = load()?;
+    free_gone(&mut v, now, &job_exists);
     if v["log"].as_array().is_some_and(|a| open(a, job) > 0) {
         bail!("already approved");
     }
     within(&v, cost, now, tz_offset_min)?;
-    push(&mut v, now, job, "reserved", cost, model);
+    push(&mut v, now, job, "reserved", cost, model, "");
     save(&v)
 }
 
-/// A clip arrived: its credits were used. Never more than was set aside (a clip put in twice is counted once).
-pub fn spend(job: &str, cost: u64, model: &str, now: u64) -> Result<()> {
+/// A clip arrived: its credits were used, once per clip. A clip made again for the same place did cost credits again.
+pub fn spend(job: &str, sha: &str, cost: u64, model: &str, now: u64) -> Result<()> {
     let _l = lock();
     let mut v = load()?;
-    let cost = cost.min(v["log"].as_array().map_or(0, |a| open(a, job)));
-    if cost > 0 {
-        push(&mut v, now, job, "spent", cost, model);
-        save(&v)?;
+    if cost == 0 || v["log"].as_array().is_some_and(|a| a.iter().any(|e| e["kind"] == "spent" && e["job"] == job && e["sha"] == sha)) {
+        return Ok(());
     }
-    Ok(())
+    push(&mut v, now, job, "spent", cost, model, sha);
+    save(&v)
 }
 
 /// The short was deleted or made: what it did not use is free again.
@@ -176,7 +193,7 @@ pub fn release(job: &str, now: u64) -> Result<()> {
     let mut v = load()?;
     let left = v["log"].as_array().map_or(0, |a| open(a, job));
     if left > 0 {
-        push(&mut v, now, job, "released", left, "");
+        push(&mut v, now, job, "released", left, "", "");
         save(&v)?;
     }
     Ok(())
@@ -195,33 +212,53 @@ pub fn fingerprint(file: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn imports() -> Vec<Value> {
-    let list: Vec<Value> = fs::read_to_string(imports_path()).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+fn imports() -> Result<Vec<Value>> {
+    let list: Vec<Value> = match fs::read_to_string(imports_path()) {
+        Ok(x) => serde_json::from_str(&x).with_context(|| format!("the record of used clips is damaged: {}", imports_path().display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(e.into()),
+    };
     // A deleted short gives its clips back.
-    list.into_iter().filter(|e| e["job"].as_str().is_some_and(|j| crate::pipeline::load_state(j).is_ok())).collect()
+    Ok(list.into_iter().filter(|e| e["job"].as_str().is_some_and(job_exists)).collect())
 }
 
-/// Records a clip as clip `n` of a short; refuses one that is already in another place.
-pub fn claim_clip(sha: &str, job: &str, n: usize) -> Result<()> {
-    let _l = lock();
-    let mut list = imports();
+fn taken(list: &[Value], sha: &str, job: &str, n: usize) -> Result<()> {
     if let Some(e) = list.iter().find(|e| e["sha"] == sha && !(e["job"] == job && e["n"] == n)) {
         bail!("that clip is already clip {} of {}", e["n"], if e["job"] == job { "this short" } else { "another short" });
     }
+    Ok(())
+}
+
+/// Refuses a clip that is already in another place.
+pub fn check_free(sha: &str, job: &str, n: usize) -> Result<()> {
+    taken(&imports()?, sha, job, n)
+}
+
+/// Records a clip as clip `n` of a short.
+pub fn claim_clip(sha: &str, job: &str, n: usize) -> Result<()> {
+    let _l = lock();
+    let mut list = imports()?;
+    if list.iter().any(|e| e["sha"] == sha && e["job"] == job && e["n"] == n) {
+        return Ok(());
+    }
+    taken(&list, sha, job, n)?;
     list.retain(|e| !(e["job"] == job && e["n"] == n));
     list.push(json!({"sha": sha, "job": job, "n": n}));
     write_atomic(&imports_path(), &serde_json::to_string(&list)?)
 }
 
 pub fn known() -> Vec<String> {
-    imports().iter().filter_map(|e| e["sha"].as_str().map(String::from)).collect()
+    imports().unwrap_or_default().iter().filter_map(|e| e["sha"].as_str().map(String::from)).collect()
 }
 
 // ---------- the Downloads folder of the computer you are sitting at ----------
 
 const MAX_BYTES: u64 = 400 << 20;
-/// Files a scan offered (name -> (size, modified, fingerprint)): only these can be read, as they were then.
-static OFFERED: Mutex<std::collections::BTreeMap<String, (u64, u64, String)>> = Mutex::new(std::collections::BTreeMap::new());
+type Files = std::collections::BTreeMap<String, (u64, u128, String)>;
+/// Files the last look offered (name -> (size, modified, fingerprint)): only these can be read, as they were then.
+static OFFERED: Mutex<Files> = Mutex::new(Files::new());
+/// The file being read: its name and bytes, checked against its fingerprint, so what is sent is what was offered.
+static READING: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
 
 fn downloads() -> Result<PathBuf> {
     let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("no home folder")?;
@@ -236,6 +273,7 @@ fn modified(m: &fs::Metadata) -> u64 {
 pub(crate) fn scan_in(dir: &Path, since: u64, now: u64) -> Result<Vec<Value>> {
     let mut out: Vec<(u64, Value)> = vec![];
     let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = Files::new();
     for e in fs::read_dir(dir)?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(meta) = fs::symlink_metadata(e.path()) else { continue };
@@ -245,22 +283,26 @@ pub(crate) fn scan_in(dir: &Path, since: u64, now: u64) -> Result<Vec<Value>> {
         if !video || !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES || t < since || t + 3 > now {
             continue;
         }
+        let exact = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         let sha = match offered.get(&name) {
-            Some((len, at, sha)) if *len == meta.len() && *at == t => sha.clone(),
+            Some((len, at, sha)) if *len == meta.len() && *at == exact => sha.clone(),
             _ => {
                 let mut head = [0u8; 12];
                 if fs::File::open(e.path()).and_then(|mut f| f.read_exact(&mut head)).is_err() || !crate::flow::is_video(&head) {
                     continue;
                 }
                 let Ok(sha) = fingerprint(&e.path()) else { continue };
-                offered.insert(name.clone(), (meta.len(), t, sha.clone()));
                 sha
             }
         };
         out.push((t, json!({"name": name, "size": meta.len(), "t": t, "sha": sha})));
+        seen.insert(name, (meta.len(), exact, sha));
     }
     out.sort_by_key(|x| x.0);
-    Ok(out.into_iter().map(|x| x.1).take(50).collect())
+    out.truncate(50);
+    seen.retain(|k, _| out.iter().any(|x| x.1["name"] == k.as_str()));
+    *offered = seen;
+    Ok(out.into_iter().map(|x| x.1).collect())
 }
 
 pub fn scan(since: u64, now: u64) -> Result<Vec<Value>> {
@@ -269,17 +311,26 @@ pub fn scan(since: u64, now: u64) -> Result<Vec<Value>> {
 
 /// One megabyte of a file a scan offered.
 pub(crate) fn read_in(dir: &Path, name: &str, offset: u64) -> Result<String> {
-    let (len, t, _) = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned().context("that file was not offered")?;
-    let path = dir.join(name);
-    let meta = fs::symlink_metadata(&path)?;
-    if !meta.is_file() || meta.len() != len || modified(&meta) != t {
-        bail!("that file changed; it will be offered again");
+    let mut reading = READING.lock().unwrap_or_else(|e| e.into_inner());
+    if offset == 0 || reading.as_ref().is_none_or(|r| r.0 != name) {
+        let (len, _, sha) = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned().context("that file was not offered")?;
+        let mut bytes = vec![];
+        fs::File::open(dir.join(name))?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        use sha2::Digest;
+        let now: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if bytes.len() as u64 != len || now != sha {
+            bail!("that file changed; it will be offered again");
+        }
+        *reading = Some((name.into(), bytes));
     }
-    let mut f = fs::File::open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![];
-    f.take(1 << 20).read_to_end(&mut buf)?;
-    Ok(B64.encode(buf))
+    let Some((_, bytes)) = reading.as_ref() else { bail!("that file was not offered") };
+    let from = (offset as usize).min(bytes.len());
+    let to = (from + (1 << 20)).min(bytes.len());
+    let piece = B64.encode(&bytes[from..to]);
+    if to == bytes.len() {
+        *reading = None;
+    }
+    Ok(piece)
 }
 
 pub fn read(name: &str, offset: u64) -> Result<String> {
@@ -296,15 +347,24 @@ mod tests {
         let now = 10 * 86400 + 3600;
         assert!(within(&v, 41, now, 0).is_err()); // over one batch
         assert!(within(&v, 40, now, 0).is_ok());
-        push(&mut v, now, "a", "reserved", 30, "m");
+        push(&mut v, now, "a", "reserved", 30, "m", "");
         assert!(within(&v, 30, now, 0).is_err()); // 30 set aside + 30 > 50 today
-        push(&mut v, now, "a", "spent", 10, "m");
+        push(&mut v, now, "a", "spent", 10, "m", "s1");
         let log = |v: &Value| v["log"].as_array().unwrap().clone();
         assert_eq!((open(&log(&v), "a"), committed(&log(&v), 0)), (20, 30)); // spending does not count twice
-        push(&mut v, now, "a", "released", 20, "");
+        push(&mut v, now, "b", "reserved", 5, "m", "");
+        free_gone(&mut v, now, &|j| j == "a"); // b was deleted
+        assert_eq!(open(v["log"].as_array().unwrap(), "b"), 0);
+        push(&mut v, now, "a", "released", 20, "", "");
         assert_eq!((open(&log(&v), "a"), committed(&log(&v), 0)), (0, 10));
         assert!(within(&v, 40, now, 0).is_ok());
         assert!(within(&v, 40, now + 86400, 0).is_ok()); // a new day
+        assert!(sound(&v));
+        for (k, bad) in [("log", json!(null)), ("log", json!([{"t": 1}])), ("limits", json!({})), ("verified", json!({"credits": -1, "t": 0}))] {
+            let mut d = v.clone();
+            d[k] = bad;
+            assert!(!sound(&d), "{k}"); // damaged: blocks, never "nothing spent"
+        }
         v["verified"] = json!({"credits": 25, "t": now + 10});
         assert!(within(&v, 30, now + 20, 0).is_err()); // your own balance is respected
     }
@@ -336,7 +396,7 @@ mod tests {
         for bad in ["notes.txt", "fake.mp4", "link.mp4", "../x.mp4", "/etc/passwd"] {
             assert!(read_in(&dir, bad, 0).is_err(), "{bad}");
         }
-        fs::write(dir.join("flow a.mp4"), mp4(9)[..1000].to_vec()).unwrap();
+        fs::write(dir.join("flow a.mp4"), mp4(9)).unwrap(); // the same size, other contents
         assert!(read_in(&dir, "flow a.mp4", 0).is_err()); // not the file that was offered
         assert!(scan_in(&dir, now + 100, now + 200).unwrap().is_empty()); // from before
         fs::remove_dir_all(&dir).unwrap();

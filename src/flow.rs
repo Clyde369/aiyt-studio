@@ -170,7 +170,7 @@ fn write_plan(s: &Settings, id: &str, topic: &str, clips: u32, formula: &str, lo
         bail!("the AI returned {} shots for {} clips; try again", shots.len(), lines.len());
     }
     let scenes: Vec<Value> = lines.iter().zip(&shots).map(|(l, shot)| json!({"line": l, "prompt": flow_prompt(&look, &voice, shot, l)})).collect();
-    script["flow"] = json!({"scenes": scenes, "look": look, "voice": voice, "sound": "flow"});
+    script["flow"] = json!({"scenes": scenes, "look": look, "voice": voice, "sound": "flow", "approved": false});
     fs::write(pipeline::job_dir(id)?.join("script.json"), serde_json::to_string_pretty(&script)?)?;
     let mut st = pipeline::load_state(id)?;
     st.status = "flow".into();
@@ -275,7 +275,7 @@ pub fn list() -> Vec<Value> {
             let dir = pipeline::job_dir(id).ok()?;
             let have: Vec<bool> = (1..=MAX_CLIPS).map(|n| dir.join(format!("clip_{n}.mp4")).exists()).collect();
             Some(json!({"id": id, "title": j["title"], "status": j["status"], "error": j["error"], "stage": j["stage"], "scenes": script["flow"]["scenes"], "issues": script["issues"], "have": have, "subs": script["flow"]["subs"] == true,
-                "model": script["flow"]["model"], "per_clip": script["flow"]["per_clip"], "approved": script["flow"]["approved"] != false, "approved_at": script["flow"]["approved_at"]}))
+                "model": script["flow"]["model"], "per_clip": script["flow"]["per_clip"], "approved": approved(&script), "approved_at": script["flow"]["approved_at"]}))
         })
         .collect()
 }
@@ -316,26 +316,55 @@ pub fn chunk(id: &str, n: usize, offset: u64, data: &str, last: bool, auto: bool
     if script["flow"]["subs"] == true {
         return receive(&part, &done, offset, &bytes, last);
     }
-    if script["flow"]["approved"] == false {
+    if !approved(&script) {
         bail!("approve the credits of this short first");
     }
-    // A Flow clip is checked before it takes its place: the one that was there stays until then.
+    let end = offset + bytes.len() as u64;
     let new = dir.join(format!("clip_{n}.new"));
+    // The last piece again (its answer got lost): it is already in place.
+    if last && !part.exists() && !new.exists() && ends_with(&done, end, &bytes) {
+        settle_clip(&script, id, &dir, n)?;
+        return Ok(end);
+    }
+    if offset == 0 {
+        let _ = fs::remove_file(&new); // left by a try that was cut off
+    }
+    // A Flow clip is checked before it takes its place: the one that was there stays until then.
     let r = receive(&part, &new, offset, &bytes, last)?;
     if last && new.exists() {
-        let took = check_clip(&dir, &format!("clip_{n}.new"), auto).and_then(|_| crate::factory::fingerprint(&new)).and_then(|sha| crate::factory::claim_clip(&sha, id, n));
-        if let Err(e) = took {
+        let ok = check_clip(&dir, &format!("clip_{n}.new"), auto).and_then(|_| crate::factory::fingerprint(&new)).and_then(|sha| crate::factory::check_free(&sha, id, n));
+        if let Err(e) = ok {
             let _ = fs::remove_file(&new);
             return Err(e);
         }
-        let first = !done.exists();
         fs::rename(&new, &done)?;
-        if first {
-            let (cost, model) = (script["flow"]["per_clip"].as_u64().unwrap_or(0), script["flow"]["model"].as_str().unwrap_or(""));
-            crate::factory::spend(id, cost, model, crate::youtube::now_secs())?;
-        }
+        settle_clip(&script, id, &dir, n)?;
     }
     Ok(r)
+}
+
+/// Your approval was given. (Shorts planned before approvals existed have no such field; new ones start at false.)
+fn approved(script: &Value) -> bool {
+    script["flow"]["subs"] == true || script["flow"]["approved"].is_null() || script["flow"]["approved"] == true
+}
+
+fn ends_with(file: &Path, len: u64, tail: &[u8]) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(file) else { return false };
+    let mut b = vec![];
+    f.metadata().is_ok_and(|m| m.len() == len) && f.seek(SeekFrom::End(-(tail.len() as i64))).is_ok() && f.read_to_end(&mut b).is_ok() && b == tail
+}
+
+/// Records clip `n` as used and its credits as spent. Doing it again changes nothing, so a crash in between is repaired by
+/// the next call (also made before the short is built).
+fn settle_clip(script: &Value, id: &str, dir: &Path, n: usize) -> Result<()> {
+    let file = dir.join(format!("clip_{n}.mp4"));
+    if script["flow"]["approved"] != true || !file.exists() {
+        return Ok(());
+    }
+    let sha = crate::factory::fingerprint(&file)?;
+    crate::factory::claim_clip(&sha, id, n)?;
+    crate::factory::spend(id, &sha, script["flow"]["per_clip"].as_u64().unwrap_or(0), script["flow"]["model"].as_str().unwrap_or(""), crate::youtube::now_secs())
 }
 
 /// A readable video of a Flow clip's length (and, when the app found it by itself, upright).
@@ -363,7 +392,7 @@ pub fn set_cost(id: &str, model: &str, per_clip: u64) -> Result<()> {
 pub fn approve(id: &str, tz_offset_min: i64) -> Result<()> {
     let _lock = clips_lock();
     let mut script = open_job(id)?;
-    if script["flow"]["approved"] != false {
+    if approved(&script) {
         bail!("already approved");
     }
     let clips = script["flow"]["scenes"].as_array().map_or(0, |a| a.len()) as u64;
@@ -417,8 +446,11 @@ pub fn ready(id: &str, clips: usize, sound: &str) -> Result<()> {
     if !(1..=MAX_CLIPS).contains(&clips) || (1..=clips).any(|n| !dir.join(format!("clip_{n}.mp4")).exists()) {
         bail!("add the Flow clips first");
     }
-    if script["flow"]["approved"] == false {
+    if !approved(&script) {
         bail!("approve the credits of this short first");
+    }
+    for n in 1..=clips {
+        settle_clip(&script, id, &dir, n)?;
     }
     if !["flow", "voice"].contains(&sound) || (sound == "voice" && script["flow"]["subs"] == true) {
         bail!("unknown sound choice");
@@ -967,8 +999,14 @@ fn factory_live() {
     }
     assert!(send(&found[0], n).unwrap_err().to_string().contains("already clip")); // never twice
     assert_eq!(factory::known().len(), n);
+    // The last answer got lost: sent again, nothing changes. A crash before the records were written: repaired.
+    let spent = || factory::credits(now(), 0).unwrap()["log"].as_array().unwrap().iter().filter(|e| e["kind"] == "spent").count();
+    send(&found[0], 1).unwrap();
+    assert_eq!(spent(), n);
+    fs::remove_file(root.join("cfg/flow_imports.json")).unwrap();
     println!("CREDITS {}", factory::credits(now(), 0).unwrap());
     ready(&id, n, "flow").unwrap();
+    assert_eq!((factory::known().len(), spent()), (n, n));
     pipeline::build_job(&s, &id, &log).unwrap();
     let dir = pipeline::job_dir(&id).unwrap();
     let made = script_of(&id).unwrap();
