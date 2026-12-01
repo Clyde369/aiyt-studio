@@ -17,7 +17,7 @@
       <button data-page="trends"><svg viewBox="0 0 24 24"><path d="M12 2c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-6 1-9z"/></svg>Trends</button>
       <button data-page="research"><svg viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>Niche research</button>
       <button data-page="clips"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>Clips</button>
-      <button data-page="flow"><svg viewBox="0 0 24 24"><path d="M3 8c3-4 6-4 9 0s6 4 9 0"/><path d="M3 16c3-4 6-4 9 0s6 4 9 0"/></svg>Flow</button>
+      <button data-page="flow"><svg viewBox="0 0 24 24"><path d="M3 8c3-4 6-4 9 0s6 4 9 0"/><path d="M3 16c3-4 6-4 9 0s6 4 9 0"/></svg>Video Factory</button>
       <button data-page="stories"><svg viewBox="0 0 24 24"><path d="M4 4h11a3 3 0 0 1 3 3v13H7a3 3 0 0 1-3-3z"/><path d="M18 7h2v13"/><path d="M8 9h6M8 13h6"/></svg>Stories</button>
       <button data-page="rebrand"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 14.4l-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z"/><path d="M5 21h14"/></svg>Channel setup</button>
       <button data-page="library"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Library</button>
@@ -90,16 +90,27 @@
     </section>
     <!-- GOOGLE FLOW -->
     <section class="page" id="page-flow">
-      <header><h1>Google Flow shorts</h1><p>The app writes the script and prompts for this channel. You make the clips in Flow with your Google AI plan, add them here, and the app does the rest.</p></header>
+      <header><h1>Video Factory</h1><p>Makes shorts for the selected channel from its best formula: script, pictures, voice, subtitles, title and tags.</p></header>
       <div class="card">
-        <label class="lbl" for="flTopic">Topic <span class="hint">leave empty and the AI picks one for this channel</span></label>
+        <div class="grid3">
+          <div><label class="lbl" for="vfProvider">Made with</label><select id="vfProvider"><option value="flow">Google Flow (your Google AI plan)</option><option value="local">This app's own pictures and voice</option><option value="api" disabled>Gemini API (paid) · off</option></select></div>
+          <div><label class="lbl" for="flClips">Length</label><select id="flClips"><option value="2">About 16 seconds</option><option value="3" selected>About 24 seconds</option><option value="4">About 32 seconds</option></select></div>
+          <div id="vfModelBox"><label class="lbl" for="vfModel">Flow model</label><select id="vfModel"></select></div>
+        </div>
+        <label class="lbl" for="flTopic">Topic <span class="hint">leave empty and the AI picks one for this channel (Flow)</span></label>
         <input id="flTopic" maxlength="300" placeholder="e.g. The fake proof of payment trick" />
         <div class="row wrap" style="margin-top:12px">
-          <select id="flClips" aria-label="Length"><option value="2">About 16 seconds</option><option value="3" selected>About 24 seconds</option><option value="4">About 32 seconds</option></select>
           <button class="primary" id="btnFlow">✨ Write script and prompts</button>
-          <button data-link="https://labs.google/flow">Open Google Flow ↗</button></div>
-        <p class="note">In Flow choose a vertical (9:16) video of 8 seconds and paste one prompt per clip. Flow lists Veo 3.1 Lite at 10 credits a clip. The app tells YouTube the short is AI-made when it goes up.</p>
+          <span class="small" id="vfCost" aria-live="polite"></span>
+          <button id="vfOpen" data-link="https://flow.google.com/">Open Google Flow ↗</button></div>
+        <p class="note" id="vfNote"></p>
       </div>
+      <details class="card" id="vfCredits"><summary><b>Flow credits</b> <span class="small muted" id="vfSum"></span></summary>
+        <p class="note" style="margin:8px 0">Google gives apps no way to read your balance, so these are this app's own counts. Enter what Flow shows to compare. Nothing is ever bought.</p>
+        <div class="row wrap"><label class="row">Balance in Flow now <input id="vfBal" type="number" min="0" class="w90" /></label><button id="vfBalSave">Save balance</button></div>
+        <div class="row wrap" style="margin-top:10px"><label class="row">Limit a short <input id="vfL-batch" type="number" min="0" class="w90" /></label><label class="row">a day <input id="vfL-daily" type="number" min="0" class="w90" /></label><label class="row">in 30 days <input id="vfL-monthly" type="number" min="0" class="w90" /></label><button id="vfLSave">Save limits</button><span class="hint">0 = no limit</span></div>
+        <div id="vfLog" class="small" style="margin-top:10px"></div></details>
+      <div class="card" id="vfImport"><div class="row between wrap"><label class="row"><input type="checkbox" id="vfAuto" /> <span><b>Bring in Flow clips from Downloads by itself</b> <span class="hint">vertical clips you download after approving</span></span></label><span class="small muted" id="vfImportSay" aria-live="polite"></span></div><div id="vfFound"></div></div>
       <div class="card row between wrap"><span>Already have the video? Upload it in the Library, with or without subtitles.</span><button id="btnToUpload">Upload videos…</button></div>
       <div id="flList"></div>
     </section>
@@ -384,6 +395,7 @@
           <div id="writerCards" class="writer-cards"></div>
           <label class="lbl">Model override <span class="hint">optional, e.g. haiku · sonnet · gpt-5 · llama3.2:3b. Empty: Claude uses sonnet</span></label>
           <input data-setting="writer_model" placeholder="Use the default model" />
+          <label class="lbl">Text is written by</label><select data-setting="cloud_text"><option value="true">Cloud AI only (recommended)</option><option value="false">May use a local model (Ollama)</option></select>
         </div>
 <div class="card">          <h3>Models per job</h3>          <p class="note" style="margin:0 0 6px">Pick which AI and model does each kind of work. Cheaper models (Claude haiku/sonnet, Gemini flash-lite, a small Ollama model) stretch your limits further.</p>          <div id="taskModels"></div>          <datalist id="modelList-claude"></datalist><datalist id="modelList-gemini"></datalist><datalist id="modelList-codex"></datalist><datalist id="modelList-opencode"></datalist><datalist id="modelList-ollama"></datalist>        </div>
         <div class="card">

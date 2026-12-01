@@ -339,7 +339,7 @@ async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool,
 async fn factory_status(tz_offset_min: i64) -> Res<Value> {
     blocking(move || {
         let now = youtube::now_secs();
-        Ok(json!({"models": factory::models(now), "credits": factory::credits(now, tz_offset_min.clamp(-840, 840))?, "known": factory::known()}))
+        Ok(json!({"models": factory::models(now), "credits": factory::credits(now, tz_offset_min.clamp(-840, 840))?, "known": factory::known(), "waiting": flow::waiting()}))
     })
     .await
 }

@@ -280,6 +280,22 @@ pub fn list() -> Vec<Value> {
         .collect()
 }
 
+/// Approved shorts of every channel that still need clips: with more than one, the app never guesses whose a clip is.
+pub fn waiting() -> Vec<Value> {
+    pipeline::list_jobs_all()
+        .into_iter()
+        .filter(|j| ["flow", "failed"].contains(&j["status"].as_str().unwrap_or("")) && j["video_id"] == "")
+        .filter_map(|j| {
+            let id = j["id"].as_str()?;
+            let script = script_of(id).ok().filter(|x| x["flow"]["approved"] == true)?;
+            let dir = pipeline::job_dir(id).ok()?;
+            let n = script["flow"]["scenes"].as_array()?.len();
+            let have: Vec<bool> = (1..=n).map(|k| dir.join(format!("clip_{k}.mp4")).exists()).collect();
+            have.contains(&false).then(|| json!({"id": id, "title": j["title"], "channel": j["channel_id"], "have": have, "scenes": script["flow"]["scenes"], "approved_at": script["flow"]["approved_at"]}))
+        })
+        .collect()
+}
+
 /// A real MP4/MOV or WebM file. FFmpeg goes by content, so a disguised playlist must never reach it.
 pub fn is_video(head: &[u8]) -> bool {
     head.get(4..8) == Some(b"ftyp") || head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])

@@ -3,7 +3,7 @@
    home network; the PC does the work. Otherwise everything runs in this app as usual. */
 const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
 const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
-const LOCAL_CMDS = new Set(['notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login']);
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 /** Signs in again (sessions last 12 hours and end when the PC app restarts); the code itself never crosses the network. */
 async function remoteSignIn() {
@@ -278,7 +278,10 @@ function show(page) {
     loadFormula();
   }
   if (page === 'stories') loadStories();
-  if (page === 'flow') loadFlow();
+  if (page === 'flow') {
+    loadFlow();
+    loadFactory();
+  }
   if (page === 'news') openNews();
   if (page === 'director') loadDirector();
 }
@@ -2021,6 +2024,7 @@ listen('auto-changed', () => loadAuto());
 /* ---------- Google Flow shorts ---------- */
 let flowJobs = [], flowHtml = '';
 const flowNames = new Map(); // short id -> file names you picked, one per clip
+let vf = { models: [], credits: null, known: [], waiting: [] };
 const flowPrefs = new Map(); // short id -> {sound, post}: your choices survive a redraw
 const upNames = new Map(); // short id -> the video's file name
 const flowBusy = new Map(); // short id -> what its card says while clips are sent or the short is made
@@ -2028,22 +2032,24 @@ function renderFlow() {
   const html = flowJobs.length ? flowJobs.map((j) => {
     const names = flowNames.get(j.id) || [], pref = flowPrefs.get(j.id) || { sound: 'flow', post: !j.subs };
     const making = flowBusy.has(j.id) || ['generating', 'queued'].includes(j.status), n = arr(j.scenes).length, have = arr(j.have);
-    const badge = making ? flowBusy.get(j.id) || j.stage || 'making…' : j.status === 'failed' ? 'failed' : j.subs ? `your video · ${n} file${n > 1 ? 's' : ''}` : `needs ${n} clip${n > 1 ? 's' : ''} · about ${n * 10} credits`;
+    const badge = making ? flowBusy.get(j.id) || j.stage || 'making…' : j.status === 'failed' ? 'failed' : j.subs ? `your video · ${n} file${n > 1 ? 's' : ''}` : j.approved === false ? 'needs your approval' : `needs ${n} clip${n > 1 ? 's' : ''}`;
     return `<div class="card" data-flow="${esc(j.id)}">
       <div class="row between"><h3 style="margin:0">${esc(j.title)}</h3><span class="badge ${j.status === 'failed' ? 'failed' : 'flow'}">${esc(badge)}</span></div>
       ${j.status === 'failed' ? `<p class="note err">${esc(j.error)}</p>` : ''}
       ${arr(j.issues).length ? `<details class="card-issues"><summary><span class="badge mid">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
-      <div class="row wrap" style="margin:8px 0"><button data-fadd="0" ${making ? 'disabled' : ''}>${n > 1 ? `Add all ${n} ${j.subs ? 'videos' : 'clips'}…` : 'Add the video…'}</button>
+      ${j.approved === false ? `<div class="row wrap vf-approve"><span><b>${n * (j.per_clip || 0)} credits</b> estimated (${n} × ${j.per_clip || 0}, ${esc(modelName(j.model))}). Read the lines below, then approve. Nothing is spent by approving: you press Generate in Flow.</span><button class="primary" data-fapprove>Approve ${n * (j.per_clip || 0)} credits</button></div>`
+        : j.subs ? '' : '<div class="row wrap" style="margin:8px 0"><button data-fcopyall title="One message for the Flow Agent: it makes every clip">Copy all for the Flow Agent</button></div>'}
+      <div class="row wrap" style="margin:8px 0"><button data-fadd="0" ${making || j.approved === false ? 'disabled' : ''}>${n > 1 ? `Add all ${n} ${j.subs ? 'videos' : 'clips'}…` : 'Add the video…'}</button>
         <span class="small muted">${have.slice(0, n).filter(Boolean).length} of ${n} on your PC${n > 1 && !j.subs ? ' · any order: the app sorts them by what is said' : ''}</span></div>
       ${arr(j.scenes).map((c, i) => `<div class="fl-scene"><div class="row between wrap"><b>${j.subs ? 'Video' : 'Clip'} ${i + 1} of ${n}</b><div class="row wrap">
-          ${c.prompt ? `<button class="ghost small" data-fcopy="${i}">Copy prompt</button>` : ''}
+          ${c.prompt && j.approved !== false ? `<button class="ghost small" data-fcopy="${i}">Copy prompt</button>` : ''}
           <span class="small muted">${have[i] ? `✔ ${esc(names[i] || 'added')}` : 'not added yet'}</span>
-          <button class="ghost small" data-fadd="${i}" data-fone ${making ? 'disabled' : ''}>${have[i] ? 'Replace…' : 'Add…'}</button></div></div>
+          <button class="ghost small" data-fadd="${i}" data-fone ${making || j.approved === false ? 'disabled' : ''}>${have[i] ? 'Replace…' : 'Add…'}</button></div></div>
         ${c.line ? `<div class="small">“${esc(c.line)}”</div><pre>${esc(c.prompt)}</pre>` : ''}</div>`).join('')}
       <div class="row wrap" style="margin-top:12px">
         ${j.subs ? '' : `<select data-fsound aria-label="Voice"><option value="flow" ${pref.sound === 'flow' ? 'selected' : ''}>Voice from the Flow clips</option><option value="voice" ${pref.sound === 'voice' ? 'selected' : ''}>The app's voice over the clips</option></select>`}
         <label class="row"><input type="checkbox" data-fpost ${pref.post ? 'checked' : ''} /> <span>Schedule it on YouTube when ready</span></label>
-        <button class="primary" data-fmake ${making ? 'disabled' : ''}>${j.subs ? 'Add to Library' : 'Make the short'}</button>
+        <button class="primary" data-fmake ${making || j.approved === false ? 'disabled' : ''}>${j.subs ? 'Add to Library' : 'Make the short'}</button>
         <button class="danger" data-fdel>${isArmed(j.id) ? 'Sure?' : 'Delete'}</button></div></div>`;
   }).join('') : '<div class="card muted">No Flow shorts waiting on this channel. Write one above.</div>';
   if (html !== flowHtml) $('#flList').innerHTML = flowHtml = html; // untouched when nothing changed, so an open menu stays open
@@ -2059,12 +2065,12 @@ function flowSay(id, text) {
   renderFlow();
   $('#subsSay').textContent = [...flowBusy].map(([k, v]) => `${upNames.get(k) || 'Short'}: ${v}`).join(' · ');
 }
-listen('jobs-changed', () => $('#page-flow').classList.contains('active') && loadFlow());
-$('#btnFlow').onclick = () => task('Flow: writing a script and prompts…', async () => {
-  await call('flow_plan', { topic: $('#flTopic').value.trim(), clips: +$('#flClips').value });
+listen('jobs-changed', () => $('#page-flow').classList.contains('active') && (loadFlow(), loadFactory()));
+$('#btnFlow').onclick = () => $('#vfProvider').value === 'local' ? makeLocal() : task('Flow: writing a script and prompts…', async () => {
+  await call('flow_plan', { topic: $('#flTopic').value.trim(), clips: +$('#flClips').value, model: $('#vfModel').value });
   $('#flTopic').value = '';
   await loadFlow();
-  toast('Prompts ready: copy them into Flow');
+  toast('Script and prompts ready: approve the credits below');
 });
 /** One file window for the whole page: the list may be redrawn while it is open and nothing you pick is lost. */
 let flowPicked = null;
@@ -2083,7 +2089,7 @@ $('#flPick').onchange = (e) => {
 const gone = new Set(); // shorts you deleted here: what is still running for them stops quietly
 const sending = new Map(); // short id -> the piece on its way
 /** One piece. No answer within a minute: it is tried again (the PC knows when it already has it). */
-async function sendPiece(id, args) {
+async function sendPiece(id, args, quiet) {
   for (let attempt = 0; ; attempt++) {
     if (gone.has(id)) throw 'deleted';
     const ctl = new AbortController(), slow = setTimeout(() => ctl.abort(), 60000);
@@ -2093,7 +2099,7 @@ async function sendPiece(id, args) {
     } catch (e) {
       if (gone.has(id)) throw 'deleted';
       if (attempt < 3 && String(e).startsWith("Can't reach the PC")) continue;
-      toast(String(e), true);
+      if (!quiet) toast(String(e), true);
       throw e;
     } finally {
       clearTimeout(slow);
@@ -2155,6 +2161,17 @@ $('#flList').addEventListener('click', async (e) => {
   const j = card && flowJobs.find((x) => x.id === card.dataset.flow);
   if (!j) return;
   const n = arr(j.scenes).length;
+  const ok = e.target.closest('[data-fapprove]');
+  if (ok) {
+    ok.disabled = true;
+    await call('flow_approve', { id: j.id, tzOffsetMin: new Date().getTimezoneOffset() }).then(() => toast('Approved: copy the prompts into Flow')).catch(() => (ok.disabled = false));
+    loadFlow();
+    return loadFactory();
+  }
+  if (e.target.closest('[data-fcopyall]')) {
+    const text = `Make ${n} separate vertical (9:16) videos of 8 seconds with ${modelName(j.model)}. One video for each prompt below, exactly as written, one variation each. Show me the credits and ask before you generate.\n\n` + arr(j.scenes).map((c, i) => `VIDEO ${i + 1}:\n${c.prompt}`).join('\n\n');
+    return navigator.clipboard.writeText(text).then(() => toast('Copied: paste it to the Flow Agent'));
+  }
   const copy = e.target.closest('[data-fcopy]');
   if (copy) return navigator.clipboard.writeText(arr(j.scenes)[+copy.dataset.fcopy].prompt).then(() => toast(`Prompt ${+copy.dataset.fcopy + 1} copied`));
   const add = e.target.closest('[data-fadd]');
@@ -2175,6 +2192,133 @@ $('#flList').addEventListener('click', async (e) => {
   const sound = card.querySelector('[data-fsound]')?.value || 'flow', post = card.querySelector('[data-fpost]').checked;
   withFlow(j.id, j.subs ? 'Making your short…' : 'Making a Flow short…', () => makeFlow(j.id, n, sound, post));
 });
+
+/* ---------- Video Factory: models, credits, clips from Downloads ---------- */
+const modelName = (id) => (vf.models.find((m) => m.id === id) || {}).name || id || 'the model you chose';
+function renderFactory() {
+  const c = vf.credits, flow = $('#vfProvider').value === 'flow', m = vf.models.find((x) => x.id === $('#vfModel').value), n = +$('#flClips').value;
+  $('#vfModelBox').classList.toggle('hidden', !flow);
+  $('#vfOpen').classList.toggle('hidden', !flow);
+  $('#vfCredits').classList.toggle('hidden', !flow || !c);
+  $('#vfImport').classList.toggle('hidden', !flow);
+  $('#btnFlow').textContent = flow ? '✨ Write script and prompts' : '✨ Make the short';
+  $('#vfCost').textContent = flow ? (m ? `up to about ${n * m.per_clip_8s} credits (estimate)` : '') : 'no Flow credits';
+  $('#vfNote').textContent = !flow ? 'Made completely by the app and left in the Library for you.' : !vf.models.length ? 'The computer that runs your channels needs the new version first.'
+    : `${m && m.use ? `${m.name}: ${m.use}. ` : ''}Writing costs no credits. You approve each short, then press Generate in Flow (vertical, 8 seconds). Google permits no app to do that part for you.`;
+  if (!c) return;
+  const v = c.verified, l = c.limits;
+  $('#vfSum').textContent = `${num(c.today)}${l.daily ? ` of ${num(l.daily)}` : ''} today · ${num(c.month)}${l.monthly ? ` of ${num(l.monthly)}` : ''} in 30 days (counted by this app) · ${v ? `you read ${v.credits} ${ago(v.t)}, about ${v.estimated_now} left (estimate)` : 'balance in Flow not entered'}`;
+  for (const k of ['batch', 'daily', 'monthly']) if (document.activeElement !== $(`#vfL-${k}`)) $(`#vfL-${k}`).value = l[k];
+  $('#vfLog').innerHTML = arr(c.log).slice(0, 12).map((e) => `<div class="row between"><span>${esc({ reserved: 'set aside', spent: 'used', released: 'given back' }[e.kind] || e.kind)} <b>${esc(e.credits)}</b> <span class="muted">${esc(e.job)}</span></span><span class="muted">${ago(e.t)}</span></div>`).join('') || '<span class="muted">No credits counted yet.</span>';
+}
+async function loadFactory() {
+  const r = await call('factory_status', { tzOffsetMin: new Date().getTimezoneOffset() }, { quiet: true }).catch(() => null);
+  if (r) {
+    vf = { models: arr(r.models), credits: r.credits, known: arr(r.known), waiting: arr(r.waiting) };
+    const was = $('#vfModel').value;
+    $('#vfModel').innerHTML = vf.models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} · ${esc(m.per_clip_8s)} a clip</option>`).join('');
+    if (vf.models.some((m) => m.id === was)) $('#vfModel').value = was;
+  }
+  $('#btnFlow').disabled = $('#vfProvider').value === 'flow' && !vf.models.length;
+  renderFactory();
+}
+['#vfProvider', '#vfModel', '#flClips'].forEach((k) => ($(k).onchange = () => {
+  $('#btnFlow').disabled = $('#vfProvider').value === 'flow' && !vf.models.length;
+  renderFactory();
+}));
+function makeLocal() {
+  const topic = $('#flTopic').value.trim();
+  if (!topic) return toast('Type a topic first', true);
+  return task('Making a short…', async () => {
+    await call('generate', { topics: [topic], tags: [] });
+    $('#flTopic').value = '';
+    toast('Ready in the Library');
+  });
+}
+$('#vfBalSave').onclick = async () => {
+  if ($('#vfBal').value === '') return;
+  await call('factory_balance', { credits: Math.max(0, Math.round(+$('#vfBal').value)) });
+  $('#vfBal').value = '';
+  loadFactory();
+};
+$('#vfLSave').onclick = async () => {
+  const n = (k) => Math.max(0, Math.round(+$(`#vfL-${k}`).value || 0));
+  await call('factory_limits', { daily: n('daily'), monthly: n('monthly'), batch: n('batch') });
+  toast('Limits saved');
+  loadFactory();
+};
+// Clips you download from Flow. One short waiting: they go in by themselves, oldest first (the app sorts them by what is
+// said when it makes the short). Several waiting: you say which short each belongs to.
+let found = [], importing = false;
+const ignored = new Set();
+$('#vfAuto').checked = localStorage.getItem('aiyt-vf-auto') === '1';
+$('#vfAuto').onchange = (e) => {
+  localStorage.setItem('aiyt-vf-auto', e.target.checked ? '1' : '0');
+  lookForClips();
+};
+const waiting = () => vf.waiting.filter((j) => !flowBusy.has(j.id) && !gone.has(j.id)); // every channel's
+async function importClip(f, j) {
+  const slot = arr(j.have).slice(0, arr(j.scenes).length).findIndex((x) => !x) + 1;
+  if (!slot || flowBusy.has(j.id)) return false;
+  flowSay(j.id, `bringing in clip ${slot}…`);
+  try {
+    for (let at = 0; at < f.size; at += 1 << 20) {
+      const data = await tauriInvoke('downloads_read', { name: f.name, offset: at });
+      await sendPiece(j.id, { id: j.id, n: slot, offset: at, data, last: at + (1 << 20) >= f.size, auto: true }, true);
+    }
+    const names = flowNames.get(j.id) || [];
+    names[slot - 1] = f.name;
+    flowNames.set(j.id, names);
+    vf.known.push(f.sha);
+    toast(`“${f.name}” is clip ${slot} of “${j.title}”`);
+    return true;
+  } catch (e) {
+    if (e !== 'deleted') toast(`“${f.name}” was not used: ${e}`, true);
+    return false;
+  } finally {
+    ignored.add(f.sha); // never tried again by itself
+    flowSay(j.id, '');
+    await loadFlow();
+    await loadFactory();
+  }
+}
+function renderFound() {
+  const w = waiting();
+  $('#vfImportSay').textContent = !$('#vfAuto').checked ? 'off' : !w.length ? 'no approved short is waiting for clips' : `watching Downloads for ${w.length === 1 ? `“${w[0].title}”` : `${w.length} shorts`}`;
+  const html = w.length < 2 ? '' : found.map((f, i) => `<div class="row between wrap fl-scene"><span class="small">${esc(f.name)}</span><div class="row wrap">${w.map((j) => `<button class="small" data-vfput="${i}" data-vfjob="${esc(j.id)}">${esc(j.title)}</button>`).join('')}<button class="ghost small" data-vfskip="${i}" aria-label="Ignore ${esc(f.name)}">✕</button></div></div>`).join('');
+  if ($('#vfFound').innerHTML !== html) $('#vfFound').innerHTML = html;
+}
+async function lookForClips() {
+  if (!importing && $('#vfAuto').checked) await loadFactory();
+  const w = waiting();
+  if (importing || !$('#vfAuto').checked || !w.length) return renderFound();
+  importing = true;
+  try {
+    const since = Math.min(...w.map((j) => j.approved_at)) - 60; // two computers' clocks may differ a little
+    found = arr(await tauriInvoke('downloads_scan', { since })).filter((f) => !vf.known.includes(f.sha) && !ignored.has(f.sha));
+    if (w.length === 1 && found.length) {
+      if (await importClip(found[0], w[0])) found = found.slice(1);
+      const left = waiting().some((j) => j.id === w[0].id);
+      if (!left) toast(`All clips are in: press “Make the short” on “${w[0].title}”`);
+    }
+    renderFound();
+  } catch (e) {
+    $('#vfImportSay').textContent = `Downloads could not be read: ${e}`;
+  } finally {
+    importing = false;
+  }
+}
+$('#vfFound').onclick = async (e) => {
+  const put = e.target.closest('[data-vfput]'), skip = e.target.closest('[data-vfskip]');
+  const f = found[+(put || skip)?.dataset[put ? 'vfput' : 'vfskip']];
+  if (!f) return;
+  found = found.filter((x) => x !== f);
+  if (skip) ignored.add(f.sha);
+  else await importClip(f, waiting().find((j) => j.id === put.dataset.vfjob) || {});
+  renderFound();
+};
+setInterval(() => ($('#vfAuto').checked || $('#page-flow').classList.contains('active')) && lookForClips(), 5000);
+loadFactory().then(loadFlow);
 
 /* your own finished videos (Library page): choosing them starts everything */
 $('#btnToUpload').onclick = () => show('library');
