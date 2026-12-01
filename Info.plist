@@ -8,6 +8,8 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>AIYT Studio brings the Google Flow clips you download into the short they were made for.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>AIYT Studio connects to the PC on your home network that runs your channels, so this Mac can show and control it.</string>
 </dict>

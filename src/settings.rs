@@ -65,6 +65,8 @@ pub struct Settings {
     /// AI images (channel art, AI-visual shorts): flux (local, free) | gemini (paid key).
     pub image_model: String,
     pub ollama_host: String,
+    /// All text (scripts, titles, research, replies) is written by a cloud AI you already have, never by a local model.
+    pub cloud_text: bool,
     pub twitch_client_id: String,
     pub twitch_client_secret: String,
     /// Per-job AI choice: "script" | "research" | "clips" | "replies" -> writer + model. Missing = the default writer.
@@ -172,6 +174,7 @@ impl Default for Settings {
             gemini_image_model: "gemini-3.1-flash-image".into(),
             image_model: "flux".into(),
             ollama_host: "http://localhost:11434".into(),
+            cloud_text: true,
             twitch_client_id: String::new(),
             twitch_client_secret: String::new(),
             task_models: Default::default(),
@@ -356,10 +359,25 @@ pub struct TaskModel {
 impl Settings {
     /// (writer, model) for a job type, falling back to the default writer and model.
     pub fn pick(&self, task: &str) -> (String, String) {
-        match self.task_models.get(task) {
+        let chosen = match self.task_models.get(task) {
             Some(t) if !t.writer.is_empty() => (t.writer.clone(), t.model.trim().to_string()),
             _ => (self.writer.clone(), self.writer_model.trim().to_string()),
+        };
+        if chosen.0 != "ollama" || !self.cloud_text {
+            return chosen;
         }
+        let main = (self.writer.clone(), self.writer_model.trim().to_string());
+        self.cloud(main, &crate::on_path).unwrap_or(chosen)
+    }
+
+    /// The cloud AI used instead of a local one: your main AI when it is one, else the first you have (subscriptions, then
+    /// the Gemini key). None = there is none on this computer, so the local one stays.
+    fn cloud(&self, main: (String, String), has: &dyn Fn(&str) -> bool) -> Option<(String, String)> {
+        if main.0 != "ollama" && !main.0.is_empty() {
+            return Some(main);
+        }
+        let first = ["codex", "claude"].into_iter().find(|t| has(t)).or((!self.gemini_key.trim().is_empty()).then_some("gemini")).or(has("opencode").then_some("opencode"))?;
+        Some((first.into(), String::new()))
     }
 
     /// Every writer some job type currently uses.
@@ -389,6 +407,25 @@ impl Default for AutoPlan {
     fn default() -> Self {
         Self { enabled: false, per_day: 3, days: 7, start_day: 0, times: vec!["12:00".into(), "16:00".into(), "19:00".into()], make_at: "08:00".into(), tz_offset_min: 0 }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn text_is_written_in_the_cloud() {
+    let mut s = Settings { writer: "ollama".into(), writer_model: "llama3".into(), ..Default::default() };
+    let main = || ("ollama".to_string(), "llama3".to_string());
+    assert_eq!(s.cloud(main(), &|t| t == "claude"), Some(("claude".into(), "".into()))); // never the local model's name
+    assert_eq!(s.cloud(main(), &|_| true).unwrap().0, "codex");
+    assert_eq!(s.cloud(main(), &|_| false), None);
+    s.gemini_key = "k".into();
+    assert_eq!(s.cloud(main(), &|_| false).unwrap().0, "gemini");
+    // One job on a local model: your main AI does it.
+    s.writer = "claude".into();
+    s.writer_model = "opus".into();
+    s.task_models.insert("replies".into(), TaskModel { writer: "ollama".into(), model: "x".into() });
+    assert_eq!((s.pick("replies"), s.pick("script")), (("claude".into(), "opus".into()), ("claude".into(), "opus".into())));
+    s.cloud_text = false;
+    assert_eq!(s.pick("replies").0, "ollama");
 }
 
 #[cfg(test)]

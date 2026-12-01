@@ -274,27 +274,93 @@ pub fn list() -> Vec<Value> {
             let script = script_of(id).ok().filter(|x| x["flow"].is_object())?;
             let dir = pipeline::job_dir(id).ok()?;
             let have: Vec<bool> = (1..=MAX_CLIPS).map(|n| dir.join(format!("clip_{n}.mp4")).exists()).collect();
-            Some(json!({"id": id, "title": j["title"], "status": j["status"], "error": j["error"], "stage": j["stage"], "scenes": script["flow"]["scenes"], "issues": script["issues"], "have": have, "subs": script["flow"]["subs"] == true}))
+            Some(json!({"id": id, "title": j["title"], "status": j["status"], "error": j["error"], "stage": j["stage"], "scenes": script["flow"]["scenes"], "issues": script["issues"], "have": have, "subs": script["flow"]["subs"] == true,
+                "model": script["flow"]["model"], "per_clip": script["flow"]["per_clip"], "approved": script["flow"]["approved"] != false, "approved_at": script["flow"]["approved_at"]}))
         })
         .collect()
 }
 
 /// A real MP4/MOV or WebM file. FFmpeg goes by content, so a disguised playlist must never reach it.
-fn is_video(head: &[u8]) -> bool {
+pub fn is_video(head: &[u8]) -> bool {
     head.get(4..8) == Some(b"ftyp") || head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
 }
 
 /// Receives clip `n` in pieces (so it works from the Mac screen too). `offset` must continue where the last piece
 /// ended; `last` puts the finished file in place, so a broken upload is never used.
-pub fn chunk(id: &str, n: usize, offset: u64, data: &str, last: bool) -> Result<u64> {
+/// `auto`: the app found the clip itself (Downloads), so it must look like a vertical Flow clip.
+pub fn chunk(id: &str, n: usize, offset: u64, data: &str, last: bool, auto: bool) -> Result<u64> {
     if !(1..=MAX_CLIPS).contains(&n) {
         bail!("up to {MAX_CLIPS} clips");
     }
     let bytes = B64.decode(data).context("the clip arrived damaged; add it again")?;
     let _lock = clips_lock();
-    open_job(id)?;
+    let script = open_job(id)?;
     let dir = pipeline::job_dir(id)?;
-    receive(&dir.join(format!("clip_{n}.part")), &dir.join(format!("clip_{n}.mp4")), offset, &bytes, last)
+    let (part, done) = (dir.join(format!("clip_{n}.part")), dir.join(format!("clip_{n}.mp4")));
+    if script["flow"]["subs"] == true {
+        return receive(&part, &done, offset, &bytes, last);
+    }
+    if script["flow"]["approved"] == false {
+        bail!("approve the credits of this short first");
+    }
+    // A Flow clip is checked before it takes its place: the one that was there stays until then.
+    let new = dir.join(format!("clip_{n}.new"));
+    let r = receive(&part, &new, offset, &bytes, last)?;
+    if last && new.exists() {
+        let took = check_clip(&dir, &format!("clip_{n}.new"), auto).and_then(|_| crate::factory::fingerprint(&new)).and_then(|sha| crate::factory::claim_clip(&sha, id, n));
+        if let Err(e) = took {
+            let _ = fs::remove_file(&new);
+            return Err(e);
+        }
+        let first = !done.exists();
+        fs::rename(&new, &done)?;
+        if first {
+            let (cost, model) = (script["flow"]["per_clip"].as_u64().unwrap_or(0), script["flow"]["model"].as_str().unwrap_or(""));
+            crate::factory::spend(id, cost, model, crate::youtube::now_secs())?;
+        }
+    }
+    Ok(r)
+}
+
+/// A readable video of a Flow clip's length (and, when the app found it by itself, upright).
+fn check_clip(dir: &Path, file: &str, auto: bool) -> Result<()> {
+    let out = run(command("ffprobe").current_dir(dir).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", file]), "ffprobe").context("that video could not be read")?;
+    let v: Value = serde_json::from_slice(&out)?;
+    let (w, h) = (v["streams"][0]["width"].as_u64().unwrap_or(0), v["streams"][0]["height"].as_u64().unwrap_or(0));
+    let secs: f64 = v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
+    if w == 0 || h == 0 || !(1.0..=60.0).contains(&secs) {
+        bail!("that is not a clip of 1 to 60 seconds");
+    }
+    if auto && (h <= w || secs > 16.0) {
+        bail!("that does not look like a vertical Flow clip ({w}×{h}, {secs:.0} s)");
+    }
+    Ok(())
+}
+
+/// Sets the model and what its clips will cost on a planned short; nothing may be generated before you approve it.
+pub fn set_cost(id: &str, model: &str, per_clip: u64) -> Result<()> {
+    let mut script = open_job(id)?;
+    (script["flow"]["model"], script["flow"]["per_clip"], script["flow"]["approved"]) = (model.into(), per_clip.into(), false.into());
+    Ok(fs::write(pipeline::job_dir(id)?.join("script.json"), serde_json::to_string_pretty(&script)?)?)
+}
+
+pub fn approve(id: &str, tz_offset_min: i64) -> Result<()> {
+    let _lock = clips_lock();
+    let mut script = open_job(id)?;
+    if script["flow"]["approved"] != false {
+        bail!("already approved");
+    }
+    let clips = script["flow"]["scenes"].as_array().map_or(0, |a| a.len()) as u64;
+    let model = script["flow"]["model"].as_str().unwrap_or("").to_string();
+    let now = crate::youtube::now_secs();
+    let each = crate::factory::estimate(&model, 1, now)?; // today's price, not the day it was written
+    crate::factory::reserve(id, each * clips, &model, now, tz_offset_min)?;
+    (script["flow"]["approved"], script["flow"]["approved_at"], script["flow"]["per_clip"]) = (true.into(), now.into(), each.into());
+    let r = fs::write(pipeline::job_dir(id)?.join("script.json"), serde_json::to_string_pretty(&script)?);
+    if r.is_err() {
+        crate::factory::release(id, now)?;
+    }
+    Ok(r?)
 }
 
 fn receive(part: &Path, done: &Path, offset: u64, bytes: &[u8], last: bool) -> Result<u64> {
@@ -334,6 +400,9 @@ pub fn ready(id: &str, clips: usize, sound: &str) -> Result<()> {
     let dir = pipeline::job_dir(id)?;
     if !(1..=MAX_CLIPS).contains(&clips) || (1..=clips).any(|n| !dir.join(format!("clip_{n}.mp4")).exists()) {
         bail!("add the Flow clips first");
+    }
+    if script["flow"]["approved"] == false {
+        bail!("approve the credits of this short first");
     }
     if !["flow", "voice"].contains(&sound) || (sound == "voice" && script["flow"]["subs"] == true) {
         bail!("unknown sound choice");
@@ -702,12 +771,12 @@ fn flow_live() {
         media::ffmpeg(&dir, &["-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate={rate}:duration=8"), "-ss", from, "-t", "8", "-i", &say, "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &format!("src_{n}.mp4")]).unwrap();
         let bytes = fs::read(dir.join(format!("src_{n}.mp4"))).unwrap();
         for (k, piece) in bytes.chunks(1 << 20).enumerate() {
-            chunk(&id, n, (k << 20) as u64, &B64.encode(piece), (k + 1) << 20 >= bytes.len()).unwrap();
+            chunk(&id, n, (k << 20) as u64, &B64.encode(piece), (k + 1) << 20 >= bytes.len(), false).unwrap();
         }
     }
     assert!(ready(&id, 3, "flow").is_err()); // clip 3 is missing
     ready(&id, 2, "flow").unwrap();
-    assert!(chunk(&id, 1, 0, &B64.encode(b"\0\0\0\x18ftypmp42"), true).is_err()); // being made: no clip may change
+    assert!(chunk(&id, 1, 0, &B64.encode(b"\0\0\0\x18ftypmp42"), true, false).is_err()); // being made: no clip may change
     pipeline::build_job(&s, &id, &log).unwrap();
     let made = script_of(&id).unwrap();
     println!("HEARD {} OK {} ISSUES {}", made["flow"]["heard"], heard_ok(&id), made["issues"]);
@@ -745,7 +814,7 @@ fn subs_live() {
     let send = |id: &str, n: usize, file: &Path| {
         let bytes = fs::read(file).unwrap();
         for (k, piece) in bytes.chunks(1 << 20).enumerate() {
-            chunk(id, n, (k << 20) as u64, &B64.encode(piece), (k + 1) << 20 >= bytes.len()).unwrap();
+            chunk(id, n, (k << 20) as u64, &B64.encode(piece), (k + 1) << 20 >= bytes.len(), false).unwrap();
         }
     };
     let show = |id: &str| {
@@ -808,7 +877,7 @@ fn own_live() {
     let send = |id: &str, n: usize, file: &Path| {
         let bytes = fs::read(file).unwrap();
         for (k, piece) in bytes.chunks(1 << 20).enumerate() {
-            chunk(id, n, (k << 20) as u64, &B64.encode(piece), (k + 1) << 20 >= bytes.len()).unwrap();
+            chunk(id, n, (k << 20) as u64, &B64.encode(piece), (k + 1) << 20 >= bytes.len(), false).unwrap();
         }
     };
     for (name, files, about) in [("Rain.mp4", vec!["mute.mp4"], "Rain on a tin roof at night, no talking"), ("Mixed.mp4", vec!["mute.mp4", "clip_2.mp4"], ""), ("Nothing.mp4", vec!["mute.mp4"], "")] {

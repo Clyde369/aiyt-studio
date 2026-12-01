@@ -3,6 +3,7 @@
 mod active;
 mod auto;
 mod director;
+mod factory;
 mod flow;
 mod formula;
 mod growth;
@@ -292,12 +293,13 @@ async fn generate(app: AppHandle, topics: Vec<String>, tags: Vec<String>) -> Res
 
 /// Script and Flow prompts for this channel. An empty topic: the AI picks one that fits the channel.
 #[tauri::command]
-async fn flow_plan(app: AppHandle, topic: String, clips: u32) -> Res<String> {
+async fn flow_plan(app: AppHandle, topic: String, clips: u32, model: String) -> Res<String> {
     fresh();
     let channel = settings::active_channel();
     blocking(move || {
         let _pin = settings::pin_channel(&channel); // stays on this channel if you switch while it writes
         let (s, log) = (Settings::load(), logger(app.clone()));
+        let per_clip = factory::estimate(&model, 1, youtube::now_secs())?;
         let mut topic = topic.trim().chars().take(300).collect::<String>();
         if topic.is_empty() {
             log("Flow: picking an idea for this channel…");
@@ -310,6 +312,7 @@ async fn flow_plan(app: AppHandle, topic: String, clips: u32) -> Res<String> {
             anyhow::bail!("that topic is already on this channel");
         }
         let id = flow::plan(&s, &topic, clips, &formula::channel_text(), &log)?;
+        flow::set_cost(&id, &model, per_clip)?;
         let _ = app.emit("jobs-changed", ());
         Ok(id)
     })
@@ -327,8 +330,51 @@ async fn flow_list() -> Res<Vec<Value>> {
 }
 
 #[tauri::command]
-async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool) -> Res<u64> {
-    blocking(move || flow::chunk(&id, n, offset, &data, last)).await
+async fn flow_chunk(id: String, n: usize, offset: u64, data: String, last: bool, auto: Option<bool>) -> Res<u64> {
+    blocking(move || flow::chunk(&id, n, offset, &data, last, auto.unwrap_or(false))).await
+}
+
+/// Models, credits and the clips already used, for the Video Factory page.
+#[tauri::command]
+async fn factory_status(tz_offset_min: i64) -> Res<Value> {
+    blocking(move || {
+        let now = youtube::now_secs();
+        Ok(json!({"models": factory::models(now), "credits": factory::credits(now, tz_offset_min.clamp(-840, 840))?, "known": factory::known()}))
+    })
+    .await
+}
+
+#[tauri::command]
+fn factory_limits(daily: u64, monthly: u64, batch: u64) -> Res<()> {
+    factory::set_limits(daily, monthly, batch).map_err(err)
+}
+
+/// The balance you read in Flow yourself.
+#[tauri::command]
+fn factory_balance(credits: u64) -> Res<()> {
+    factory::set_verified(credits, youtube::now_secs()).map_err(err)
+}
+
+/// You approve the credits of one planned short.
+#[tauri::command]
+async fn flow_approve(app: AppHandle, id: String, tz_offset_min: i64) -> Res<()> {
+    blocking(move || {
+        flow::approve(&id, tz_offset_min.clamp(-840, 840))?;
+        let _ = app.emit("jobs-changed", ());
+        Ok(())
+    })
+    .await
+}
+
+/// New videos in this computer's Downloads folder, and their contents (never relayed: each screen looks at its own).
+#[tauri::command]
+async fn downloads_scan(since: u64) -> Res<Vec<Value>> {
+    blocking(move || factory::scan(since, youtube::now_secs())).await
+}
+
+#[tauri::command]
+async fn downloads_read(name: String, offset: u64) -> Res<String> {
+    blocking(move || factory::read(&name, offset)).await
 }
 
 /// A short from your own finished videos (with or without subtitles); its videos follow with flow_chunk.
@@ -356,6 +402,7 @@ async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post
         let r = pipeline::build_job(&s, &id, &log);
         let _ = app.emit("jobs-changed", ());
         r?;
+        factory::release(&id, youtube::now_secs())?; // the clips it did not need
         if !post {
             return Ok(());
         }
@@ -1066,7 +1113,12 @@ fn make_from_news(app: &AppHandle, ev: &Value, how: &str, clips: u32) -> anyhow:
     }
     let brief = formula::brief(&plan);
     let done = if how == "flow" {
-        flow::plan(&s, &topic, clips, &brief, &log)
+        flow::plan(&s, &topic, clips, &brief, &log).and_then(|job| {
+            // The first model on offer; its credits wait for your approval.
+            let m = factory::models(youtube::now_secs()).into_iter().next().ok_or_else(|| anyhow::anyhow!("no Flow model is known"))?;
+            flow::set_cost(&job, m["id"].as_str().unwrap_or(""), m["per_clip_8s"].as_u64().unwrap_or(0))?;
+            Ok(job)
+        })
     } else {
         (|| {
             let _busy = Busy::wait("Make a video from the news")?;
@@ -2846,7 +2898,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

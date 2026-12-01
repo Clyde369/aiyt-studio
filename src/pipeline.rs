@@ -635,6 +635,7 @@ pub fn erase(id: &str) -> Result<()> {
     }
     crate::flow::settle();
     let _ = crate::ledger::release(id); // unpublished moments become available again
+    let _ = crate::factory::release(id, crate::youtube::now_secs());
     let mut r = Ok(());
     for wait in [0, 300, 1000, 3000] {
         std::thread::sleep(std::time::Duration::from_millis(wait));
