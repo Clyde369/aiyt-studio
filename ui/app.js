@@ -337,7 +337,7 @@ document.addEventListener('click', (e) => {
 });
 
 /* ---------- where the work runs ---------- */
-let where = { state: '', reason: '' }, whereChecking = null;
+let where = { state: '', reason: '' }, whereChecking = null, lastSignIn = '';
 /** Looks for the PC (every 15 s, when the window gets focus, and before work is sent) and shows where the work runs. */
 function checkWhere() {
   whereChecking ||= (async () => {
@@ -360,7 +360,7 @@ function renderWhere() {
   const el = $('#where'), w = where, gpu = w.gpu ? w.gpu.name || (w.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
   const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
     : w.state === 'mac' ? 'Running on this Mac'
-    : w.state ? `Not running on the PC: ${w.reason}` : 'Checking where it runs…';
+    : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens' : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
   $('#whereText').textContent = text;
@@ -427,6 +427,8 @@ async function connectTo(host, code) {
     toast(`Connected to ${j.value.host || host}`);
     setTimeout(() => location.reload(), 600);
   } catch (err) {
+    lastSignIn = /wrong pairing|too many/.test(String(err)) ? String(err) : '';
+    renderWhere();
     toast(String(err).includes('pairing') || String(err).includes('reach') ? String(err) : `Can't connect to ${host}: ${err}`, true);
   }
 }
