@@ -2802,7 +2802,8 @@ $('#stSeries').onclick = async (e) => {
 let wzPicked = null;
 async function initWizard() {
   $('#wzWriter').innerHTML = '<option value="">My current AI (sidebar)</option>' + WRITERS.map((w) => `<option value="${w.v}">${w.name}</option>`).join('');
-  $('#wzImage').value = settings.image_model || 'flux';
+  // Channel art is made in the cloud by ChatGPT when its app is there, so this computer does not have to paint it.
+  $('#wzImage').value = settings.image_model === 'gemini' ? 'gemini' : info.tools.codex ? 'chatgpt' : settings.image_model || 'flux';
   await renderImageState();
   const kit = await call('pending_kit', {}, { quiet: true }).catch(() => null);
   if (kit) {
@@ -2816,7 +2817,7 @@ async function initWizard() {
 async function renderImageState() {
   const st = await call('flux_status', {}, { quiet: true }).catch(() => ({}));
   const txt = st.ready ? '✓ FLUX installed' : 'FLUX not installed yet';
-  $('#wzImgState').textContent = txt;
+  $('#wzImgState').textContent = $('#wzImage').value === 'chatgpt' ? (info.tools.codex ? '✓ ChatGPT app found' : 'ChatGPT (Codex) app not found') : txt;
   $('#imgState').textContent = txt;
   $('#btnFluxSetup').classList.toggle('hidden', !!st.ready || $('#wzImage').value !== 'flux');
   $('#btnFluxSetup2').disabled = !!st.ready;

@@ -161,6 +161,12 @@ pub fn image(s: &Settings, prompt: &str, ratio: &str, out: &Path, log: &dyn Fn(&
     if s.image_model == "gemini" {
         return gemini_image_ratio(s, prompt, ratio, out);
     }
+    if s.image_model == "chatgpt" {
+        let started = std::time::Instant::now();
+        crate::llm::chatgpt_image(s, prompt, ratio, out)?;
+        log(&format!("  image made by ChatGPT in {:.0}s", started.elapsed().as_secs_f64()));
+        return Ok(());
+    }
     // FLUX.1-schnell: 4 steps, no guidance. Sizes are multiples of 64; callers scale to the final size.
     let (w, h) = match ratio {
         // ponytail: ~0.6 MP keeps FLUX inside 8 GB of VRAM and roughly twice as fast as 1 MP; the art is upscaled
