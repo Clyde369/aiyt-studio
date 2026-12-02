@@ -3,35 +3,75 @@
    home network; the PC does the work. Otherwise everything runs in this app as usual. */
 const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
 const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
-const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login']);
-const remoteBase = () => `http://${REMOTE.host}:47820`;
-/** Signs in again (sessions last 12 hours and end when the PC app restarts); the code itself never crosses the network. */
-async function remoteSignIn() {
-  REMOTE.token = await tauriInvoke('remote_login', { host: REMOTE.host, code: REMOTE.code });
+// The pairing code is typed once to sign in and never kept; older versions kept it here.
+if (REMOTE && 'code' in REMOTE) {
+  delete REMOTE.code;
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models']);
+const remoteBase = () => `http://${REMOTE.host}:47820`;
+const SESSION_MS = 12 * 3600 * 1000;
+/** The session token while it can still work (the PC ends sessions after 12 hours, or when its app restarts). */
+const sessionToken = () => (REMOTE && REMOTE.token && Date.now() - (REMOTE.since || 0) < SESSION_MS ? REMOTE.token : '');
+function endSession() {
+  REMOTE.token = null;
+  localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
+  checkWhere();
+}
+const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
+// Work that must happen on the PC when this is its screen: never on this computer instead.
+const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
+const clientMode = tauriInvoke('remote_status').then((s) => !!s.client).catch(() => false);
 async function invoke(cmd, args = {}, signal) {
-  if (!REMOTE || LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
-  for (let attempt = 0; ; attempt++) {
-    if (!REMOTE.token) await remoteSignIn();
-    let r;
-    try {
-      r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${REMOTE.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }), signal });
-    } catch {
-      throw `Can't reach the PC at ${REMOTE.host}. Is it on, on the same Wi-Fi, with AIYT Studio open?`;
-    }
-    if (r.status === 401 && attempt === 0) {
-      REMOTE.token = null; // expired or the PC restarted: sign in again once
-      continue;
-    }
-    if (r.status === 401) throw 'The PC refused this screen: enter a new pairing code (Settings → Use on another computer)';
-    if (!r.ok) throw `The PC answered: ${await r.text()}`;
-    const j = await r.json();
-    if (!j.ok) throw j.value;
-    return j.value;
+  if (LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
+  if (!REMOTE) {
+    if (GENERATING.has(cmd) && (await clientMode)) throw 'This computer is set up as a screen for your PC but is not connected to it. Connect in Settings → Use on another computer, or press Disconnect there to work on this computer.';
+    return tauriInvoke(cmd, args);
+  }
+  if (GENERATING.has(cmd)) await pcReady(cmd);
+  if (!sessionToken()) throw SIGN_IN;
+  let r;
+  try {
+    r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${sessionToken()}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }), signal });
+  } catch (e) {
+    if (signal && signal.aborted) throw e;
+    checkWhere();
+    throw GENERATING.has(cmd)
+      ? 'The connection to the PC was lost while it worked. The PC may still be making it: check the Library once it is back, before you start it again.'
+      : `PC not reachable at ${REMOTE.host}${where.reason ? `: ${where.reason}` : ''}`;
+  }
+  if (r.status === 401) {
+    endSession();
+    throw SIGN_IN;
+  }
+  if (!r.ok) throw `The PC answered: ${await r.text()}`;
+  const j = await r.json();
+  if (!j.ok) throw j.value;
+  return j.value;
+}
+/** Before work is sent: the PC must answer now. Otherwise nothing is sent, and you may try again. */
+async function pcReady(cmd) {
+  for (;;) {
+    await checkWhere();
+    if (where.state === 'pc') return;
+    if (!sessionToken() || where.state === 'signin' || where.state === 'expired') throw SIGN_IN;
+    if (!(await askRetry(`PC not reachable: ${where.reason}. Nothing was started. Retry?`))) throw 'Not started: the PC is not reachable';
   }
 }
-const convertFileSrc = (p) => (REMOTE ? `${remoteBase()}/file?t=${encodeURIComponent(REMOTE.token || '')}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
+function askRetry(msg) {
+  return new Promise((done) => {
+    const t = document.createElement('div');
+    t.className = 'toast err';
+    t.innerHTML = `<span>${esc(msg)}</span> <button class="small">Retry</button> <button class="ghost small">Cancel</button>`;
+    const end = (v) => { t.remove(); done(v); };
+    const [yes, no] = t.querySelectorAll('button');
+    yes.onclick = () => end(true);
+    no.onclick = () => end(false);
+    setTimeout(() => t.isConnected && end(false), 60000);
+    $('#toasts').append(t);
+  });
+}
+const convertFileSrc = (p) => (REMOTE ? `${remoteBase()}/file?t=${encodeURIComponent(sessionToken())}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
 const remoteHandlers = {};
 let remoteStream = null;
 function listen(name, cb) {
@@ -45,10 +85,10 @@ async function openRemoteStream() {
   remoteStream = true;
   for (;;) {
     try {
-      if (!REMOTE.token) await remoteSignIn();
-      const r = await fetch(`${remoteBase()}/events?t=${encodeURIComponent(REMOTE.token)}`);
+      if (!sessionToken()) throw new Error('signed out');
+      const r = await fetch(`${remoteBase()}/events?t=${encodeURIComponent(sessionToken())}`);
       if (r.status === 401) {
-        REMOTE.token = null;
+        endSession();
         throw new Error('signed out');
       }
       const reader = r.body.getReader(), dec = new TextDecoder();
@@ -236,7 +276,7 @@ $('#btnCancel').onclick = (e) => {
 // Results and problems pop up as toasts; every step stays in the queue window's activity log.
 const TOASTED = /^\s*(✔|✖|⏳|💬|⚙|■|🔥)/;
 listen('log', (e) => {
-  log(e.payload);
+  log(REMOTE ? `PC · ${e.payload}` : e.payload);
   if (TOASTED.test(e.payload)) toast(e.payload.trim(), e.payload.trim().startsWith('✖'));
   if (busy || qState.length) refreshSoon(); // step progress lives in each job's file
 });
@@ -296,6 +336,48 @@ document.addEventListener('click', (e) => {
   }
 });
 
+/* ---------- where the work runs ---------- */
+let where = { state: '', reason: '' }, whereChecking = null;
+/** Looks for the PC (every 15 s, when the window gets focus, and before work is sent) and shows where the work runs. */
+function checkWhere() {
+  whereChecking ||= (async () => {
+    const was = where.state;
+    if (!REMOTE) {
+      where = (await clientMode) ? { state: 'signin', reason: 'set up as a screen for the PC, but not connected: nothing runs on this Mac' } : { state: 'mac', reason: '' };
+    } else {
+      where = await tauriInvoke('remote_probe', { host: REMOTE.host, token: sessionToken() }).catch((e) => ({ state: 'error', reason: String(e) }));
+      if (where.state === 'expired') endSession();
+    }
+    renderWhere();
+    if (was && was !== 'pc' && where.state === 'pc') {
+      loadJobs();
+      loadRemote();
+    }
+  })().finally(() => (whereChecking = null));
+  return whereChecking;
+}
+function renderWhere() {
+  const el = $('#where'), w = where, gpu = w.gpu ? w.gpu.name || (w.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
+  const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
+    : w.state === 'mac' ? 'Running on this Mac'
+    : w.state ? `Not running on the PC: ${w.reason}` : 'Checking where it runs…';
+  el.className = `where ${w.state === 'pc' ? 'on' : w.state ? 'off' : ''}`;
+  el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens' : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
+  $('#whereText').textContent = text;
+}
+setInterval(checkWhere, 15000);
+window.addEventListener('focus', () => checkWhere());
+
+/** Where a short was made and with what, from what the PC recorded (or, for older shorts, the PC's settings now). */
+function madeLine(j) {
+  const here = REMOTE ? 'PC' : 'Mac';
+  if (j.made_with) return `<div class="ran" title="Made on ${esc(j.made_on)}">${here} · ${esc(j.made_with)}</div>`;
+  const v = settings.voice === 'kokoro' ? `Kokoro ${settings.kokoro_voice}` : settings.voice === 'piper' ? `Piper ${settings.piper_voice}` : settings.voice || '';
+  const p = { ai: settings.image_model === 'gemini' ? 'Gemini images' : 'FLUX', pexels: 'Pexels', pixabay: 'Pixabay', gradient: 'gradient' }[settings.visuals] || '';
+  const ai = String(j.ai || '').split(',')[0].trim() || settings.writer || '';
+  return `<div class="ran" title="This short does not record its engines (made before v0.7.17): writer from its AI calls, voice and pictures from ${REMOTE ? "the PC's" : 'the'} settings now">${here} · ${esc([ai, v, p].filter(Boolean).join(' · '))}</div>`;
+}
+
 /* ---------- use on another computer ---------- */
 async function loadRemote() {
   if (REMOTE) {
@@ -304,8 +386,15 @@ async function loadRemote() {
     $('#btnRmLeave').onclick = leaveRemote;
     $('#rmOn').disabled = true;
     $('#rmInfo').textContent = 'This app is a screen for your PC right now. Disconnect to use its own channels.';
-    $('#rmClient').innerHTML = `Connected to <b>${esc(info.host || REMOTE.host)}</b> (${esc(REMOTE.host)}). <button class="ghost small" id="btnRmLeave2">Disconnect</button>`;
+    $('#rmClient').innerHTML = sessionToken()
+      ? `Connected to <b>${esc(info.host || REMOTE.host)}</b> through ${esc(REMOTE.host)}. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
+      : `Signed out of ${esc(REMOTE.host)}. Enter the pairing code to sign in again.<label class="lbl">Pairing code</label><input id="rmCode2" autocomplete="off" placeholder="xxxxx-xxxxx-xxxxx-xxxxx" /><div class="row end" style="margin-top:8px"><button class="ghost small" id="btnRmLeave2">Disconnect</button><button class="primary" id="btnRmAgain">Sign in</button></div>`;
     $('#btnRmLeave2').onclick = leaveRemote;
+    $('#btnRmAgain') && ($('#btnRmAgain').onclick = () => connectTo(REMOTE.host, $('#rmCode2').value.trim().toLowerCase()));
+    $('#rmModels').classList.remove('hidden');
+    const m = await tauriInvoke('remote_models', { host: REMOTE.host }).catch(() => null);
+    $('#rmModels').textContent = !m ? 'Ollama on PC unreachable'
+      : `OpenCode models on PC: ${arr(m.models).join(', ') || 'none'} · loaded: ${arr(m.loaded).map((x) => `${x.name} (${x.gpu}% GPU)`).join(', ') || 'none'}`;
     return;
   }
   const st = await tauriInvoke('remote_status').catch(() => ({}));
@@ -325,22 +414,22 @@ $('#rmOn').onchange = async (e) => {
     $('#rmInfo').innerHTML = `Pairing code (shown once, type it on the other computer): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it.`;
   } else loadRemote();
 };
-$('#btnRmConnect') && ($('#btnRmConnect').onclick = async () => {
-  const host = $('#rmHost').value.trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, ''), code = $('#rmCode').value.trim().toLowerCase();
+$('#btnRmConnect') && ($('#btnRmConnect').onclick = () => connectTo($('#rmHost').value.trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, ''), $('#rmCode').value.trim().toLowerCase()));
+async function connectTo(host, code) {
   if (!/^[0-9a-zA-Z.-]+$/.test(host) || !code) return toast('Enter the PC\'s address and the pairing code', true);
   try {
     const token = await tauriInvoke('remote_login', { host, code });
     const r = await fetch(`http://${host}:47820/call`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd: 'app_info', args: {} }) });
     const j = await r.json();
     if (!j.ok) return toast(String(j.value), true);
-    localStorage.setItem('aiyt-remote', JSON.stringify({ host, code, token }));
+    localStorage.setItem('aiyt-remote', JSON.stringify({ host, token, since: Date.now() }));
     await tauriInvoke('remote_client', { on: true });
     toast(`Connected to ${j.value.host || host}`);
     setTimeout(() => location.reload(), 600);
   } catch (err) {
     toast(String(err).includes('pairing') || String(err).includes('reach') ? String(err) : `Can't connect to ${host}: ${err}`, true);
   }
-});
+}
 
 /* ---------- platform (Windows / macOS) ---------- */
 const isMac = () => info.os === 'macos';
@@ -613,6 +702,7 @@ function jobCard(j) {
     <div class="meta"><div class="title">${esc(j.title)}</div>
       ${j.status === 'generating' && j.steps ? `<div class="prog"><div class="meter"><i style="width:${Math.round((100 * j.step) / j.steps)}%"></i></div>Step ${j.step}/${j.steps} · ${esc(j.stage)}</div>` : `<div class="sub">${esc(subline(j))}</div>`}
       ${ytLine(j)}
+      ${j.status !== 'flow' && j.status !== 'queued' ? madeLine(j) : ''}
       ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
       ${j.quality && j.quality.total != null && !j.video_id ? `<span class="badge ${j.quality.total >= 80 ? 'good' : 'mid'}" title="${esc(j.quality.weak || '')}">score ${esc(j.quality.total)}</span>` : ''}
       ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">🧠 ${num(j.tokens)} tokens</div>` : ''}
@@ -2865,6 +2955,8 @@ async function renderCap() {
 
 /* ---------- start ---------- */
 (async () => {
+  renderWhere();
+  checkWhere();
   settings = await call('get_settings');
   bindSettings();
   $('#apStart').value = $('#libStart').value = defaultStart();

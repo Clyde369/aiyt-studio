@@ -77,6 +77,7 @@ impl Busy {
     /// Joins the queue for the channel this code works for (the app's channel, unless already pinned) and waits for
     /// its turn. The thread stays pinned to that channel until the task ends.
     fn wait(label: &str) -> anyhow::Result<Busy> {
+        not_a_screen()?;
         let channel = settings::active_channel();
         let pin = settings::pin_channel(&channel);
         let channel_title = settings::channels().into_iter().find(|c| c.id == channel).map(|c| c.title).unwrap_or_default();
@@ -297,6 +298,7 @@ async fn flow_plan(app: AppHandle, topic: String, clips: u32, model: String) -> 
     fresh();
     let channel = settings::active_channel();
     blocking(move || {
+        not_a_screen()?;
         let _pin = settings::pin_channel(&channel); // stays on this channel if you switch while it writes
         let (s, log) = (Settings::load(), logger(app.clone()));
         let per_clip = factory::estimate(&model, 1, youtube::now_secs())?;
@@ -578,7 +580,40 @@ fn piper_voices() -> Vec<&'static str> {
 /// GPU status for Settings: NVIDIA card present? NVIDIA runtime files present?
 #[tauri::command]
 fn gpu_status() -> Value {
-    json!({"nvidia": on_path("nvidia-smi"), "cuda": tools::cuda_runtime().is_some()})
+    json!({"nvidia": on_path("nvidia-smi"), "cuda": tools::cuda_runtime().is_some(), "name": gpu_name()})
+}
+
+/// The graphics card's name, asked once.
+fn gpu_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        if !on_path("nvidia-smi") {
+            return String::new();
+        }
+        llm::command("nvidia-smi").args(["--query-gpu=name", "--format=csv,noheader"]).output().ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string()).unwrap_or_default()
+    })
+    .clone()
+}
+
+/// Where the work runs, for the badge: looked up from this computer, never relayed.
+#[tauri::command]
+async fn remote_probe(host: String, token: String) -> Res<Value> {
+    blocking(move || remote::probe(&host, &token)).await
+}
+
+/// Ollama on the PC, for Settings: its models and which are loaded on the GPU. Never relayed.
+#[tauri::command]
+async fn remote_models(host: String) -> Res<Value> {
+    blocking(move || remote::pc_models(&host)).await
+}
+
+/// A screen for the PC never does the work itself, even if its screen lost track of the PC.
+fn not_a_screen() -> anyhow::Result<()> {
+    if remote::client_mode() {
+        anyhow::bail!("this computer is a screen for your PC: the PC does this work. Connect to the PC, or Disconnect in Settings to work here");
+    }
+    Ok(())
 }
 
 /// Downloads NVIDIA's CUDA 12 + cuDNN 9 runtime (~2.6 GB) and the GPU voice engine, so local voices use the GPU.
@@ -2228,6 +2263,7 @@ async fn rebrand(app: AppHandle, niche: String, writer: String, image_model: Str
     let story = story.unwrap_or(false);
     fresh();
     blocking(move || {
+        not_a_screen()?;
         let (s, log) = (with_choices(Settings::load(), &writer, &image_model), logger(app));
         let (mut videos, mut tags, mut titles) = (vec![], vec![], vec![]);
         if youtube::is_connected() {
@@ -2482,6 +2518,7 @@ async fn quick_batch(app: AppHandle, count: usize, auto_upload: bool) -> Res<Vec
 #[tauri::command]
 async fn brand_art(app: AppHandle, name: String, tagline: String, initials: String, primary: String, secondary: String, ai: bool, niche: String, vibe: String, pending: bool) -> Res<String> {
     blocking(move || {
+        not_a_screen()?;
         // A new channel's kit keeps its art in _brand_pending until the channel is linked.
         let dir = if pending { pending_dir() } else { brand_dir() };
         std::fs::create_dir_all(&dir)?;
@@ -2902,7 +2939,7 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            remote_status, remote_enable, remote_reply, remote_client, remote_login
+            remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

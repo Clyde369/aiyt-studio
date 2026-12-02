@@ -117,6 +117,87 @@ pub fn login(host: &str, code: &str) -> Result<String> {
     }
 }
 
+/// What a screen saw when it looked for the PC.
+pub struct Seen {
+    /// Something accepts connections on the PC's port (the relay, or the PC itself).
+    pub relay: bool,
+    /// AIYT Studio answered.
+    pub answered: bool,
+    /// Ollama on the PC answered through the same address.
+    pub ollama: bool,
+    pub token: bool,
+    /// HTTP status of a signed-in call (None = not tried, or no answer).
+    pub call: Option<u16>,
+}
+
+/// (state, reason): "pc" when the PC does the work, else why not.
+pub fn verdict(host: &str, s: &Seen) -> (&'static str, String) {
+    match (s.relay, s.answered, s.ollama, s.token, s.call) {
+        (false, ..) => ("relay", format!("nothing answers at {host}: the relay laptop is off or offline")),
+        (true, false, false, ..) => ("pc_off", "the PC is off or asleep: the relay answers, the PC behind it does not".into()),
+        (true, false, true, ..) => ("closed", "AIYT Studio is closed on the PC (its Ollama answers)".into()),
+        (true, true, _, false, _) => ("signin", "not signed in: enter the pairing code".into()),
+        (true, true, _, true, Some(200)) => ("pc", String::new()),
+        (true, true, _, true, Some(401)) => ("expired", "the session ended (12 hours passed or the PC app restarted): enter the pairing code".into()),
+        (true, true, _, true, Some(c)) => ("error", format!("the PC answered {c}")),
+        (true, true, _, true, None) => ("error", "the PC stopped answering".into()),
+    }
+}
+
+/// Only addresses on the home network: these checks never leave it.
+fn lan_host(host: &str) -> Result<()> {
+    use std::net::ToSocketAddrs;
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        bail!("not an address on your network");
+    }
+    let addrs: Vec<_> = (host, PORT).to_socket_addrs()?.collect();
+    if addrs.is_empty() || !addrs.iter().all(|a| local_peer(&a.ip())) {
+        bail!("{host} is not on your home network");
+    }
+    Ok(())
+}
+
+/// Looks for the PC through `host` (the relay or the PC) and, with a session token, asks which PC answers and its GPU.
+pub fn probe(host: &str, token: &str) -> Result<Value> {
+    use std::net::ToSocketAddrs;
+    lan_host(host)?;
+    let addr = (host, PORT).to_socket_addrs()?.next().ok_or_else(|| anyhow::anyhow!("no address"))?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
+    let base = format!("http://{host}:{PORT}");
+    let call = |cmd: &str| agent.post(&format!("{base}/call")).set("Origin", "tauri://localhost").set("Authorization", &format!("Bearer {token}")).send_json(json!({"cmd": cmd, "args": {}}));
+    let relay = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok();
+    let answered = relay && agent.get(&format!("{base}/challenge")).set("Origin", "tauri://localhost").call().is_ok();
+    let ollama = relay && !answered && ureq::get(&format!("http://{host}:11434/api/version")).timeout(Duration::from_secs(3)).call().is_ok();
+    let (mut code, mut info, mut gpu) = (None, Value::Null, Value::Null);
+    if answered && !token.is_empty() {
+        match call("app_info") {
+            Ok(r) => {
+                code = Some(200);
+                info = r.into_json::<Value>().map(|v| v["value"].clone()).unwrap_or_default();
+                gpu = call("gpu_status").ok().and_then(|r| r.into_json::<Value>().ok()).map(|v| v["value"].clone()).unwrap_or_default();
+            }
+            Err(ureq::Error::Status(c, _)) => code = Some(c),
+            Err(_) => {}
+        }
+    }
+    let (state, reason) = verdict(host, &Seen { relay, answered, ollama, token: !token.is_empty(), call: code });
+    Ok(json!({"state": state, "reason": reason, "host": info["host"], "os": info["os"], "gpu": gpu}))
+}
+
+/// The models Ollama on the PC has, and which are loaded and how much of each sits on the GPU. Read-only.
+pub fn pc_models(host: &str) -> Result<Value> {
+    lan_host(host)?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let get = |p: &str| -> Result<Value> { Ok(agent.get(&format!("http://{host}:11434{p}")).call()?.into_json()?) };
+    let (tags, ps) = (get("/api/tags")?, get("/api/ps")?);
+    let models: Vec<Value> = tags["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(Value::from)).collect();
+    let loaded: Vec<Value> = ps["models"].as_array().into_iter().flatten().map(|m| {
+        let (size, vram) = (m["size"].as_f64().unwrap_or(0.0), m["size_vram"].as_f64().unwrap_or(0.0));
+        json!({"name": m["name"], "gpu": if size > 0.0 { (vram * 100.0 / size).round() } else { 0.0 }})
+    }).collect();
+    Ok(json!({"models": models, "loaded": loaded}))
+}
+
 /// A new pairing code: 4 groups of 5 letters/digits without look-alikes (~100 bits).
 fn new_code() -> String {
     const A: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
@@ -149,7 +230,7 @@ fn lan_addresses() -> Vec<String> {
     out
 }
 
-fn host_name() -> String {
+pub fn host_name() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "this PC".into())
 }
 
@@ -536,6 +617,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_badge_says_where_it_runs_and_why_not() {
+        let seen = |relay, answered, ollama, token, call| Seen { relay, answered, ollama, token, call };
+        let state = |s: Seen| verdict("192.168.0.5", &s).0;
+        assert_eq!(state(seen(true, true, true, true, Some(200))), "pc");
+        assert_eq!(state(seen(true, true, false, true, Some(401))), "expired");
+        assert_eq!(state(seen(true, true, false, false, None)), "signin");
+        assert_eq!(state(seen(false, false, false, true, None)), "relay");
+        assert_eq!(state(seen(true, false, false, true, None)), "pc_off");
+        assert_eq!(state(seen(true, false, true, true, None)), "closed");
+        assert_eq!(state(seen(true, true, true, true, None)), "error");
+        assert!(verdict("192.168.0.5", &seen(false, false, false, true, None)).1.contains("192.168.0.5"));
+        assert!(lan_host("127.0.0.1").is_ok() && lan_host("192.168.0.5").is_ok());
+        assert!(lan_host("8.8.8.8").is_err() && lan_host("").is_err() && lan_host("a/b").is_err());
+    }
+
+    #[test]
     fn only_the_home_network_is_answered() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         for ok in ["192.168.1.20", "10.0.0.4", "172.16.5.5", "127.0.0.1", "169.254.3.3", "::1", "fe80::1", "fd12::1", "::ffff:192.168.0.9"] {
@@ -567,5 +664,16 @@ mod tests {
         assert!(!challenge_ok(&n, me, now + 31), "works only once");
         assert!(!challenge_ok(&make_challenge(me, now), me, now + 61), "expires after a minute");
         assert_ne!(computer(ip("192.168.1.2")), computer(ip("192.168.1.3")));
+    }
+
+    /// What the badge and Settings see right now through AIYT_RELAY (no token, read-only): `cargo test probe_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe_live() {
+        let host = std::env::var("AIYT_RELAY").unwrap();
+        println!("PROBE {}", probe(&host, "").unwrap());
+        println!("BAD TOKEN {}", probe(&host, "not-a-real-token").unwrap());
+        println!("MODELS {}", pc_models(&host).map_err(|e| e.to_string()).map(|v| v.to_string()).unwrap_or_else(|e| e));
+        println!("NOTHING THERE {}", probe("192.168.0.254", "").unwrap());
     }
 }

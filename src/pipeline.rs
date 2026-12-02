@@ -55,6 +55,9 @@ pub struct JobState {
     pub voice: String,
     pub kokoro_voice: String,
     pub piper_voice: String,
+    /// The computer that made it, and its AI, voice and picture engines.
+    pub made_on: String,
+    pub made_with: String,
 }
 
 /// Job ids come from the UI; only allow plain folder names inside the output folder.
@@ -117,6 +120,8 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         (own.voice, own.kokoro_voice, own.piper_voice) = (st.voice.clone(), st.kokoro_voice.clone(), st.piper_voice.clone());
     }
     let s = &own;
+    (st.made_on, st.made_with) = (crate::remote::host_name(), engines(s, &st, &job_dir(id)?));
+    save_state(id, &st)?;
     let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if crate::flow::own_sound(&job_dir(id)?) { crate::flow::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
     if let Ok(now) = load_state(id) {
         st.topic = now.topic; // your own video is named after what is said in it
@@ -128,6 +133,39 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     };
     save_state(id, &st)?;
     result
+}
+
+/// "codex · Kokoro bf_emma · FLUX": the writer, voice and pictures this short is made with.
+fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
+    let (w, m) = s.pick("script");
+    let voice = match s.voice.as_str() {
+        "kokoro" => format!("Kokoro {}", s.kokoro_voice),
+        "piper" => format!("Piper {}", s.piper_voice),
+        "gemini" => format!("Gemini voice {}", s.gemini_voice),
+        "local" => "system voice".into(),
+        v => v.to_string(),
+    };
+    let script: Value = fs::read_to_string(dir.join("script.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+    let rest: Vec<String> = if crate::story::is_story(dir) {
+        vec!["story voices".into(), if s.story.images == "gemini" { "Gemini pictures" } else { "SDXL" }.into()]
+    } else if script["flow"]["subs"] == true {
+        vec!["your video".into(), "Whisper".into()]
+    } else if script["flow"].is_object() {
+        if script["flow"]["sound"] == "voice" { vec![voice, "Google Flow clips".into()] } else { vec!["Google Flow clips".into(), "Whisper".into()] }
+    } else if !st.source_url.is_empty() {
+        vec![voice, "clip".into(), "Whisper".into()]
+    } else {
+        let pictures = match s.visuals.as_str() {
+            "ai" if s.image_model == "gemini" => "Gemini images",
+            "ai" => "FLUX",
+            "pexels" => "Pexels",
+            "pixabay" => "Pixabay",
+            "gradient" => "gradient",
+            v => v,
+        };
+        vec![voice, pictures.into()]
+    };
+    std::iter::once(if m.is_empty() { w } else { format!("{w} {m}") }).chain(rest).collect::<Vec<_>>().join(" · ")
 }
 
 fn build_steps(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<()> {
@@ -674,6 +712,17 @@ fn slug(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_says_what_made_it() {
+        let dir = std::env::temp_dir().join(format!("aiyt-engines-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let s = Settings { writer: "codex".into(), voice: "kokoro".into(), kokoro_voice: "bf_emma".into(), visuals: "ai".into(), image_model: "flux".into(), ..Default::default() };
+        assert_eq!(engines(&s, &JobState::default(), &dir), "codex · Kokoro bf_emma · FLUX");
+        fs::write(dir.join("script.json"), r#"{"flow":{"sound":"flow"}}"#).unwrap();
+        assert_eq!(engines(&s, &JobState::default(), &dir), "codex · Google Flow clips · Whisper");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn slugs_and_ids() {

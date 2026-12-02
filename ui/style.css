@@ -321,6 +321,11 @@ mark.u-tip { text-decoration: underline dotted var(--muted) 2px; text-underline-
 .chat .a { align-self: flex-start; background: var(--panel2); padding: 10px 14px; border-radius: 12px 12px 12px 2px; max-width: 90%; white-space: pre-wrap; }
 .card-issues { margin-top: 6px; } .card-issues summary { list-style: none; }
 /* remote screen */
+.where { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 12px; padding: 8px 10px; border-radius: 10px; font-size: 12px; font-weight: 600; background: var(--panel2); color: var(--muted); line-height: 1.35; }
+.where .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; margin-top: 4px; }
+.where.on { background: #22c55e1f; color: #86efac; box-shadow: inset 0 0 0 1px #22c55e55; } .where.on .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.where.off { background: #ef44441f; color: #fca5a5; box-shadow: inset 0 0 0 1px #ef444455; } .where.off .dot { background: var(--err); }
+.job .ran { font-size: 11px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
 .remote-banner { margin: 0 0 8px; padding: 8px 10px; border-radius: 10px; background: linear-gradient(135deg, #22c55e22, #7c3aed22); border: 1px solid #22c55e55; font-size: 12px; display: flex; gap: 6px; align-items: center; justify-content: space-between; }
 #rmInfo .code { font-family: "Cascadia Code", Consolas, monospace; font-size: 15px; letter-spacing: .04em; color: var(--text); user-select: all; }
 /* The sidebar fits any window: it scrolls when taller than the window, and tightens on short screens (Mac laptops). */
