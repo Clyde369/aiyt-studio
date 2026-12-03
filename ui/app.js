@@ -43,6 +43,7 @@ const READS = new Set(['get_settings', 'app_info', 'list_jobs', 'list_channels',
   'voice_overview', 'check_update', 'flux_status']);
 const OUTCOME_UNKNOWN = "Outcome unknown: the connection to the PC dropped after this was sent, so the PC may have done it. Check once it's back before you try again.";
 let fallback = false;
+let hideQr = () => {}; // the pairing QR, while it is on screen (Settings)
 const clientMode = tauriInvoke('remote_status').then((s) => !!s.client).catch(() => false);
 async function invoke(cmd, args = {}, signal) {
   if (LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
@@ -321,6 +322,7 @@ function renderQueue() {
 listen('jobs-changed', () => loadJobs());
 
 function show(page) {
+  if (page !== 'settings') hideQr();
   $$('nav button').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
   $$('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + page));
   if (page === 'library' || page === 'published') loadJobs();
@@ -507,11 +509,32 @@ async function leaveRemote() {
 $('#rmOn').onchange = async (e) => {
   const st = await tauriInvoke('remote_enable', { on: e.target.checked }).catch((err) => (toast(String(err), true), null));
   if (st && st.code) {
-    $('#rmInfo').innerHTML = REMOTE
+    const host = arr(st.addresses).find((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a));
+    const qr = host ? '<div class="row qr-row"><button class="ghost small" id="rmQrBtn" aria-expanded="false" aria-controls="rmQr">Show QR</button><span class="muted small">Scan it with your phone instead of typing the address and code.</span></div><div id="rmQr" class="qr hidden"></div>' : '';
+    $('#rmInfo').innerHTML = (REMOTE
       ? `Pairing code (shown once, type it on your phone): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>macOS may ask to allow incoming connections for AIYT Studio: allow it.`
-      : `Pairing code (shown once, type it on the other computer): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it.`;
+      : `Pairing code (shown once, type it on the other computer): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it.`) + qr;
+    if (host) armQr(`aiyt://pair?host=${encodeURIComponent(host)}&code=${encodeURIComponent(st.code)}&role=${(await clientMode) ? 'mac' : 'pc'}`);
   } else loadRemote();
 };
+/** The pairing QR for the code just shown: drawn only when you press Show QR, kept nowhere but on screen, and gone when
+    you hide it, leave Settings, or the code changes (the block is redrawn). */
+function armQr(link) {
+  const btn = $('#rmQrBtn'), box = $('#rmQr');
+  hideQr = () => {
+    box.innerHTML = '';
+    box.classList.add('hidden');
+    btn.textContent = 'Show QR';
+    btn.setAttribute('aria-expanded', 'false');
+  };
+  btn.onclick = () => {
+    if (!box.classList.contains('hidden')) return hideQr();
+    box.innerHTML = qrSvg(link, 200);
+    box.classList.remove('hidden');
+    btn.textContent = 'Hide QR';
+    btn.setAttribute('aria-expanded', 'true');
+  };
+}
 $('#btnRmConnect') && ($('#btnRmConnect').onclick = () => connectTo($('#rmHost').value.trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, ''), $('#rmCode').value.trim().toLowerCase()));
 async function connectTo(host, code) {
   if (!/^[0-9a-zA-Z.-]+$/.test(host) || !code) return toast('Enter the PC\'s address and the pairing code', true);

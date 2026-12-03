@@ -395,6 +395,9 @@ mark.u-tip { text-decoration: underline dotted var(--text-muted) 2px; text-under
 .voice-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 1.3fr) minmax(110px, 1.3fr) auto; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--hairline); font-size: var(--t-sm); }
 .voice-row .ellip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #rmInfo .code { font-family: var(--mono); font-size: var(--t-md); letter-spacing: .03em; user-select: all; }
+#rmInfo .qr-row { gap: 8px; margin-top: 8px; }
+#rmInfo .qr { margin: 8px 0 var(--s3); width: 200px; height: 200px; border-radius: var(--r); overflow: hidden; background: #fff; line-height: 0; }
+#rmInfo .qr svg { display: block; width: 100%; height: 100%; }
 
 /* celebration: a quiet card, no confetti glow */
 .celebrate { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; overflow: hidden; background: #0007; animation: fade .2s; }
