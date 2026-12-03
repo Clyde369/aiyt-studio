@@ -60,8 +60,11 @@ pub struct JobState {
     /// The computer that made it, and its AI, voice and picture engines.
     pub made_on: String,
     pub made_with: String,
-    /// Made by a Mac's autopilot while its PC was off.
+    /// Made by a Mac's autopilot while its PC was off, in this PC-off stretch (remote::stretch).
     pub mac_auto: bool,
+    pub mac_stretch: String,
+    /// The autopilot will not post it after all (see `error`): it waits for you to post it by hand.
+    pub by_hand: bool,
 }
 
 /// Job ids come from the UI; only allow plain folder names inside the output folder.

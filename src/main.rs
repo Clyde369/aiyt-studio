@@ -730,11 +730,11 @@ fn a_screen_never_posts_by_itself() {
 
 /// The window found the PC off (or back): shorts are made on this computer by hand until it is back. Never relayed.
 #[tauri::command]
-fn remote_fallback(on: bool, host: Option<String>) -> Res<bool> {
+fn remote_fallback(on: bool, host: Option<String>, state: Option<String>) -> Res<bool> {
     if on && !remote::client_mode() {
         return Err("only a screen for a PC falls back to making shorts itself".into());
     }
-    remote::set_fallback(on, host.as_deref());
+    remote::set_fallback(on, host.as_deref(), state.as_deref().unwrap_or(""));
     Ok(remote::fallback())
 }
 
@@ -890,12 +890,15 @@ fn autopilot_todo() -> Vec<String> {
     todo
 }
 
-/// Each channel's latest uploads as YouTube has them (when asked, the list), kept 10 minutes.
-static SCHEDULE: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, Vec<(u64, String)>)>>> = std::sync::Mutex::new(None);
+/// Each channel's uploads as YouTube last had them, kept 10 minutes for routine planning (a make decision and the check
+/// right before an upload read it fresh).
+static SCHEDULE: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, youtube::Schedule)>>> = std::sync::Mutex::new(None);
+/// How far back the channel's uploads are read: same-topic shorts are looked for this far.
+const HISTORY: u64 = 14 * 86400;
 
-/// The pinned channel's latest uploads as YouTube has them (go-live time, title), asked at most every 10 minutes. None:
-/// not linked, or YouTube could not be asked.
-fn channel_schedule(s: &Settings) -> Option<Vec<(u64, String)>> {
+/// The pinned channel's uploads and scheduled shorts as YouTube has them, whatever computer posted them, read at most
+/// every 10 minutes. None: not linked, or YouTube could not be read.
+fn channel_schedule(s: &Settings) -> Option<youtube::Schedule> {
     if !youtube::is_connected() {
         return None;
     }
@@ -904,12 +907,12 @@ fn channel_schedule(s: &Settings) -> Option<Vec<(u64, String)>> {
     if cached.is_some() {
         return cached;
     }
-    let v = youtube::schedule(s).ok()?;
+    let v = youtube::schedule(s, now.saturating_sub(HISTORY)).ok()?;
     SCHEDULE.lock().unwrap().get_or_insert_with(Default::default).insert(ch, (now, v.clone()));
     Some(v)
 }
 
-/// After an upload the pinned channel's list is out of date: the next count asks YouTube again.
+/// The pinned channel's list is out of date (after an upload, or before a decision that needs it fresh).
 fn forget_schedule() {
     if let Some(m) = SCHEDULE.lock().unwrap().as_mut() {
         m.remove(&settings::active_channel());
@@ -917,19 +920,19 @@ fn forget_schedule() {
 }
 
 /// Shorts waiting to go live on the pinned channel in the next few days, counted from YouTube itself so the PC and its
-/// screen share one count, plus this computer's made-but-not-posted ones. YouTube unreachable: the PC uses its own
-/// count; a screen counts nothing it can trust (None) and makes nothing extra.
+/// screen share one count, plus this computer's made-but-not-posted ones. YouTube unreadable, or only part of the
+/// channel read: None, and the autopilot makes nothing new that turn (on the PC too).
 fn shared_waiting(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<usize> {
     let unposted = jobs.iter().filter(|j| j["video_id"].as_str().unwrap_or("").is_empty() && (j["pending_upload"] == true || j["status"] == "draft" && todo.iter().any(|t| j["id"] == t.as_str()))).count();
-    waiting_from(channel_schedule(s).as_deref(), unposted, autopilot_waiting(jobs, todo), youtube::now_secs(), remote::client_mode())
+    waiting_from(channel_schedule(s).as_ref(), unposted, youtube::now_secs())
 }
 
-fn waiting_from(youtube: Option<&[(u64, String)]>, unposted: usize, local: usize, now: u64, screen: bool) -> Option<usize> {
-    match youtube {
-        Some(v) => Some(v.iter().filter(|(t, _)| *t > now && *t <= now + AHEAD).count() + unposted),
-        None if screen => None,
-        None => Some(local),
-    }
+fn waiting_from(youtube: Option<&youtube::Schedule>, unposted: usize, now: u64) -> Option<usize> {
+    youtube.filter(|y| y.complete).map(|y| on_youtube_waiting(&y.items, now) + unposted)
+}
+
+fn on_youtube_waiting(items: &[(u64, String)], now: u64) -> usize {
+    items.iter().filter(|(t, _)| *t > now && *t <= now + AHEAD).count()
 }
 
 /// Words that say what a title is about (common words dropped, simple plurals folded).
@@ -950,30 +953,83 @@ fn similar_title(a: &str, b: &str) -> bool {
 
 /// A video live in the last 14 days or scheduled on the pinned channel (posted by any computer) about the same thing.
 fn on_channel_lately(s: &Settings, topic: &str) -> Option<String> {
-    let since = youtube::now_secs().saturating_sub(14 * 86400);
-    channel_schedule(s)?.into_iter().filter(|(t, _)| *t >= since).find(|(_, title)| similar_title(topic, title)).map(|(_, title)| title)
+    same_topic(&channel_schedule(s)?.items, topic, youtube::now_secs())
 }
 
-/// Automated work may go ahead here: always on the PC; on a screen only while its PC is off, in the same PC-off stretch
-/// it started in, and the PC itself does not answer when asked right now.
-fn mac_may_post(screen: bool, fallback: bool, same_stretch: bool, pc_answers: impl FnOnce() -> bool) -> bool {
-    !screen || (fallback && same_stretch && !pc_answers())
+fn same_topic(items: &[(u64, String)], topic: &str, now: u64) -> Option<String> {
+    items.iter().filter(|(t, _)| *t >= now.saturating_sub(HISTORY)).find(|(_, title)| similar_title(topic, title)).map(|(_, title)| title.clone())
 }
 
-fn automation_may_run(stretch: u64) -> bool {
-    mac_may_post(remote::client_mode(), remote::fallback(), remote::stretch() == stretch, remote::pc_answers)
+/// What the autopilot does with a made short, by what YouTube has on the channel right now (read fresh).
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Post,
+    /// Not now: tried again next turn.
+    Wait(String),
+    /// Never by itself: it stays in the Library for you to post by hand, with this note.
+    Keep(String),
+}
+
+fn upload_verdict(youtube: Option<&youtube::Schedule>, target: u32, topic: &str, story_part: bool, now: u64) -> Verdict {
+    let Some(y) = youtube.filter(|y| y.complete) else {
+        return Verdict::Wait("can't read all of this channel's uploads from YouTube right now; it tries again next turn".into());
+    };
+    let waiting = on_youtube_waiting(&y.items, now);
+    if waiting >= target as usize {
+        let why = format!("{waiting} shorts are already waiting to go live on the channel (posted from the other computer meanwhile)");
+        // A story part is never skipped: it waits for its slot.
+        return if story_part { Verdict::Wait(why) } else { Verdict::Keep(format!("Not posted: {why}. Post it by hand if you still want it")) };
+    }
+    match same_topic(&y.items, topic, now).filter(|_| !story_part) {
+        Some(t) => Verdict::Keep(format!("Not posted: “{t}” went on the channel meanwhile (live or scheduled in the last 14 days). Post it by hand if you still want it")),
+        None => Verdict::Post,
+    }
+}
+
+/// Automated work may go ahead here: always on the PC; on a screen only while it may automate (its PC seen down
+/// behind a working relay), in the same PC-off stretch the short belongs to, and seen down again right now.
+fn mac_may_post(screen: bool, automating: bool, same_stretch: bool, pc_down: impl FnOnce() -> bool) -> bool {
+    !screen || (automating && same_stretch && pc_down())
+}
+
+/// `stretch`: the PC-off stretch the work belongs to ("" = none, never the current one).
+fn automation_may_run(stretch: &str) -> bool {
+    mac_may_post(remote::client_mode(), remote::may_automate(), !stretch.is_empty() && remote::stretch() == stretch, remote::pc_seen_down)
 }
 
 #[cfg(test)]
 #[test]
 fn one_count_from_youtube_and_no_guessing_on_a_mac() {
     let now = 1_800_000_000;
-    let yt = [(now - 3600, "live an hour ago".to_string()), (now + 3600, "the Mac's, later today".into()), (now + 86400, "the PC's, tomorrow".into()), (now + 30 * 86400, "weeks out".into())];
+    let items = vec![(now - 3600, "live an hour ago".to_string()), (now + 3600, "the Mac's, later today".into()), (now + 86400, "the PC's, tomorrow".into()), (now + 30 * 86400, "weeks out".into())];
+    let yt = youtube::Schedule { items: items.clone(), complete: true };
     // YouTube's own list counts whatever computer posted it, plus this computer's made-but-not-posted shorts.
-    assert_eq!(waiting_from(Some(&yt), 1, 0, now, false), Some(3));
-    assert_eq!(waiting_from(Some(&yt), 0, 9, now, true), Some(2), "the local count is not used while YouTube answers");
-    // YouTube could not be asked: the PC keeps to its own count; a Mac makes nothing extra.
-    assert_eq!((waiting_from(None, 0, 2, now, false), waiting_from(None, 0, 2, now, true)), (Some(2), None));
+    assert_eq!(waiting_from(Some(&yt), 1, now), Some(3));
+    assert_eq!(waiting_from(Some(&yt), 0, now), Some(2));
+    // YouTube unreadable, or only part of the channel read: nothing to count by, on the PC and the Mac alike.
+    assert_eq!(waiting_from(None, 0, now), None);
+    assert_eq!(waiting_from(Some(&youtube::Schedule { items, complete: false }), 0, now), None);
+}
+
+#[cfg(test)]
+#[test]
+fn right_before_an_upload_youtube_decides() {
+    let now = 1_800_000_000;
+    let yt = |items: Vec<(u64, &str)>| youtube::Schedule { items: items.into_iter().map(|(t, x)| (t, x.to_string())).collect(), complete: true };
+    let one = yt(vec![(now + 3600, "Why cats purr")]);
+    assert_eq!(upload_verdict(Some(&one), 2, "How octopuses see colour", false, now), Verdict::Post);
+    // The other computer filled the slots meanwhile: kept for you, never posted by itself (a story part waits).
+    let full = yt(vec![(now + 3600, "a"), (now + 7200, "b")]);
+    assert!(matches!(upload_verdict(Some(&full), 2, "How octopuses see colour", false, now), Verdict::Keep(n) if n.starts_with("Not posted: 2 shorts")));
+    assert!(matches!(upload_verdict(Some(&full), 2, "Part 3", true, now), Verdict::Wait(_)));
+    // The same topic went up meanwhile (a story part's title repeats its series, so it is not compared).
+    assert!(matches!(upload_verdict(Some(&one), 2, "why do cats purr", false, now), Verdict::Keep(n) if n.contains("“Why cats purr” went on the channel")));
+    assert_eq!(upload_verdict(Some(&one), 2, "why do cats purr", true, now), Verdict::Post);
+    // Can't read it all: nothing goes up this turn.
+    assert!(matches!(upload_verdict(None, 2, "x", false, now), Verdict::Wait(_)));
+    assert!(matches!(upload_verdict(Some(&youtube::Schedule { items: vec![], complete: false }), 2, "x", false, now), Verdict::Wait(_)));
+    // Older than 14 days does not block a topic.
+    assert_eq!(upload_verdict(Some(&yt(vec![(now - 15 * 86400, "Why cats purr")])), 2, "why do cats purr", false, now), Verdict::Post);
 }
 
 #[cfg(test)]
@@ -991,10 +1047,10 @@ fn the_same_topic_is_not_made_twice() {
 #[test]
 fn a_mac_posts_only_while_the_pc_is_off() {
     assert!(mac_may_post(false, false, false, || panic!("the PC never asks itself")));
-    assert!(mac_may_post(true, true, true, || false), "PC off: the Mac's own autopilot posts");
-    assert!(!mac_may_post(true, true, true, || true), "the PC answered again: what the Mac made is handed off, not posted");
-    assert!(!mac_may_post(true, true, false, || false), "the PC was back in between: made in an earlier stretch, not posted");
-    assert!(!mac_may_post(true, false, true, || false), "not falling back: never");
+    assert!(mac_may_post(true, true, true, || true), "PC seen down: the Mac's own autopilot posts");
+    assert!(!mac_may_post(true, true, true, || false), "the PC answered again (or the relay is gone): handed off, not posted");
+    assert!(!mac_may_post(true, true, false, || true), "made in another stretch, or before a restart: not posted");
+    assert!(!mac_may_post(true, false, true, || true), "relay unreachable: manual makes only, no automation");
 }
 
 const HANDED_OFF: &str = "Made while the PC was off: post it by hand";
@@ -1009,7 +1065,7 @@ fn hand_off(app: &AppHandle, ids: &[String]) {
             continue;
         }
         if st.status == "draft" {
-            st.error = HANDED_OFF.into();
+            (st.error, st.by_hand) = (HANDED_OFF.into(), true);
             made += 1;
         } else if st.status == "queued" {
             (st.status, st.error) = ("failed".into(), "Not made: the PC came back and plans this channel again".into());
@@ -1022,9 +1078,24 @@ fn hand_off(app: &AppHandle, ids: &[String]) {
     auto::save_pilot(&p);
     if made > 0 {
         logger(app.clone())(&format!("⏳ {made} short(s) made on this Mac while the PC was off are not posted: {HANDED_OFF}"));
-        let _ = show_notification(&app.config().identifier, "Made while the PC was off", &format!("{made} short(s) wait in this Mac's Library. Post them by hand."));
-        let _ = app.emit("jobs-changed", ());
+        notify_by_hand(app, made);
     }
+}
+
+/// A made short the autopilot will not post after all: it stays in the Library with `note`, for you to post by hand.
+fn keep_by_hand(app: &AppHandle, id: &str, note: &str) {
+    if let Ok(mut st) = pipeline::load_state(id) {
+        (st.error, st.by_hand) = (note.into(), true);
+        let _ = pipeline::save_state(id, &st);
+    }
+    logger(app.clone())(&format!("⏳ {note}"));
+    notify_by_hand(app, 1);
+}
+
+fn notify_by_hand(app: &AppHandle, made: usize) {
+    let (title, place) = if remote::client_mode() { ("Made while the PC was off", "this Mac's Library") } else { ("Not posted by the autopilot", "the Library") };
+    let _ = show_notification(&app.config().identifier, title, &format!("{made} short(s) wait in {place}. Post them by hand."));
+    let _ = app.emit("jobs-changed", ());
 }
 
 /// The autopilot's settings for the pinned channel. On a screen they are the PC's, as last copied (never its own,
@@ -1087,7 +1158,7 @@ fn posting_hours(s: &Settings) -> String {
 fn next_release(s: &Settings) -> String {
     let now = youtube::now_secs();
     // What YouTube has scheduled counts too, whichever computer posted it, so the PC and its screen never double a slot.
-    let theirs: Vec<u64> = channel_schedule(s).unwrap_or_default().into_iter().map(|(t, _)| t).collect();
+    let theirs: Vec<u64> = channel_schedule(s).map(|y| y.items.into_iter().map(|(t, _)| t).collect()).unwrap_or_default();
     let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
         .filter_map(youtube::parse_rfc3339).chain(theirs).filter(|t| *t <= now + AHEAD).max();
     youtube::to_rfc3339(auto::next_post(target(s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &posting_hours(s)))
@@ -1099,6 +1170,8 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
     let (day, minute) = auto::local_now(ap.tz_offset_min);
     Some(if !pilot_on(s) && remote::client_mode() {
         "not automated on the PC (or its plan is not copied to this Mac yet)".into()
+    } else if remote::client_mode() && !remote::may_automate() {
+        "Can't see the PC, so automation waits: it may still be running there".into()
     } else if !pilot_on(s) {
         "not automated: turn it on in Autopilot".into()
     } else if !ap.enabled {
@@ -1117,7 +1190,7 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
         format!("waiting for its making hours ({})", making_hours(s))
     } else {
         match shared_waiting(s, jobs, todo) {
-            None => "can't read this channel's schedule from YouTube, so it makes nothing extra until it can".into(),
+            None => "can't read all of this channel's uploads from YouTube, so it makes nothing new this turn; it tries again next turn".into(),
             Some(waiting) if waiting >= target(s) as usize => format!("{waiting} shorts waiting to go live: a day's worth"),
             Some(_) => return None,
         }
@@ -1133,16 +1206,13 @@ fn autopilot_held(s: &Settings) -> bool {
 /// first decides whether to continue a story that is catching on or start a new one.
 fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
     let stretch = remote::stretch();
-    if autopilot_held(&pilot_settings()) || !automation_may_run(stretch) {
+    if autopilot_held(&pilot_settings()) || !automation_may_run(&stretch) {
         return Ok(());
     }
     let Ok(_busy) = Busy::wait("Autopilot") else { return Ok(()) };
     let s = pilot_settings();
-    // The wait can be long: the hours may have ended or the switch gone off. What YouTube has for this channel is asked
-    // again once a turn, so the other computer's latest shorts count.
-    forget_schedule();
     if autopilot_held(&s) {
-        return Ok(());
+        return Ok(()); // the wait can be long: the hours may have ended or the switch gone off
     }
     let log = logger(app.clone());
     if !remote::client_mode() {
@@ -1187,6 +1257,13 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
     let topic = pipeline::load_state(&id).map(|j| j.topic).unwrap_or_default();
     let story_part = story_part(&id).is_some();
     let ready = pipeline::load_state(&id).is_ok_and(|j| j.status == "draft");
+    if !ready {
+        // About to make one: what YouTube has on the channel now (read fresh, once), so the other computer's latest count.
+        forget_schedule();
+        if autopilot_held(&s) {
+            return Ok(());
+        }
+    }
     if !ready && !story_part {
         // The same topic went up lately (from this computer or the other one): not made twice.
         if let Some(t) = on_channel_lately(&s, &topic) {
@@ -1203,15 +1280,17 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
         }
     }
     // A screen makes nothing once its PC answers again (asked of the PC right now).
-    if !ready && !automation_may_run(stretch) {
+    if !ready && !automation_may_run(&stretch) {
         return Ok(());
     }
     if !ready && remote::client_mode() {
         if let Ok(mut st) = pipeline::load_state(&id) {
-            st.mac_auto = true;
+            (st.mac_auto, st.mac_stretch) = (true, stretch.clone());
             let _ = pipeline::save_state(&id, &st);
         }
     }
+    // The PC-off stretch the short was made in (a screen posts only its own stretch's; "" on the PC, where it is unused).
+    let made_in = pipeline::load_state(&id).map(|j| j.mac_stretch).unwrap_or_default();
     let made = ready || run_queue(app, &s, "script", std::slice::from_ref(&id), &log, |_, _| Ok(())) == 1;
     // Ok(true) = done with this short, Ok(false) = keep it for a later turn without counting a failure.
     let result: anyhow::Result<bool> = if llm::cancelled() {
@@ -1221,27 +1300,25 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
     } else if !may_publish(&s, &id, &log) {
         // A held-back short stays in the Library for you; a held-back story part stops its series until you look.
         if story_part { Err(anyhow::anyhow!("story part “{topic}” is held back: check it in the Library")) } else { Ok(true) }
-    } else if !automation_may_run(stretch) {
-        // The PC came back while this screen made it: the screen never posts it.
-        hand_off(app, std::slice::from_ref(&id));
-        Ok(true)
     } else {
-        // The next posting time after this channel's latest one in the next few days.
-        let at = next_release(&s);
-        match upload_one(&s, &UploadItem { id: id.clone(), privacy: "private".into(), publish_at: Some(at.clone()) }, &log) {
-            Ok(()) => {
-                let up = pipeline::load_state(&id).map(|j| !j.video_id.is_empty()).unwrap_or(false);
-                let mut st = auto::pilot();
-                st["last"] = if up { format!("“{topic}” scheduled for {at}") } else { format!("“{topic}” queued for YouTube's upload limit") }.into();
-                auto::save_pilot(&st);
-                Ok(true)
-            }
-            // YouTube's quota: not the short's fault. It is kept and goes up after the reset.
-            Err(e) if quota_out() => {
-                log(&format!("⏳ Autopilot · {title}: “{topic}” is made and waits for YouTube's quota reset ({e:#})"));
+        // Right before posting, YouTube decides (read fresh): the other computer may have filled the slot or posted the
+        // same topic meanwhile. Then a screen asks the PC once more.
+        forget_schedule();
+        match upload_verdict(channel_schedule(&s).as_ref(), target(&s), &topic, story_part, youtube::now_secs()) {
+            Verdict::Wait(why) => {
+                log(&format!("⏳ Autopilot · {title}: “{topic}” is made and not posted yet: {why}"));
                 Ok(false)
             }
-            Err(e) => Err(e),
+            Verdict::Keep(note) => {
+                keep_by_hand(app, &id, &note);
+                Ok(true)
+            }
+            // The PC came back while this screen made it, or it was made in another stretch: the screen never posts it.
+            Verdict::Post if !automation_may_run(&made_in) => {
+                hand_off(app, std::slice::from_ref(&id));
+                Ok(true)
+            }
+            Verdict::Post => post_now(&s, &id, &topic, title, &log),
         }
     };
     // Done, or failed twice (it stays in the Library; story parts are retried, never skipped).
@@ -1260,6 +1337,26 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
     let _ = app.emit("jobs-changed", ());
     let _ = app.emit("autopilot-changed", ());
     result.map(|_| ())
+}
+
+/// Schedules a made short at the channel's next posting time after its latest one in the next few days (by the fresh
+/// read just made). Ok(false): YouTube's quota is out; it is kept and goes up after the reset.
+fn post_now(s: &Settings, id: &str, topic: &str, title: &str, log: &dyn Fn(&str)) -> anyhow::Result<bool> {
+    let at = next_release(s);
+    match upload_one(s, &UploadItem { id: id.to_string(), privacy: "private".into(), publish_at: Some(at.clone()) }, log) {
+        Ok(()) => {
+            let up = pipeline::load_state(id).map(|j| !j.video_id.is_empty()).unwrap_or(false);
+            let mut st = auto::pilot();
+            st["last"] = if up { format!("“{topic}” scheduled for {at}") } else { format!("“{topic}” queued for YouTube's upload limit") }.into();
+            auto::save_pilot(&st);
+            Ok(true)
+        }
+        Err(e) if quota_out() => {
+            log(&format!("⏳ Autopilot · {title}: “{topic}” is made and waits for YouTube's quota reset ({e:#})"));
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Every minute: one autopilot turn per channel, in turn, so every channel keeps up and your own tasks get turns too.

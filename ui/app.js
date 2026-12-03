@@ -30,6 +30,8 @@ const PC_ONLY = new Set(['save_settings', 'setup_flux', 'setup_gpu_voice', 'setu
 const PC_ONLY_OFF = "Settings and setup live on the PC. It's off right now; try again when it's back.";
 // The PC can't be reached (not merely signed out): this computer makes shorts itself until it answers again.
 const UNREACHABLE = new Set(['relay', 'pc_off', 'closed', 'error']);
+// Only with the PC itself seen down behind a working relay does this Mac automate: otherwise the PC may still be running.
+const AUTOMATES = new Set(['pc_off', 'closed']);
 // After a call to the PC failed, only these are tried again here: they only read, so running them twice is harmless.
 // Anything else may already have reached the PC, and doing it here too could post or delete twice.
 const READS = new Set(['get_settings', 'app_info', 'list_jobs', 'list_channels', 'usage_summary', 'list_models', 'kokoro_voices', 'piper_voices', 'gpu_status',
@@ -362,13 +364,13 @@ function checkWhere() {
     const here = !!REMOTE && UNREACHABLE.has(where.state);
     // Rust lets this computer work only while the window says so; work already running here finishes here.
     // Rust also asks the PC itself (through the same address) right before its autopilot makes or posts anything.
-    if (here && !fallback) fallback = !!(await tauriInvoke('remote_fallback', { on: true, host: REMOTE.host }).catch(() => false));
+    if (here && (!fallback || where.state !== was)) fallback = !!(await tauriInvoke('remote_fallback', { on: true, host: REMOTE.host, state: where.state }).catch(() => false));
     if (!here && (fallback || !was)) {
       fallback = false;
-      await tauriInvoke('remote_fallback', { on: false, host: REMOTE ? REMOTE.host : null }).catch(() => {});
+      await tauriInvoke('remote_fallback', { on: false, host: REMOTE ? REMOTE.host : null, state: where.state }).catch(() => {});
     }
     renderWhere();
-    if ((was && was !== 'pc' && where.state === 'pc') || fallback !== wasHere) {
+    if ((was && was !== 'pc' && where.state === 'pc') || fallback !== wasHere || (fallback && AUTOMATES.has(was) !== AUTOMATES.has(where.state))) {
       loadJobs();
       loadRemote();
       if (pilotShown()) loadPilot();
@@ -386,13 +388,19 @@ function renderWhere() {
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
-    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; the autopilot runs here by the PC's plan for the channels the PC automates, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
+    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; ${AUTOMATES.has(w.state) ? "the autopilot runs here by the PC's plan for the channels the PC automates" : "automation waits, since the PC can't be seen and may still be running"}, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
     : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
   $('#whereText').textContent = text;
 }
 
-/** For a phone signed in here (remote_where): where its work runs right now. */
+/** For a phone signed in here (remote_where): where its work runs right now, and who writes this Mac's scripts while
+    the PC is off (the choice only: auto, codex, claude or ollama). */
 async function whereNow() {
+  const w = await whereRuns();
+  const writer = await tauriInvoke('remote_writer', {}).catch(() => 'auto');
+  return { ...w, writer: ['auto', 'codex', 'claude', 'ollama'].includes(writer) ? writer : 'auto' };
+}
+async function whereRuns() {
   if (REMOTE) {
     if (!where.state) await checkWhere();
     const gpu = where.gpu ? where.gpu.name || (where.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
@@ -747,7 +755,7 @@ function subline(j) {
   if (j.status === 'generating') return j.stage || 'Generating…';
   if (j.status === 'queued') return 'Waiting in the queue';
   if (j.status === 'flow') return flowBusy.get(j.id) || 'Waiting on the Flow page';
-  if (j.mac_auto && j.error && !j.video_id) return j.error;
+  if ((j.mac_auto || j.by_hand) && j.error && !j.video_id) return j.error;
   return `Made ${fmt(new Date(j.created * 1000))}`;
 }
 const PUBLISHED = ['uploaded', 'scheduled'];
@@ -2674,6 +2682,7 @@ function renderMacPilot(r) {
   const box = $('#apMac');
   box.classList.toggle('hidden', !(REMOTE && fallback));
   if (!(REMOTE && fallback)) return;
+  if (!AUTOMATES.has(where.state)) return ($('#apMacText').textContent = "Can't see the PC, so automation waits: it may still be running there. What you make by hand is made on this Mac.");
   const on = arr(r.channels).filter((c) => c.on), now = on.filter((c) => !c.hold);
   const head = on.length ? `PC is off: this Mac is running automation for ${on.length} channel${on.length > 1 ? 's' : ''} with Mac models` : "PC is off: no channel the PC automates has its plan on this Mac yet, so nothing is automated here";
   const doing = now.length ? `Making now: ${now.map((c) => `${c.title || c.id}${c.making ? ` (${c.making} lined up)` : ''}`).join(', ')}` : on.length ? `Waiting: ${on.map((c) => `${c.title || c.id}: ${c.hold}`).join(' · ')}` : '';

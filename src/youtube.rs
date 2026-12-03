@@ -945,6 +945,29 @@ fn rfc3339(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_channels_history_is_read_far_enough_or_marked_incomplete() {
+        use super::collect_uploads;
+        let day = 86400;
+        let now = 100 * day;
+        // Page n holds 50 uploads, one every 3 hours going back from now.
+        let page = |n: usize| (0..50).map(|i| { let t = now - ((n * 50 + i) as u64) * 3 * 3600; (t, t + day, format!("short {}", n * 50 + i)) }).collect::<Vec<_>>();
+        let mut asked = vec![];
+        let r = collect_uploads(now - 14 * day, 6, |tok| {
+            let n = tok.map_or(0, |t| t.parse().unwrap());
+            asked.push(n);
+            Ok((page(n), Some((n + 1).to_string())))
+        }).unwrap();
+        assert!(r.complete && asked == [0, 1, 2], "stops once a page reaches back 14 days (6.25 days a page)");
+        assert_eq!(r.items.len(), 150);
+        // Every page still inside the 14 days and more to come: the cap makes it incomplete.
+        let r = collect_uploads(0, 6, |_| Ok((page(0), Some("more".into())))).unwrap();
+        assert!(!r.complete && r.items.len() == 300);
+        // The last page: complete. A failed page: no answer at all.
+        assert!(collect_uploads(0, 6, |_| Ok((vec![], None))).unwrap().complete);
+        assert!(collect_uploads(0, 6, |t| if t.is_none() { Ok((page(0), Some("1".into()))) } else { anyhow::bail!("HTTP 500") }).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1091,22 +1114,66 @@ pub fn analytics(s: &Settings) -> Result<Value> {
               "hidden_subs": c["statistics"]["hiddenSubscriberCount"], "list": list, "history": hist}))
 }
 
-/// This channel's latest 50 uploads as YouTube has them, scheduled ones included (only the owner sees those): when each
-/// goes or went live (Unix seconds) and its title. Whatever computer posted them, so the PC and its screen share one
-/// count. 3 quota units.
-pub fn schedule(s: &Settings) -> Result<Vec<(u64, String)>> {
-    let ch = get(s, "channels", &[("part", "contentDetails"), ("mine", "true")])?;
-    let uploads = ch["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str().context("no uploads playlist")?.to_string();
-    let items = get(s, "playlistItems", &[("part", "contentDetails"), ("playlistId", &uploads), ("maxResults", "50")])?;
-    let ids: Vec<&str> = items["items"].as_array().into_iter().flatten().filter_map(|i| i["contentDetails"]["videoId"].as_str()).collect();
-    if ids.is_empty() {
-        return Ok(vec![]);
+/// What YouTube has on a channel, whatever computer posted it: (when each goes or went live, title). `complete` = every
+/// upload since the asked day was seen; otherwise (too many pages) part of it is missing.
+#[derive(Clone)]
+pub struct Schedule {
+    pub items: Vec<(u64, String)>,
+    pub complete: bool,
+}
+
+/// Pages of 50 uploads read at most: plenty for 14 days of shorts.
+pub const SCHEDULE_PAGES: usize = 6;
+
+/// This channel's uploads added since `since` (Unix seconds), scheduled ones included (only the owner sees those),
+/// newest first, page by page. 1 quota unit, plus 2 a page.
+pub fn schedule(s: &Settings, since: u64) -> Result<Schedule> {
+    static UPLOADS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+    let ch = crate::settings::active_channel();
+    let known = UPLOADS.lock().unwrap().as_ref().and_then(|m| m.get(&ch).cloned());
+    let uploads = match known {
+        Some(u) => u,
+        None => {
+            let c = get(s, "channels", &[("part", "contentDetails"), ("mine", "true")])?;
+            let u = c["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str().context("no uploads playlist")?.to_string();
+            UPLOADS.lock().unwrap().get_or_insert_with(HashMap::new).insert(ch, u.clone());
+            u
+        }
+    };
+    collect_uploads(since, SCHEDULE_PAGES, |token| {
+        let mut q = vec![("part", "snippet,contentDetails"), ("playlistId", uploads.as_str()), ("maxResults", "50")];
+        if let Some(t) = token {
+            q.push(("pageToken", t));
+        }
+        let page = get(s, "playlistItems", &q)?;
+        let items = page["items"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<&str> = items.iter().filter_map(|i| i["contentDetails"]["videoId"].as_str()).collect();
+        let vids = if ids.is_empty() { json!({}) } else { get(s, "videos", &[("part", "snippet,status"), ("id", &ids.join(","))])? };
+        let rows = items.iter().filter_map(|i| {
+            let id = i["contentDetails"]["videoId"].as_str()?;
+            let v = vids["items"].as_array()?.iter().find(|v| v["id"] == id)?;
+            let live = v["status"]["publishAt"].as_str().and_then(parse_rfc3339).or_else(|| v["snippet"]["publishedAt"].as_str().and_then(parse_rfc3339))?;
+            let added = i["snippet"]["publishedAt"].as_str().and_then(parse_rfc3339).unwrap_or(live);
+            Some((added, live, v["snippet"]["title"].as_str().unwrap_or("").to_string()))
+        }).collect();
+        Ok((rows, page["nextPageToken"].as_str().map(String::from)))
+    })
+}
+
+/// Reads pages (`page(token)` = (added, live, title) rows and the next page's token) until one reaches back past
+/// `since` or there are no more; `cap` pages at most, else incomplete. A failed page fails the whole read.
+fn collect_uploads(since: u64, cap: usize, mut page: impl FnMut(Option<&str>) -> Result<(Vec<(u64, u64, String)>, Option<String>)>) -> Result<Schedule> {
+    let (mut items, mut token) = (vec![], None::<String>);
+    for _ in 0..cap {
+        let (rows, next) = page(token.as_deref())?;
+        let reached = rows.iter().any(|r| r.0 < since);
+        items.extend(rows.into_iter().map(|(_, live, title)| (live, title)));
+        match next {
+            Some(n) if !reached => token = Some(n),
+            _ => return Ok(Schedule { items, complete: true }),
+        }
     }
-    let vids = get(s, "videos", &[("part", "snippet,status"), ("id", &ids.join(","))])?;
-    Ok(vids["items"].as_array().into_iter().flatten().filter_map(|v| {
-        let at = v["status"]["publishAt"].as_str().and_then(parse_rfc3339).or_else(|| v["snippet"]["publishedAt"].as_str().and_then(parse_rfc3339))?;
-        Some((at, v["snippet"]["title"].as_str().unwrap_or("").to_string()))
-    }).collect())
+    Ok(Schedule { items, complete: false })
 }
 
 /// YouTube's own "trending now" chart for a country (optionally one category), Shorts-length first. 1 quota unit.

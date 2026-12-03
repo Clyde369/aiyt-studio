@@ -70,9 +70,11 @@ static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Where this screen reaches its PC (the relay or the PC), for checking it again right before automated work.
 static PC_HOST: Mutex<String> = Mutex::new(String::new());
-/// Counts every switch between the PC and this screen: what the screen's autopilot made in one PC-off stretch is never
-/// posted by it in a later one.
-static STRETCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// This PC-off stretch (random, new each time the screen falls back; "" while it doesn't). Kept on every short the
+/// screen's autopilot makes: one made in another stretch, or before a restart, is never posted by it.
+static STRETCH: Mutex<String> = Mutex::new(String::new());
+/// The window saw the PC itself down behind a working relay (not merely the relay gone): only then may this screen automate.
+static AUTOMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn conf_path() -> std::path::PathBuf {
     config_dir().join("remote.json")
@@ -326,27 +328,56 @@ pub fn fallback() -> bool {
     FALLBACK.load(std::sync::atomic::Ordering::SeqCst) && client_mode()
 }
 
-pub fn set_fallback(on: bool, host: Option<&str>) {
+/// `state` is what the window's last look for the PC found (remote::probe).
+pub fn set_fallback(on: bool, host: Option<&str>, state: &str) {
     if let Some(h) = host {
         *PC_HOST.lock().unwrap() = h.trim().to_string();
     }
-    if FALLBACK.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
-        STRETCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    AUTOMATE.store(on && automates(state), std::sync::atomic::Ordering::SeqCst);
+    let was = FALLBACK.swap(on, std::sync::atomic::Ordering::SeqCst);
+    let mut st = STRETCH.lock().unwrap();
+    *st = next_stretch(was, on, &st);
+}
+
+fn next_stretch(was: bool, on: bool, current: &str) -> String {
+    match (was, on) {
+        (false, true) => random_hex(8),
+        (_, false) => String::new(),
+        (true, true) => current.to_string(),
     }
 }
 
-pub fn stretch() -> u64 {
-    STRETCH.load(std::sync::atomic::Ordering::SeqCst)
+pub fn stretch() -> String {
+    STRETCH.lock().unwrap().clone()
 }
 
-/// AIYT Studio on the PC answers right now (asked through the relay). Not knowing where the PC is counts as an
-/// answer: automated work on this screen then waits rather than risk doing the PC's work twice.
-pub fn pc_answers() -> bool {
+/// Only a PC seen down behind a relay that answers ("pc_off"), or up with the app closed ("closed"), is surely not
+/// automating: with the relay gone or an odd answer it may still be running, so a screen automates nothing.
+pub fn automates(state: &str) -> bool {
+    matches!(state, "pc_off" | "closed")
+}
+
+/// This screen may automate now, by the window's last look.
+pub fn may_automate() -> bool {
+    fallback() && AUTOMATE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Asked again right before a screen's automated make or upload: the relay answers and the PC's app behind it does not.
+/// Anything else (no address, the relay gone, the PC answering) counts as "the PC may be working".
+pub fn pc_seen_down() -> bool {
+    use std::net::ToSocketAddrs;
     let host = PC_HOST.lock().unwrap().clone();
     if lan_host(&host).is_err() {
-        return true;
+        return false;
     }
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build().get(&format!("http://{host}:{PORT}/challenge")).set("Origin", "tauri://localhost").call().is_ok()
+    let Some(addr) = (host.as_str(), PORT).to_socket_addrs().ok().and_then(|mut a| a.next()) else { return false };
+    let relay = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok();
+    let answered = relay && ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build().get(&format!("http://{host}:{PORT}/challenge")).set("Origin", "tauri://localhost").call().is_ok();
+    down_behind_relay(relay, answered)
+}
+
+fn down_behind_relay(relay: bool, answered: bool) -> bool {
+    relay && !answered
 }
 
 /// Who writes scripts and titles on this screen while the PC is off: auto (ChatGPT, then Claude, then local), or one
@@ -764,6 +795,23 @@ mod tests {
         assert!(!challenge_ok(&n, me, now + 31), "works only once");
         assert!(!challenge_ok(&make_challenge(me, now), me, now + 61), "expires after a minute");
         assert_ne!(computer(ip("192.168.1.2")), computer(ip("192.168.1.3")));
+    }
+
+    #[test]
+    fn a_screen_automates_only_with_the_pc_seen_down() {
+        assert!(automates("pc_off") && automates("closed"));
+        for st in ["relay", "error", "pc", "signin", "expired", ""] {
+            assert!(!automates(st), "{st}: the PC may still be working");
+        }
+        assert!(down_behind_relay(true, false));
+        assert!(!down_behind_relay(false, false), "relay gone: can't see the PC");
+        assert!(!down_behind_relay(true, true), "the PC answers");
+        // A new random stretch each time it falls back; none while it doesn't.
+        let a = next_stretch(false, true, "");
+        assert_eq!(next_stretch(true, true, &a), a, "still the same stretch");
+        assert_eq!(next_stretch(true, false, &a), "");
+        let b = next_stretch(false, true, "");
+        assert!(a.len() == 16 && b.len() == 16 && a != b);
     }
 
     #[test]
