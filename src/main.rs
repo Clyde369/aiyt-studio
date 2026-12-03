@@ -894,9 +894,6 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
                 story::next_parts(&s, 1, &log)?
             } else {
                 log(&format!("⚙ Autopilot · {title}: planning {need} shorts…"));
-                if let Err(e) = brain::learn(&s, title, false, &log) {
-                    log(&format!("  today's review skipped: {e:#}"));
-                }
                 brain::ideas(need, &log, &|t| fresh_topics(t, &log), &|n| find_shorts(&s, n, director::MAX_PER_DAY, false, &log))?
             };
             let _ = app.emit("jobs-changed", ());
@@ -907,6 +904,10 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
             ids.into_iter().next().ok_or_else(|| anyhow::anyhow!("no new ideas found"))?
         }
     };
+    // Planning can take a while: the hours, limits and switch are checked again before anything is made.
+    if autopilot_held(&Settings::load()) {
+        return Ok(());
+    }
     if !todo.contains(&id) {
         todo.push(id.clone());
         let mut st = auto::pilot();
@@ -971,6 +972,13 @@ fn autopilot_loop(app: AppHandle) {
             continue; // each channel's own making hours are checked in its turn
         }
         each_channel(|c| {
+            // Once a day, inside its making hours: review what came back, whatever else it is doing.
+            let s = Settings::load();
+            if !s.story.enabled && target(&s) > 0 && youtube::is_connected() && auto::in_hours(&making_hours(&s), auto::local_now(s.autopilot.tz_offset_min).1) {
+                if let Err(e) = brain::learn(&s, &c.title, false, &logger(app.clone())) {
+                    logger(app.clone())(&format!("  {}: today's review not finished: {e:#}", c.title));
+                }
+            }
             if let Err(e) = autopilot_turn(&app, &c.title) {
                 logger(app.clone())(&format!("✖ Autopilot · {}: {e:#}", c.title));
                 auto::pilot_failed(Settings::load().autopilot.tz_offset_min);
@@ -1102,11 +1110,11 @@ async fn brain_set(id: String, per_day: Option<u32>, hours: String, post_hours: 
     blocking(move || {
         anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "unknown channel");
         let _pin = settings::pin_channel(&id);
+        let mix = mix.map(|m| brain::ARMS.map(|a| m[a].as_f64().unwrap_or(-1.0)));
+        anyhow::ensure!(mix.is_none_or(|m| m.iter().all(|x| (0.0..=100.0).contains(x)) && (m.iter().sum::<f64>() - 100.0).abs() < 0.5), "the mix must add up to 100%");
         let mut s = Settings::load();
         (s.pilot_per_day, s.pilot_hours, s.pilot_post_hours) = (per_day.map(|n| n.min(20)), hours.trim().into(), post_hours.trim().into());
         s.save()?;
-        let mix = mix.map(|m| brain::ARMS.map(|a| m[a].as_f64().unwrap_or(-1.0)));
-        anyhow::ensure!(mix.is_none_or(|m| m.iter().all(|x| (0.0..=100.0).contains(x)) && (m.iter().sum::<f64>() - 100.0).abs() < 0.5), "the mix must add up to 100%");
         brain::set_mix(mix, locked)
     })
     .await

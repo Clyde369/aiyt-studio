@@ -138,19 +138,24 @@ pub fn evaluate(v: &mut Value, views: &std::collections::HashMap<String, f64>, n
             let s: Vec<f64> = exps.iter().filter(|x| x["arm"] == "variant" && x["variable"] == var.as_str()).filter_map(|x| x["score"].as_f64()).collect();
             let Some(m) = mean(&s).filter(|_| s.len() >= ENOUGH) else { continue };
             let pct = ((m / hit - 1.0) * 100.0).round();
-            if m >= hit * 1.2 {
-                v["adopted"].as_array_mut().map(|a| a.push(json!(var)));
+            let verdict = if m >= hit * 1.2 {
                 notes.push(format!("Keeping “{var}”: {pct:+}% views at 24 hours over {} shorts compared with the proven formula", s.len()));
+                "adopted"
             } else if m <= hit * 0.9 || s.len() >= 2 * ENOUGH {
-                v["dropped"].as_array_mut().map(|a| a.push(json!(var)));
                 notes.push(format!("Dropping “{var}”: {pct:+}% views at 24 hours over {} shorts, not better than the proven formula", s.len()));
-            }
+                "dropped"
+            } else {
+                continue; // not clear yet: it keeps testing it
+            };
+            v[verdict].as_array_mut().map(|a| a.push(json!(var)));
             if v["next_test"]["variable"] == var.as_str() {
                 v["next_test"] = Value::Null;
             }
         }
     }
-    if v["locked"] != true {
+    let scored = exps.iter().filter(|e| e["score"].is_number()).count() as u64;
+    if v["locked"] != true && scored > v["mix_basis"].as_u64().unwrap_or(0) {
+        v["mix_basis"] = json!(scored);
         let mut mix = [0.0f64; 3];
         for (i, a) in ARMS.iter().enumerate() {
             mix[i] = v["mix"][*a].as_f64().unwrap_or(0.0);
@@ -163,13 +168,30 @@ pub fn evaluate(v: &mut Value, views: &std::collections::HashMap<String, f64>, n
         if let (Some(hit), Some(var)) = (avg[0], avg[1]) {
             if var >= hit * 1.2 { nudge(1, true, 10.0, 40.0) } else if var <= hit * 0.8 { nudge(1, false, 10.0, 40.0) }
         }
-        mix[0] = 100.0 - mix[1] - mix[2];
+        mix = bounded(mix);
         if mix != before {
             notes.push(format!("Mix is now {:.0}% proven / {:.0}% variants / {:.0}% new ideas (was {:.0} / {:.0} / {:.0})", mix[0], mix[1], mix[2], before[0], before[1], before[2]));
             v["mix"] = json!({"hit": mix[0], "variant": mix[1], "test": mix[2]});
         }
     }
     notes
+}
+
+/// Proven 30-70%, variants and new ideas 0-40% each, adding up to 100: proven absorbs the difference first.
+fn bounded(m: [f64; 3]) -> [f64; 3] {
+    let (mut var, mut test) = (m[1].clamp(0.0, 40.0), m[2].clamp(0.0, 40.0));
+    let mut hit = 100.0 - var - test;
+    if hit < 30.0 {
+        let over = 30.0 - hit;
+        let cut = |x: &mut f64, by: f64| { let d = by.min(*x); *x -= d; d };
+        let rest = over - if test >= var { cut(&mut test, over) } else { cut(&mut var, over) };
+        let _ = if test >= var { cut(&mut var, rest) } else { cut(&mut test, rest) };
+        hit = 100.0 - var - test;
+    } else if hit > 70.0 {
+        test += hit - 70.0;
+        hit = 70.0;
+    }
+    [hit, var, test]
 }
 
 /// 24-hour views of this channel's autopilot shorts, and the channel's normal (median 24-hour views of its recent shorts).
@@ -192,21 +214,28 @@ fn results(v: &Value) -> (std::collections::HashMap<String, f64>, f64) {
 /// change to try next. Returns what it thinks.
 pub fn learn(s: &Settings, title: &str, force: bool, log: &dyn Fn(&str)) -> Result<String> {
     let day = auto::local_now(s.autopilot.tz_offset_min).0;
-    if !force && load()["learned_day"].as_i64() == Some(day) {
+    let now = youtube::now_secs();
+    let b = load();
+    let tries = if b["ai_try"]["day"].as_i64() == Some(day) { b["ai_try"]["n"].as_u64().unwrap_or(0) } else { 0 };
+    let ai_due = b["ai_day"].as_i64() != Some(day) && tries < 3 && now.saturating_sub(b["ai_try"]["at"].as_u64().unwrap_or(0)) >= 3600;
+    if !force && b["learned_day"].as_i64() == Some(day) && !ai_due {
         return Ok(String::new());
     }
-    let (views, normal) = results(&load());
-    let notes = update(|v| {
-        let n = evaluate(v, &views, normal);
-        for t in &n {
-            push(v, "learned", t);
+    let (views, normal) = results(&b);
+    if force || b["learned_day"].as_i64() != Some(day) {
+        let notes = update(|v| {
+            let n = evaluate(v, &views, normal);
+            for t in &n {
+                push(v, "learned", t);
+            }
+            v["learned_day"] = json!(day);
+            n
+        })?;
+        for t in &notes {
+            log(&format!("🧠 {title}: {t}"));
         }
-        v["learned_day"] = json!(day);
-        n
-    })?;
-    for t in &notes {
-        log(&format!("🧠 {title}: {t}"));
     }
+    update(|v| v["ai_try"] = json!({"day": day, "n": tries + 1, "at": now}))?;
     let v = load();
     let table: Vec<String> = v["experiments"].as_array().into_iter().flatten().rev().take(15).map(|e| format!("- {} | {} | change: {} | 24h views: {} | vs normal: {}",
         e["arm"].as_str().unwrap_or(""), e["idea"].as_str().unwrap_or(""), e["variable"].as_str().unwrap_or("-"), e["views_24h"], e["score"])).collect();
@@ -235,6 +264,7 @@ pub fn learn(s: &Settings, title: &str, force: bool, log: &dyn Fn(&str)) -> Resu
             push(v, "plan", &format!("Next change to test on the proven formula: “{next}”"));
         }
         v["test_ideas"] = json!(tests);
+        v["ai_day"] = json!(day);
     })?;
     Ok(thinking)
 }
@@ -260,18 +290,19 @@ pub fn ideas(need: usize, log: &dyn Fn(&str), fresh: &dyn Fn(&[String]) -> Vec<S
         let (proven, changed) = topics.split_at(hits.min(topics.len()));
         let adopted: Vec<String> = v["adopted"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
         let base = format!("{}{}", formula::brief(f), if adopted.is_empty() { String::new() } else { format!("\nAlso proven on this channel: {}", adopted.join("; ")) });
-        for t in proven {
-            let id = pipeline::create_job_with(t, &[], &base, formula::length(f))?;
-            record(&id, "hit", t, "");
-            ids.push(id);
+        let mut made: Vec<String> = vec![];
+        let jobs = proven.iter().map(|t| (t, "hit", base.clone(), "")).chain(changed.iter().take(vars).map(|t| (t, "variant", format!("{base}\nTHIS SHORT IS AN EXPERIMENT: follow the formula, but change exactly this one thing: {variable}"), variable.as_str())));
+        for (t, arm, brief, var) in jobs {
+            match pipeline::create_job_with(t, &[], &brief, formula::length(f)) {
+                Ok(id) => {
+                    record(&id, arm, t, var);
+                    ids.push(id);
+                    made.push(t.clone());
+                }
+                Err(e) => log(&format!("  “{t}” not set up: {e:#}")),
+            }
         }
-        for t in changed.iter().take(vars) {
-            let brief = format!("{base}\nTHIS SHORT IS AN EXPERIMENT: follow the formula, but change exactly this one thing: {variable}");
-            let id = pipeline::create_job_with(t, &[], &brief, formula::length(f))?;
-            record(&id, "variant", t, &variable);
-            ids.push(id);
-        }
-        formula::mark_used(&topics);
+        formula::mark_used(&made);
         if topics.len() < hits + vars {
             why.push("the winning formula ran out of fresh topics, so the rest are new ideas");
             news += hits + vars - topics.len();
@@ -281,7 +312,7 @@ pub fn ideas(need: usize, log: &dyn Fn(&str), fresh: &dyn Fn(&[String]) -> Vec<S
         let own: Vec<String> = fresh(&v["test_ideas"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
         let mut mine = 0;
         for t in own.iter().take(news) {
-            let id = pipeline::create_job(t, &[])?;
+            let Ok(id) = pipeline::create_job(t, &[]) else { continue };
             record(&id, "test", t, "");
             ids.push(id);
             mine += 1;
@@ -290,10 +321,16 @@ pub fn ideas(need: usize, log: &dyn Fn(&str), fresh: &dyn Fn(&[String]) -> Vec<S
             let _ = update(|v| v["test_ideas"] = json!(own.iter().skip(mine).collect::<Vec<_>>()));
         }
         if news > mine {
-            for id in tests(news - mine)? {
-                let topic = pipeline::load_state(&id).map(|j| j.topic).unwrap_or_default();
-                record(&id, "test", &topic, "");
-                ids.push(id);
+            match tests(news - mine) {
+                Ok(found) => {
+                    for id in found {
+                        let topic = pipeline::load_state(&id).map(|j| j.topic).unwrap_or_default();
+                        record(&id, "test", &topic, "");
+                        ids.push(id);
+                    }
+                }
+                Err(e) if ids.is_empty() => return Err(e),
+                Err(e) => log(&format!("  new ideas skipped: {e:#}")),
             }
         }
     }
@@ -365,6 +402,17 @@ mod tests {
         assert_eq!((v["adopted"].clone(), v["dropped"].clone()), (json!(["question hook"]), json!(["slower voice"])), "{notes:?}");
         assert!(v["next_test"].is_null());
         assert_eq!(v["mix"], json!({"hit": 55.0, "variant": 30.0, "test": 15.0})); // tests beat the proven formula
+        assert!(evaluate(&mut v, &views, 100.0).is_empty() && v["mix"]["test"] == 15.0); // the same results never move it twice
+        assert_eq!(bounded([0.0, 50.0, 50.0]), [30.0, 40.0, 30.0]);
+        assert_eq!(bounded([80.0, 10.0, 10.0]), [70.0, 10.0, 20.0]);
+        assert_eq!(bounded([60.0, 30.0, 10.0]), [60.0, 30.0, 10.0]);
+        // Three results that are neither clearly better nor worse: still being tested.
+        let mut u = fresh();
+        u["experiments"] = json!([e("h1", "hit", ""), e("h2", "hit", ""), e("h3", "hit", ""), e("m1", "variant", "x"), e("m2", "variant", "x"), e("m3", "variant", "x")]);
+        u["next_test"] = json!({"variable": "x"});
+        let even: HashMap<String, f64> = ["h1", "h2", "h3", "m1", "m2", "m3"].iter().map(|k| (k.to_string(), if k.starts_with('m') { 105.0 } else { 100.0 })).collect();
+        evaluate(&mut u, &even, 100.0);
+        assert!(u["next_test"]["variable"] == "x" && u["adopted"] == json!([]) && u["dropped"] == json!([]));
         assert_eq!(v["experiments"][3]["score"], json!(1.5));
         // Nothing changes when you fixed the mix, and nothing is judged on too little data.
         let mut w = fresh();
