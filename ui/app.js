@@ -382,7 +382,7 @@ function madeLine(j) {
 async function loadRemote() {
   if (REMOTE) {
     $('#rmBanner').classList.remove('hidden');
-    $('#rmBanner').innerHTML = `<span class="ellip">🔗 <b>${esc(info.host || REMOTE.host)}</b></span><button class="ghost small" id="btnRmLeave">Disconnect</button>`;
+    $('#rmBanner').innerHTML = `<span class="ellip">Screen for <b>${esc(info.host || REMOTE.host)}</b></span><button class="ghost small" id="btnRmLeave">Disconnect</button>`;
     $('#btnRmLeave').onclick = leaveRemote;
     $('#rmOn').disabled = true;
     $('#rmInfo').textContent = 'This app is a screen for your PC right now. Disconnect to use its own channels.';
@@ -659,8 +659,8 @@ async function loadJobs() {
 const uploadable = (j) => j.video && !j.video_id && j.busy == null && !['generating', 'queued'].includes(j.status);
 const canPin = (j) => j.video_id && j.comment_id && j.comment_id !== 'unavailable';
 function subline(j) {
-  if (j.busy && j.status !== 'generating') return `⬆ ${j.busy}`;
-  if (j.pending_upload && !j.video_id) return '⏳ Waiting for YouTube’s daily upload limit; uploads automatically';
+  if (j.busy && j.status !== 'generating') return `Uploading: ${j.busy}`;
+  if (j.pending_upload && !j.video_id) return 'Waiting for YouTube’s daily upload limit; uploads automatically';
   if (j.status === 'scheduled') return `Goes live ${fmt(new Date(j.publish_at))}`;
   if (j.status === 'uploaded') return `On YouTube · ${j.privacy}`;
   if (j.status === 'failed') return j.error;
@@ -707,8 +707,8 @@ function jobCard(j) {
       ${j.status !== 'flow' && j.status !== 'queued' ? madeLine(j) : ''}
       ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
       ${j.quality && j.quality.total != null && !j.video_id ? `<span class="badge ${j.quality.total >= 80 ? 'good' : 'mid'}" title="${esc(j.quality.weak || '')}">score ${esc(j.quality.total)}</span>` : ''}
-      ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">🧠 ${num(j.tokens)} tokens</div>` : ''}
-      <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">📌 Pin</button>' : ''}<button data-act="folder">Folder</button>${offYt(j) ? '<button data-act="again" class="primary" title="Puts it back in the Library with its title, description and tags">Upload again</button>' : ''}${j.video_id && !offYt(j) ? '' : `${j.busy != null ? '<button data-act="stop" title="Stop it and keep it in the Library">Stop</button>' : ''}<button data-act="del" class="danger">${isArmed(j.id) ? 'Sure?' : 'Delete'}</button>`}</div></div></div>`;
+      ${j.tokens ? `<div class="tok" title="${esc(j.ai)} · ${j.ai_calls} AI calls">${num(j.tokens)} tokens</div>` : ''}
+      <div class="acts">${j.status === 'failed' ? '<button data-act="retry">Retry</button>' : ''}${j.video_id ? '<button data-act="yt">YouTube</button>' : ''}${canPin(j) ? '<button data-act="pin" title="YouTube does not let apps pin comments: this opens the comment in YouTube Studio">Pin</button>' : ''}<button data-act="folder">Folder</button>${offYt(j) ? '<button data-act="again" class="primary" title="Puts it back in the Library with its title, description and tags">Upload again</button>' : ''}${j.video_id && !offYt(j) ? '' : `${j.busy != null ? '<button data-act="stop" title="Stop it and keep it in the Library">Stop</button>' : ''}<button data-act="del" class="danger">${isArmed(j.id) ? 'Sure?' : 'Delete'}</button>`}</div></div></div>`;
 }
 function renderJobs() {
   for (const id of [...selected]) if (!jobs.some((j) => j.id === id && uploadable(j))) selected.delete(id);
@@ -1085,7 +1085,7 @@ function renderBrand() {
         </ol>
         <label class="row" style="margin-top:6px"><input type="checkbox" id="rbPlaylists" checked><span>Also create a playlist for each content pillar</span></label>
       </div>
-      <div class="row end"><button class="ghost" id="rbFolder">Open art folder</button><button id="rbRedraw">Update text &amp; colours</button><button class="primary" id="rbAi">✨ Regenerate AI art</button></div></div>
+      <div class="row end"><button class="ghost" id="rbFolder">Open art folder</button><button id="rbRedraw">Update text &amp; colours</button><button class="primary" id="rbAi">Regenerate AI art</button></div></div>
     <div class="card"><h3>Description &amp; keywords</h3>
       <textarea id="rbDesc" rows="7">${esc(b.description)}</textarea>
       <label class="lbl">Keywords <span class="hint">comma separated</span></label><textarea id="rbKw" rows="2">${esc(arr(b.keywords).join(', '))}</textarea>
@@ -1324,10 +1324,10 @@ function checkMilestones(stats) {
 }
 
 function celebrate(title, sub) {
-  log(`🎉 Milestone: ${title}${sub ? ` (${sub})` : ''}`);
+  log(`Milestone: ${title}${sub ? ` (${sub})` : ''}`);
   const box = document.createElement('div');
   box.className = 'celebrate';
-  box.innerHTML = `<div class="cele-card"><div class="cele-emoji">🎉</div><div class="cele-title">${esc(title)}</div>${sub ? `<div class="cele-sub">${esc(sub)}</div>` : ''}</div>`;
+  box.innerHTML = `<div class="cele-card"><div class="cele-title">${esc(title)}</div>${sub ? `<div class="cele-sub">${esc(sub)}</div>` : ''}</div>`;
   // Confetti unless the user chose to follow Windows' "reduce motion" setting (Settings → Advanced).
   const confetti = (localStorage.getItem('aiyt-confetti') || 'on') === 'on' || !matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (confetti) {
@@ -1426,7 +1426,7 @@ function forecastHtml() {
   if (!fc) return '<p class="note">Working out your forecast…</p>';
   if (fc.error) return `<p class="note err">Forecast unavailable: ${esc(fc.error)}</p>`;
   const sc = arr(fc.scenarios), tiers = arr(sc[0] && sc[0].tiers);
-  return `<h4 style="margin:16px 0 6px">📈 Forecast</h4>
+  return `<h4 style="margin:16px 0 6px">Forecast</h4>
     <div class="muted small">From ${esc(fc.basis)}: about <b>${num(fc.views_per_day)}</b> views and <b>${esc(fc.subs_per_day)}</b> subscribers a day.
       At your RPM (${money(Number(fc.rpm || 0))} per 1,000 views) that pace would earn about <b>${money(Number(fc.monthly_revenue_now || 0))}/month</b> once monetized.</div>
     <table class="fc"><tr><th></th>${sc.map((s) => `<th>${esc(s.name)}${s.per_short ? `<div class="muted small">~${num(s.per_short)} views per short, ${num(s.views_per_day)}/day</div>` : ''}</th>`).join('')}</tr>
@@ -1533,11 +1533,11 @@ function voicePanel(c, big) {
   if (!c) return '';
   const v = voiceOf(c), t = c.tip, same = t && t.engine === v.engine && t.voice === v.voice;
   const play = (engine, id) => `<button class="ghost small" data-vplay="${esc(engine)}" data-vid="${esc(id)}" title="Listen">▶</button>`;
-  return `<div class="voice-now">🎙 <span>${big ? 'This channel speaks with' : `Voice for <b>${esc(c.title)}</b>:`}</span> <b class="voice-name">${esc(voiceLabel(v.engine, v.voice))}</b>${v.engine === 'kokoro' || v.engine === 'piper' ? play(v.engine, v.voice) : ''}
+  return `<div class="voice-now"><span>${big ? 'This channel speaks with' : `Voice for <b>${esc(c.title)}</b>:`}</span> <b class="voice-name">${esc(voiceLabel(v.engine, v.voice))}</b>${v.engine === 'kokoro' || v.engine === 'piper' ? play(v.engine, v.voice) : ''}
     ${c.story ? `<span class="muted small">· story narrator ${esc(voiceLabel('kokoro', c.narrator))}</span>` : ''}</div>
     ${!t ? '<div class="voice-tip muted small">The AI is choosing a voice for this channel…</div>'
       : same ? `<div class="voice-tip ok small">✓ ${t.by === 'ai' ? 'The AI' : 'The app'} recommends this voice: ${esc(t.why)}</div>`
-      : `<div class="voice-tip small">${t.by === 'ai' ? '✨ The AI recommends' : '💡 Suggested'} <b>${esc(voiceLabel(t.engine, t.voice))}</b>${play(t.engine, t.voice)} ${esc(t.why)} <button class="small primary" data-vuse="${esc(c.id)}">Use it</button></div>`}`;
+      : `<div class="voice-tip small">${t.by === 'ai' ? 'The AI recommends' : 'Suggested'} <b>${esc(voiceLabel(t.engine, t.voice))}</b>${play(t.engine, t.voice)} ${esc(t.why)} <button class="small primary" data-vuse="${esc(c.id)}">Use it</button></div>`}`;
 }
 function renderVoices() {
   const sel = voices.find((c) => c.selected);
@@ -1554,7 +1554,7 @@ function renderVoices() {
   $$('[data-voice-table-copy]').forEach((el) => (el.innerHTML = $('#voiceTable').innerHTML));
   $$('[data-voice-news]').forEach((el) => {
     const c = voices.find((x) => x.id === el.dataset.voiceNews);
-    el.textContent = c ? `🎙 ${voiceLabel(voiceOf(c).engine, voiceOf(c).voice)}` : '';
+    el.textContent = c ? `Voice: ${voiceLabel(voiceOf(c).engine, voiceOf(c).voice)}` : '';
   });
 }
 async function loadVoices() {
@@ -1816,14 +1816,14 @@ function packageCard(p, best) {
 async function loadDirector() {
   dir = await call('director_status', {}, { quiet: true }).catch(() => ({}));
   const b = dir.brief || {}, pk = arr(b.packages), approvedMode = dir.data_mode === 'approved';
-  $('#drChan').textContent = $('#chanSel').selectedOptions[0]?.textContent.replace('📺 ', '') || '';
+  $('#drChan').textContent = $('#chanSel').selectedOptions[0]?.textContent || '';
   $('#drDaily').checked = dir.daily !== false;
   $('#drAutoPub').checked = !!dir.auto_publish;
   $('#drAutoPubNote').textContent = dir.auto_publish ? 'On: this channel posts by itself at its next slot' : 'Off: shorts wait in the Library for your approval';
   $('#drMake').value = String(dir.auto_make ?? 1);
   $('#drMode').value = approvedMode ? 'approved' : 'standard';
   $('#drModeNote').innerHTML = approvedMode
-    ? '⚠ Approved Analytics: breakout ratios, momentum, competitor proof and conversion are calculated from YouTube data. Only use this if your Google project accepted YouTube\'s derived-metrics terms (Analytics &amp; Reporting use case).'
+    ? 'Approved Analytics: breakout ratios, momentum, competitor proof and conversion are calculated from YouTube data. Only use this if your Google project accepted YouTube\'s derived-metrics terms (Analytics &amp; Reporting use case).'
     : 'Standard: YouTube numbers are shown as YouTube reports them; ideas are scored from live web sources, Google Trends and your own scripts. Breakout scoring needs YouTube\'s derived-metrics terms for your Google project: <a data-link="https://developers.google.com/youtube/terms/derived-metrics-policy">what that means</a>.';
   const q = dir.quota || {}, used = q.units || 0;
   $('#drState').innerHTML = `${dir.running ? '<span class="spinner" style="display:inline-block;vertical-align:middle"></span> Working now · ' : ''}Last brief ${when(b.at)}${b.revision > 1 ? ` (revision ${num(b.revision)})` : ''} · competitors checked ${when(dir.scanned_at)} · YouTube quota today ${num(used)} of ${num(dir.quota_limit)} units (${Math.round((100 * used) / (dir.quota_limit || 1))}%)${!dir.connected ? ' · <b>link this channel to YouTube first</b>' : ''}`;
@@ -1838,7 +1838,7 @@ async function loadDirector() {
   $('#drIdeas').innerHTML = arr(b.ideas).length ? `<details${pk.length ? '' : ' open'}><summary>All ${arr(b.ideas).length} ideas, ranked</summary><table class="an-table"><tr><th>#</th><th class="num">Score</th><th>Confidence</th><th>Idea</th><th>Evidence</th></tr>
       ${arr(b.ideas).map((i, k) => `<tr class="${i.eligible ? '' : 'muted'}"><td>${k + 1}</td><td class="num" title="${num(i.coverage)} of 6 dimensions known">${num(i.score)}</td><td>${esc(i.confidence)}</td>
         <td>${esc(i.premise)}${i.why_not ? ` <span class="badge">${esc(i.why_not)}</span>` : ''}<div class="muted small">${esc(i.reason || '')}</div></td><td>${evidenceLinks(i.evidence_ids)}</td></tr>`).join('')}</table></details>` : '';
-  $('#drSigTitle').textContent = approvedMode ? '🔥 Breakouts in your niche' : '📡 New competitor Shorts';
+  $('#drSigTitle').textContent = approvedMode ? 'Breakouts in your niche' : 'New competitor Shorts';
   $('#drSigNote').textContent = approvedMode ? 'vs. each creator\'s comparable Shorts' : 'as YouTube reports them';
   const sig = arr(dir.signals);
   $('#drSignals').innerHTML = sig.length ? sig.map((v) => `<div class="tr-row"><div><div class="t">${/^https:\/\//.test(v.url || '') ? `<a data-link="${esc(v.url)}">${esc(v.title)}</a>` : esc(v.title)}</div>
@@ -1848,7 +1848,7 @@ async function loadDirector() {
   const comps = arr(dir.competitors).filter((c) => c.status !== 'rejected');
   const nAct = dir.active_competitors || 0;
   $('#drCompN').textContent = nAct < 20 ? `${nAct} active · building watchlist (target 20-50)` : `${nAct} active`;
-  $('#drComps').innerHTML = comps.length ? comps.map((c) => `<div class="comp" data-cid="${esc(c.id)}"><div class="grow"><b>${esc(c.title || c.id)}</b> <span class="badge ${c.status === 'accepted' ? 'good' : c.status === 'review' ? 'mid' : ''}">${c.pinned ? '📌 ' : ''}${esc(c.status)}</span>
+  $('#drComps').innerHTML = comps.length ? comps.map((c) => `<div class="comp" data-cid="${esc(c.id)}"><div class="grow"><b>${esc(c.title || c.id)}</b> <span class="badge ${c.status === 'accepted' ? 'good' : c.status === 'review' ? 'mid' : ''}">${c.pinned ? 'Pinned · ' : ''}${esc(c.status)}</span>
       <div class="muted small">${c.subs != null ? num(c.subs) + ' subs · ' : ''}${c.sample ? `${num(c.matches)}/${num(c.sample)} Shorts in niche` : 'added by you'}${c.drop_reason ? ' · ' + esc(c.drop_reason) : ''}</div></div>
       ${c.status === 'review' ? '<button class="ghost small" data-cact="accept">Accept</button>' : ''}<button class="ghost small" data-cact="${c.pinned ? 'unpin' : 'pin'}">${c.pinned ? 'Unpin' : 'Pin'}</button><button class="ghost small" data-cact="remove" title="Remove">✕</button></div>`).join('')
     : `No competitors yet. Discovery runs every morning at 06:15 with this channel's searches: ${arr(dir.queries).map((x) => `“${esc(x)}”`).join(', ')}.`;
@@ -1934,7 +1934,7 @@ async function loadStrip() {
   $('#chanStrip').innerHTML = list.map((c) => {
     const st = c.stats || {};
     const stat = (v, k) => `<span><b>${v == null ? '–' : num(v)}</b> ${k}</span>`;
-    const flag = !c.connected ? '<em>not linked</em>' : (c.error ? '<em title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">🔁 auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
+    const flag = !c.connected ? '<em>not linked</em>' : (c.error ? '<em title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
     return `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
       <span class="dot${c.connected && !c.error ? ' ok' : ''}"></span><b class="name">${esc(c.title || c.id)}</b>
       ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`;
@@ -1950,7 +1950,7 @@ function tickTimers() {
     if (!t) return;
     const left = Math.ceil((t.at - Date.now()) / 1000);
     el.classList.toggle('on', left <= 0);
-    el.textContent = left > 0 ? `⏳ ${hms(left)}` : '✓ can upload';
+    el.textContent = left > 0 ? `wait ${hms(left)}` : 'can upload';
     el.title = left > 0 ? `${t.quota ? "YouTube's daily API quota is used up" : "This channel hit YouTube's daily upload limit"}: uploads start again around ${fmt(new Date(t.at))}` : 'No upload limit is known for this channel right now';
   });
 }
@@ -1989,8 +1989,8 @@ async function loadAll() {
       const net = d28.subscribersGained == null ? null : (d28.subscribersGained || 0) - (d28.subscribersLost || 0);
       const status = !c.connected ? '<span class="badge">not linked</span>'
         : c.error ? `<span class="badge failed" title="${esc(c.error)}">needs attention</span>`
-        : c.blocked_until > now ? `<span class="badge" title="YouTube's daily upload limit is used up; uploads resume ${esc(fmt(new Date(c.blocked_until * 1000)))}">⏳ until ${esc(new Date(c.blocked_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}</span>`
-        : c.autorun ? '<span class="badge good">🔁 auto</span>' : '';
+        : c.blocked_until > now ? `<span class="badge" title="YouTube's daily upload limit is used up; uploads resume ${esc(fmt(new Date(c.blocked_until * 1000)))}">until ${esc(new Date(c.blocked_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}</span>`
+        : c.autorun ? '<span class="badge good">auto</span>' : '';
       return `<tr class="${c.selected ? 'sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Click to switch to this channel'}">
         <td><b>${esc(c.title || c.id)}</b>${c.story ? ' <span class="muted small">stories</span>' : ''}</td>
         <td class="num">${cell(st.subs)}</td><td class="num">${cell(st.views)}</td><td class="num">${cell(st.likes)}</td>
@@ -2017,7 +2017,7 @@ async function loadSmartPicks() {
     ? `<div class="picks">${picks.slice(0, 3).map((p, i) => {
         const why = p.kind === 'starter' ? `Launch idea for your new channel. ${p.why || ''}`
           : `Your short “${p.video_title}” is taking off: ${num(p.rate)} views/hour (${p.ratio}× your normal)${p.retention != null ? `, ${Math.round(p.retention)}% viewed` : ''}, ${num(p.comments)} comments. ${p.why || ''}`;
-        return `<div class="pick" title="${esc(why)}"><span>${p.kind === 'starter' ? '🚀' : '🔥'}</span><span class="grow ellip"><b>${esc(p.topic)}</b>
+        return `<div class="pick" title="${esc(why)}"><span class="grow ellip"><b>${esc(p.topic)}</b>
           <span class="muted small">${p.kind === 'starter' ? 'launch idea' : `follow-up to “${esc(p.video_title)}” · ${esc(p.ratio)}× normal`}</span></span>
           <button class="small primary" data-make="${i}">Make</button><button class="ghost small" data-dismiss="${i}" title="Dismiss">✕</button></div>`;
       }).join('')}</div>`
@@ -2043,13 +2043,13 @@ async function loadSmartPicks() {
 }
 listen('smart-pick', () => {
   loadSmartPicks();
-  toast('🔥 One of your shorts is blowing up. A follow-up pick is waiting on the Create page.');
+  toast('One of your shorts is blowing up. A follow-up pick is waiting on the Create page.');
 });
 
 /* ---------- News: every channel ---------- */
 let news = null, newsHtml = '';
 const newsMaking = new Set();
-const NEWS_ICON = { views: '🔥', likes: '👍', comments: '💬', milestone: '🏁' };
+const NEWS_ICON = { views: '', likes: '', comments: '', milestone: '' };
 const DID = { live: ['Live', 'good'], uploaded: ['Uploaded', 'good'], scheduled: ['Scheduled', 'mid'], making: ['Making', 'generating'], ready: ['Ready', 'draft'], held: ['Needs your OK', 'mid'], waiting: ['Waiting to upload', 'mid'], failed: ['Failed', 'bad'] };
 const ago = (t) => {
   const m = Math.max(0, Math.round((Date.now() / 1000 - t) / 60));
@@ -2076,14 +2076,14 @@ function renderNews() {
   const html = events.length ? events.map((e) => {
     const p = e.video && news.plans && news.plans[e.video.id], story = (chans.find((c) => c.id === e.channel) || {}).story;
     const making = e.status === 'making' || newsMaking.has(e.id);
-    return `<div class="card news-ev${e.seen ? '' : ' new'}" data-news="${esc(e.id)}"><div class="news-icon" aria-hidden="true">${NEWS_ICON[e.kind] || '📣'}</div><div class="grow">
+    return `<div class="card news-ev${e.seen ? '' : ' new'}" data-news="${esc(e.id)}"><div class="grow">
       <div class="row between"><b>${esc(e.title)}</b><span class="small muted">${esc(title(e.channel) || e.channel_title)} · ${ago(e.t)}</span></div>
       <div class="small">${esc(e.text)}</div>
       <div class="small muted" data-voice-news="${esc(e.channel)}"></div>
       ${e.video && p && e.status === 'new' ? `<div class="small news-plan"><b>Next:</b> ${esc(p.topic)}${p.formula ? ` <span class="muted">· formula: ${esc(p.formula)}</span>` : ''}</div>` : ''}
       <div class="row wrap" style="margin-top:8px">${!e.video ? '' : e.status === 'made' ? '<span class="badge good">video made</span>' : making ? '<span class="badge generating">being made…</span>'
         : `<span class="small">Make a video from this formula?</span>${story ? '' : '<button class="small primary" data-nmake="app">In the app</button>'}<button class="small${story ? ' primary' : ''}" data-nmake="flow">With Google Flow</button>`}
-        ${e.video ? `<button class="ghost small" data-link="https://youtube.com/shorts/${esc(e.video.id)}">Watch ↗</button>` : ''}
+        ${e.video ? `<button class="ghost small" data-link="https://youtube.com/shorts/${esc(e.video.id)}">Watch</button>` : ''}
         ${making ? '' : '<button class="ghost small" data-ndrop title="Remove from the list">Dismiss</button>'}</div></div></div>`;
   }).join('') : '<div class="card muted">Nothing unusual yet. When a video gets far more views, likes or comments than its channel normally does, it shows up here and you get a notification.</div>';
   if (html !== newsHtml) $('#newsEvents').innerHTML = newsHtml = html;
@@ -2144,7 +2144,7 @@ $('#newsEvents').onclick = async (e) => {
 listen('news', (e) => {
   const list = arr(e.payload);
   for (const n of list.slice(0, 3)) {
-    toast(`${NEWS_ICON[n.kind] || '📣'} ${n.title}`);
+    toast(n.title);
     call('notify', { title: n.title, body: `${n.channel_title}: ${n.text}${n.video ? ' Make a video from this formula? Open News.' : ''}` }, { quiet: true }).catch(() => {});
   }
   $('#page-news').classList.contains('active') ? openNews() : loadNews();
@@ -2248,7 +2248,7 @@ function renderFlow() {
         <span class="small muted">${have.slice(0, n).filter(Boolean).length} of ${n} on your PC${n > 1 && !j.subs ? ' · any order: the app sorts them by what is said' : ''}</span></div>
       ${arr(j.scenes).map((c, i) => `<div class="fl-scene"><div class="row between wrap"><b>${j.subs ? 'Video' : 'Clip'} ${i + 1} of ${n}</b><div class="row wrap">
           ${c.prompt && j.approved !== false ? `<button class="ghost small" data-fcopy="${i}">Copy prompt</button>` : ''}
-          <span class="small muted">${have[i] ? `✔ ${esc(names[i] || 'added')}` : 'not added yet'}</span>
+          <span class="small muted">${have[i] ? `Added: ${esc(names[i] || 'file')}` : 'not added yet'}</span>
           <button class="ghost small" data-fadd="${i}" data-fone ${making || j.approved === false ? 'disabled' : ''}>${have[i] ? 'Replace…' : 'Add…'}</button></div></div>
         ${c.line ? `<div class="small">“${esc(c.line)}”</div><pre>${esc(c.prompt)}</pre>` : ''}</div>`).join('')}
       <div class="row wrap" style="margin-top:12px">
@@ -2406,7 +2406,7 @@ function renderFactory() {
   $('#vfOpen').classList.toggle('hidden', !flow);
   $('#vfCredits').classList.toggle('hidden', !flow || !c);
   $('#vfImport').classList.toggle('hidden', !flow);
-  $('#btnFlow').textContent = flow ? '✨ Write script and prompts' : '✨ Make the short';
+  $('#btnFlow').textContent = flow ? 'Write script and prompts' : 'Make the short';
   $('#vfCost').textContent = flow ? (m ? `up to about ${n * m.per_clip_8s} credits (estimate)` : '') : 'no Flow credits';
   $('#vfNote').textContent = !flow ? 'Made completely by the app and left in the Library for you.' : !vf.models.length ? 'The computer that runs your channels needs the new version first.'
     : `${m && m.use ? `${m.name}: ${m.use}. ` : ''}Writing costs no credits. You approve each short, then press Generate in Flow (vertical, 8 seconds). Google offers no way for an app to do that part on your plan.`;
@@ -2760,8 +2760,8 @@ function ytLine(j) {
   const y = (j.video_id && ytState[j.video_id]) || {};
   const mine = channelNames[j.channel_id] || '';
   const where = y.channel_ok === true ? `<span class="badge good" title="Checked on YouTube: this video is on ${esc(y.channel)}">✓ ${esc(y.channel)}</span>`
-    : y.channel_ok === false ? `<span class="badge bad" title="This video is on another YouTube account">⚠ on ${esc(y.channel || 'another channel')}</span>`
-    : mine ? `<span class="badge chan" title="${j.video_id ? 'Uploaded to' : 'Made for'} ${esc(mine)}: it can only be uploaded to this channel's account">📺 ${esc(mine)}</span>` : '';
+    : y.channel_ok === false ? `<span class="badge bad" title="This video is on another YouTube account">On ${esc(y.channel || 'another channel')}</span>`
+    : mine ? `<span class="badge chan" title="${j.video_id ? 'Uploaded to' : 'Made for'} ${esc(mine)}: it can only be uploaded to this channel's account">${esc(mine)}</span>` : '';
   if (!YT_STATE[y.state]) return where ? `<div class="sub">${where}</div>` : '';
   const [cls, text] = YT_STATE[y.state];
   const why = { duplicate: 'a duplicate of another upload', copyright: 'copyright claim', uploaderAccountSuspended: 'account suspended' }[y.reason] || y.reason || '';
@@ -2784,8 +2784,8 @@ function ensureCtaOption() {
 /* ---------- channels: switcher + new-channel setup ---------- */
 function artNote(r) {
   if (!r) return '';
-  if (r === 'ai') return '✨ Banner and profile picture designed by AI, with your channel name as the logo.';
-  return '🎨 Simple styled art for now: AI-designed art needs an image model (a Gemini key with billing, or a local image model). Press “✨ Regenerate AI art” once one is set up.';
+  if (r === 'ai') return 'Banner and profile picture designed by AI, with your channel name as the logo.';
+  return 'Simple styled art for now: AI-designed art needs an image model (a Gemini key with billing, or a local image model). Press “Regenerate AI art” once one is set up.';
 }
 async function loadChannels() {
   const r = await call('list_channels', {}, { quiet: true }).catch(() => ({ channels: [], active: '' }));
@@ -2793,8 +2793,8 @@ async function loadChannels() {
   channelNames = Object.fromEntries(list.map((c) => [c.id, c.title || c.id]));
   if (jobs.length) renderJobs();
   $('#chanSel').innerHTML = (list.length ? '' : '<option value="">No channel linked</option>') +
-    list.map((c) => `<option value="${esc(c.id)}">📺 ${esc(c.title || c.id)}</option>`).join('') +
-    list.map((c) => `<option value="quick:${esc(c.id)}">⚡ Make 3 now: ${esc(c.title || c.id)}</option>`).join('') + '<option value="__add">＋ Add a channel…</option>';
+    list.map((c) => `<option value="${esc(c.id)}">${esc(c.title || c.id)}</option>`).join('') +
+    list.map((c) => `<option value="quick:${esc(c.id)}">Make 3 now: ${esc(c.title || c.id)}</option>`).join('') + '<option value="__add">＋ Add a channel…</option>';
   $('#chanSel').value = r.active || '';
 }
 $('#chanSel').onchange = async (e) => {
@@ -2842,7 +2842,7 @@ function showSetupPrompt() {
   // A freshly linked channel has no profile yet: offer the full setup.
   const fresh = info.connected && !settings.channel_about;
   $('#setupBox').innerHTML = fresh
-    ? `<div class="card smart"><div class="row between"><div><h3 style="margin:0 0 4px">👋 New channel: let's set it up</h3>
+    ? `<div class="card smart"><div class="row between"><div><h3 style="margin:0 0 4px">New channel: let's set it up</h3>
         <div class="muted small">The AI designs the banner and profile picture, and writes the description, keywords, handle ideas and content pillars, then applies them to YouTube for you.</div></div>
         <button class="primary" id="btnSetupNow">Set up this channel</button></div></div>`
     : '';
@@ -3104,7 +3104,7 @@ $('#btnLinkNew').onclick = async () => {
 let quickIds = [];
 function openQuick() {
   const ch = [...$('#chanSel').options].find((o) => o.value === settings.active_channel);
-  $('#qTitle').textContent = `⚡ Make 3 shorts now${ch && ch.value ? ` for ${ch.textContent.replace('📺 ', '')}` : ''}`;
+  $('#qTitle').textContent = `Make 3 shorts now${ch && ch.value ? ` for ${ch.textContent}` : ''}`;
   $('#qStart').classList.remove('hidden');
   $('#qReview').classList.add('hidden');
   $('#quickModal').classList.remove('hidden');
@@ -3117,7 +3117,7 @@ $('#qLater').onclick = () => {
 $('#qGo').onclick = () => {
   const auto = $('#qAuto').checked;
   $('#quickModal').classList.add('hidden');
-  task(`⚡ Making 3 shorts${auto ? ' and uploading them' : ''}…`, async () => {
+  task(`Making 3 shorts${auto ? ' and uploading them' : ''}…`, async () => {
     quickIds = arr(await call('quick_batch', { count: 3, autoUpload: auto }));
     await loadJobs();
     if (auto) return toast(`Done: ${quickIds.length} shorts made and uploaded.`);
@@ -3158,7 +3158,7 @@ async function checkUpdate() {
   if (!u || !u.newer) return;
   const bar = document.createElement('div');
   bar.className = 'toast';
-  bar.innerHTML = `⬆️ AIYT Studio ${esc(u.latest)} is out (you have ${esc(u.current)}). <a data-link="${esc(u.url)}">Download it</a>`;
+  bar.innerHTML = `AIYT Studio ${esc(u.latest)} is out (you have ${esc(u.current)}). <a data-link="${esc(u.url)}">Download it</a>`;
   $('#toasts').append(bar);
   setTimeout(() => bar.remove(), 20000);
 }
