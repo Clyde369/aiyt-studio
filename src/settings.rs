@@ -98,6 +98,9 @@ pub struct Settings {
     pub pilot_post_hours: String,
     /// The autopilot works on this channel (None = not chosen yet: off, unless it ran every channel before).
     pub pilot_on: Option<bool>,
+    /// This Mac makes the short itself because its PC is off: Mac-friendly engines only. Never saved.
+    #[serde(skip)]
+    pub mac_fallback: bool,
 }
 
 /// Full autopilot: every channel keeps a day's worth of shorts (`per_day`) waiting to go live, posted between
@@ -196,6 +199,7 @@ impl Default for Settings {
             pilot_hours: String::new(),
             pilot_post_hours: String::new(),
             pilot_on: None,
+            mac_fallback: false,
         }
     }
 }
@@ -299,6 +303,7 @@ pub fn channel_dir() -> PathBuf {
 impl Settings {
     pub fn load() -> Self {
         let mut s: Settings = fs::read_to_string(config_dir().join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        s.mac_fallback = crate::remote::fallback();
         *ACTIVE.lock().unwrap() = s.active_channel.clone();
         // A pinned job reads its own channel's profile, not the one picked in the app.
         s.active_channel = active_channel();
@@ -395,6 +400,26 @@ impl Settings {
         Some((first.into(), String::new()))
     }
 
+    /// Engines that are quick on a Mac, for a short it makes while the PC is off (in memory only, never saved): text by a
+    /// cloud AI, Kokoro (the channel's own Kokoro voice, else the one suggested for it), Whisper-timed subtitles, and stock
+    /// video or ChatGPT pictures instead of FLUX. `tip` is voice::tip for the channel; `chatgpt` = the Codex app is here.
+    pub fn mac_friendly(&mut self, tip: &serde_json::Value, chatgpt: bool) {
+        self.mac_fallback = true;
+        self.cloud_text = true;
+        if self.voice != "kokoro" {
+            self.voice = "kokoro".into();
+            if let Some(v) = tip["voice"].as_str().filter(|_| tip["engine"] == "kokoro") {
+                self.kokoro_voice = v.into();
+            }
+        }
+        if self.visuals == "ai" && chatgpt {
+            self.image_model = "chatgpt".into();
+        } else if self.visuals == "ai" {
+            let stock = if !self.pexels_key.trim().is_empty() { "pexels" } else if !self.pixabay_key.trim().is_empty() { "pixabay" } else { "gradient" };
+            self.visuals = stock.into();
+        }
+    }
+
     /// Every writer some job type currently uses.
     pub fn tasks_in_use(&self) -> Vec<String> {
         ["script", "research", "clips", "replies"].iter().map(|t| self.pick(t).0).collect()
@@ -460,6 +485,24 @@ mod tests {
         // Settings from before per-channel voices still need their one-time move; a new install does not.
         let old: Settings = serde_json::from_str(r#"{"voice": "piper"}"#).unwrap();
         assert!(!old.voices_per_channel && Settings::default().voices_per_channel);
+    }
+
+    #[test]
+    fn a_mac_short_uses_quick_engines_and_saves_none() {
+        let tip = serde_json::json!({"engine": "kokoro", "voice": "bm_daniel"});
+        let mut s = Settings { writer: "ollama".into(), cloud_text: false, voice: "piper".into(), visuals: "ai".into(), image_model: "flux".into(), ..Default::default() };
+        s.mac_friendly(&tip, true);
+        assert!(s.mac_fallback && s.cloud_text);
+        assert_eq!((s.voice.as_str(), s.kokoro_voice.as_str(), s.visuals.as_str(), s.image_model.as_str()), ("kokoro", "bm_daniel", "ai", "chatgpt"));
+        // A channel already on Kokoro keeps its own voice (the PC makes it with that one too).
+        let mut s = Settings { voice: "kokoro".into(), kokoro_voice: "af_heart".into(), visuals: "ai".into(), pexels_key: "k".into(), ..Default::default() };
+        s.mac_friendly(&tip, false);
+        assert_eq!((s.kokoro_voice.as_str(), s.visuals.as_str()), ("af_heart", "pexels"));
+        let mut s = Settings { visuals: "ai".into(), ..Default::default() };
+        s.mac_friendly(&serde_json::Value::Null, false);
+        assert_eq!((s.visuals.as_str(), s.kokoro_voice.as_str()), ("gradient", "bf_emma"));
+        // The marker is never written to settings.json.
+        assert!(!serde_json::to_string(&s).unwrap().contains("mac_fallback"));
     }
 
     #[test]

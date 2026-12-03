@@ -177,10 +177,13 @@ fn get_settings() -> Settings {
 }
 
 #[tauri::command]
-fn save_settings(mut settings: Settings) -> Res<()> {
+fn save_settings(settings: Settings) -> Res<()> {
     // Story settings are saved by the Stories page (and turned off by Cancel), auto-publish by its own switch; a stale
     // copy here must not undo them.
     let saved = Settings::load();
+    let mut v = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    remote::keep_masked(&mut v, &serde_json::to_value(&saved).map_err(|e| e.to_string())?);
+    let mut settings: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
     settings.story = saved.story;
     settings.auto_publish = saved.auto_publish;
     settings.autopilot = saved.autopilot; // its own card saves it (and each channel's shorts a day)
@@ -284,8 +287,13 @@ async fn generate(app: AppHandle, topics: Vec<String>, tags: Vec<String>) -> Res
     blocking(move || {
         let _busy = Busy::wait(&format!("Make {} short(s)", topics.len()))?;
         let (s, log) = (Settings::load(), logger(app.clone()));
+        // Made on a screen while the PC is off: the PC's formula for this channel (kept here while connected).
+        let recipe = if s.mac_fallback { formula::recipe() } else { None };
         // Queue everything first so the Library shows the whole batch, then work through it.
-        let ids = fresh_topics(&topics, &log).iter().map(|t| pipeline::create_job(t, &tags)).collect::<anyhow::Result<Vec<_>>>()?;
+        let ids = fresh_topics(&topics, &log).iter().map(|t| match &recipe {
+            Some((brief, secs)) => pipeline::create_job_with(t, &tags, brief, *secs),
+            None => pipeline::create_job(t, &tags),
+        }).collect::<anyhow::Result<Vec<_>>>()?;
         let _ = app.emit("jobs-changed", ());
         run_queue(&app, &s, "script", &ids, &log, |_, _| Ok(()));
         Ok(ids)
@@ -681,12 +689,50 @@ async fn remote_models(host: String) -> Res<Value> {
     blocking(move || remote::pc_models(&host)).await
 }
 
-/// A screen for the PC never does the work itself, even if its screen lost track of the PC.
+/// A screen for the PC never does the work itself, even if its screen lost track of the PC; only while its window
+/// found the PC off does it make shorts by hand.
 fn not_a_screen() -> anyhow::Result<()> {
-    if remote::client_mode() {
+    if remote::client_mode() && !remote::fallback() {
         anyhow::bail!("this computer is a screen for your PC: the PC does this work. Connect to the PC, or Disconnect in Settings to work here");
     }
     Ok(())
+}
+
+/// The PC is the only automator: a screen never runs or changes the autopilot, its daily learning or the scheduled
+/// automations (two automators would post twice), even while it makes shorts by hand because the PC is off.
+fn not_automated_here() -> anyhow::Result<()> {
+    if remote::client_mode() {
+        anyhow::bail!("Automation runs on the PC. It's off right now; try again when it's back.");
+    }
+    Ok(())
+}
+
+/// The window found the PC off (or back): shorts are made on this computer by hand until it is back. Never relayed.
+#[tauri::command]
+fn remote_fallback(on: bool) -> Res<bool> {
+    if on && !remote::client_mode() {
+        return Err("only a screen for a PC falls back to making shorts itself".into());
+    }
+    remote::set_fallback(on);
+    Ok(remote::fallback())
+}
+
+/// A live event the PC sent this screen, passed on to the phones signed in here. Never relayed.
+#[tauri::command]
+fn remote_forward(event: String, payload: Value) {
+    remote::forward(&event, payload);
+}
+
+/// Keeps the PC's formula and lessons for one channel on this screen, for shorts it makes while the PC is off. Never relayed.
+#[tauri::command]
+async fn remote_keep_formula(id: String, formula: Value, brain: Value) -> Res<Value> {
+    blocking(move || {
+        anyhow::ensure!(remote::client_mode(), "only a screen keeps a copy of the PC's formula");
+        anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "that channel is not linked on this computer");
+        let _pin = settings::pin_channel(&id);
+        Ok(json!({"formula": formula::keep_copy(&formula)?, "lessons": brain::keep_lessons(&brain)?}))
+    })
+    .await
 }
 
 /// Downloads NVIDIA's CUDA 12 + cuDNN 9 runtime (~2.6 GB) and the GPU voice engine, so local voices use the GPU.
@@ -1031,6 +1077,7 @@ async fn autopilot_status() -> Res<Value> {
 
 #[tauri::command]
 async fn autopilot_set(enabled: bool, per_day: u32, hours: String, post_hours: Option<String>, tz_offset_min: i64) -> Res<Value> {
+    not_automated_here().map_err(err)?;
     if auto::parse_hours(&hours).is_none_or(|r| r.is_empty()) {
         return Err("Making hours must look like 02:00-07:00, 20:00-00:00".into());
     }
@@ -1132,6 +1179,7 @@ async fn brain_set(id: String, per_day: Option<u32>, hours: String, post_hours: 
         return Err("Posting hours must be one range within the day, like 07:00-22:00".into());
     }
     blocking(move || {
+        not_automated_here()?;
         anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "unknown channel");
         let _pin = settings::pin_channel(&id);
         let mix = mix.map(|m| brain::ARMS.map(|a| m[a].as_f64().unwrap_or(-1.0)));
@@ -1148,6 +1196,7 @@ async fn brain_set(id: String, per_day: Option<u32>, hours: String, post_hours: 
 #[tauri::command]
 async fn brain_on(app: AppHandle, id: String, on: bool, tz_offset_min: i64) -> Res<Value> {
     blocking(move || {
+        not_automated_here()?;
         anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "unknown channel");
         choose_channels_once();
         {
@@ -1181,7 +1230,7 @@ async fn brain_on(app: AppHandle, id: String, on: bool, tz_offset_min: i64) -> R
 async fn brain_think(app: AppHandle, id: String) -> Res<String> {
     fresh();
     blocking(move || {
-        not_a_screen()?;
+        not_automated_here()?;
         let title = settings::channels().into_iter().find(|c| c.id == id).map(|c| c.title).ok_or_else(|| anyhow::anyhow!("unknown channel"))?;
         let _pin = settings::pin_channel(&id);
         brain::learn(&Settings::load(), &title, true, &logger(app))
@@ -1193,6 +1242,7 @@ async fn brain_think(app: AppHandle, id: String) -> Res<String> {
 #[tauri::command]
 async fn autopilot_channel(id: String, per_day: Option<u32>) -> Res<Value> {
     blocking(move || {
+        not_automated_here()?;
         if !settings::channels().iter().any(|c| c.id == id) {
             anyhow::bail!("unknown channel");
         }
@@ -1270,6 +1320,7 @@ fn auto_status() -> Value {
 #[tauri::command]
 async fn auto_run_now(app: AppHandle) -> Res<()> {
     blocking(move || {
+        not_automated_here()?;
         let plan = Settings::load().auto;
         let (day, _) = auto::local_now(plan.tz_offset_min);
         run_auto_day(&app, day)
@@ -2090,6 +2141,7 @@ fn director_set(key: String, value: Value) -> Res<()> {
 
 #[tauri::command]
 fn set_auto_publish(on: bool) -> Res<()> {
+    not_automated_here().map_err(err)?;
     let mut s = Settings::load();
     s.auto_publish = on;
     s.save().map_err(err)
@@ -2279,6 +2331,10 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
     }
     // YouTube's daily per-channel upload cap: queue it instead of failing, and retry once the cap resets.
     let queue_it = |st: &mut pipeline::JobState, why: &str| -> anyhow::Result<()> {
+        // A screen (making shorts itself while the PC is off) never drains a queue: its upload loop is the PC's.
+        if remote::client_mode() {
+            anyhow::bail!("not uploaded: {}. It stays in this Mac's Library: upload it from here once that clears", why.trim_start_matches("Queued: "));
+        }
         (st.pending_upload, st.pending_privacy, st.pending_at) = (true, item.privacy.clone(), item.publish_at.clone().unwrap_or_default());
         st.error = why.into();
         pipeline::save_state(&item.id, st)?;
@@ -2377,6 +2433,7 @@ async fn upload(app: AppHandle, items: Vec<UploadItem>) -> Res<usize> {
 #[tauri::command]
 async fn autopilot(app: AppHandle, niche: String, count: usize, slots: Vec<String>, privacy: String) -> Res<usize> {
     blocking(move || {
+        not_automated_here()?;
         let _busy = Busy::wait(&format!("Autopilot: {count} shorts"))?;
         let (s, log) = (Settings::load(), logger(app.clone()));
         let uploading = !slots.is_empty() || !privacy.is_empty();
@@ -2829,9 +2886,15 @@ async fn apply_brand(description: String, keywords: Vec<String>, banner: bool, p
 
 // ---------- Winning formula + monetization forecast ----------
 
+/// The active channel's formula, or (with `id`) that channel's, tagged with it so a screen keeping a copy knows whose it is.
 #[tauri::command]
-fn formula_get() -> Option<Value> {
-    formula::load()
+fn formula_get(id: Option<String>) -> Option<Value> {
+    let Some(id) = id.filter(|i| settings::channels().iter().any(|c| &c.id == i)) else { return formula::load() };
+    let _pin = settings::pin_channel(&id);
+    formula::load().map(|mut f| {
+        f["channel"] = id.into();
+        f
+    })
 }
 
 /// Deep analysis of this channel's best shorts against its weakest: the formula, the evidence, new shorts to make.
@@ -2861,6 +2924,7 @@ async fn formula_make(app: AppHandle, topics: Vec<String>, auto_upload: bool) ->
 
 #[tauri::command]
 fn formula_auto(on: bool) -> Res<()> {
+    not_automated_here().map_err(err)?;
     formula::set_auto(on).map_err(err)
 }
 
@@ -3196,7 +3260,8 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
+            brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download,
+            remote_fallback, remote_forward, remote_keep_formula
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

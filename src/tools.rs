@@ -624,6 +624,9 @@ pub fn flux_engine(log: &dyn Fn(&str)) -> Result<PathBuf> {
 
 /// Paths for one FLUX run: (exe, [model args]).
 pub fn flux_args() -> Result<(PathBuf, Vec<String>)> {
+    if crate::remote::fallback() {
+        bail!("FLUX pictures are made on the PC only (far too slow on this Mac)");
+    }
     let exe = flux_exe().context("local FLUX is not set up yet: Settings → Images → Set up FLUX")?;
     let p = |f: &str| flux_dir().join(f).to_string_lossy().to_string();
     if !flux_ready() {
@@ -830,6 +833,9 @@ pub fn comfy_stop() {
 
 /// One 768x1344 picture from SDXL-Lightning through ComfyUI's API, saved as `out` (PNG).
 pub fn comfy_image(prompt: &str, negative: Option<&str>, seed: u64, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
+    if crate::remote::fallback() {
+        bail!("SDXL pictures are made on the PC only (far too slow on this Mac)");
+    }
     comfy_start(log)?;
     touch_comfy();
     let negative = negative.unwrap_or("comic strip, comic page, panels, grid, collage, split screen, multiple scenes, text, letters, words, caption, speech bubble, watermark, signature, logo, blurry, deformed, extra fingers, extra limbs, ugly, photo, realistic");

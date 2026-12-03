@@ -21,6 +21,16 @@ pub const PORT: u16 = 47820;
 /// Settings fields that never leave this PC (the other computer sees them masked; saving the mask keeps them).
 const SECRETS: [&str; 5] = ["gemini_key", "pexels_key", "pixabay_key", "google_client_secret", "twitch_client_secret"];
 const MASK: &str = "••••••••";
+
+/// Saving settings that came back masked keeps the real secrets saved here (a screen never sees them, and a screen
+/// passing a phone's save on to the PC never swaps in its own).
+pub fn keep_masked(new: &mut Value, saved: &Value) {
+    for k in SECRETS {
+        if new[k] == MASK {
+            new[k] = saved[k].clone();
+        }
+    }
+}
 /// Events the screens listen to.
 const EVENTS: [&str; 13] = ["voice-tips", "news", "log", "queue", "queue-state", "jobs-changed", "usage-changed", "smart-pick", "story-changed", "director-changed", "auto-changed", "channel-changed", "remote-ping"];
 /// The app's own commands another computer may run (everything on its screens). Anything else, including Tauri's
@@ -36,7 +46,7 @@ pub const ALLOWED: &[&str] = &[
     "formula_get", "formula_analyse", "formula_make", "formula_auto", "forecast", "live_stats", "queue_state", "queue_remove", "channels_overview",
     "director_status", "director_brief", "director_discover", "director_add", "director_competitor", "director_ask", "director_set",
     "set_auto_publish", "director_make", "autopilot_status", "autopilot_set", "autopilot_channel",
-    "brain_status", "brain_set", "brain_think", "brain_on", "voice_overview", "voice_suggest", "voice_apply", "factory_status", "factory_limits", "factory_balance", "flow_approve", "stop_job", "reupload", "write_package", "news_list", "news_check", "news_seen", "news_dismiss", "news_make", "mission_get", "mission_set", "upload_timers", "flow_plan", "flow_add", "flow_list", "flow_chunk", "flow_make",
+    "brain_status", "brain_set", "brain_think", "brain_on", "remote_where", "voice_overview", "voice_suggest", "voice_apply", "factory_status", "factory_limits", "factory_balance", "flow_approve", "stop_job", "reupload", "write_package", "news_list", "news_check", "news_seen", "news_dismiss", "news_make", "mission_get", "mission_set", "upload_timers", "flow_plan", "flow_add", "flow_list", "flow_chunk", "flow_make",
 ];
 /// Only this app's own screens may call (never a web page in a browser): Windows and macOS app origins.
 const ORIGINS: [&str; 3] = ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];
@@ -56,6 +66,8 @@ static USED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// ends every earlier session.
 static SESSIONS: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A screen whose PC is off makes shorts itself (set by its window; in memory only, so a restart starts as a screen).
+static FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn conf_path() -> std::path::PathBuf {
     config_dir().join("remote.json")
@@ -304,6 +316,15 @@ pub fn client_mode() -> bool {
     conf()["client"] == true
 }
 
+/// This screen works by itself right now because its PC is off: by hand only, never its automations.
+pub fn fallback() -> bool {
+    FALLBACK.load(std::sync::atomic::Ordering::SeqCst) && client_mode()
+}
+
+pub fn set_fallback(on: bool) {
+    FALLBACK.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn set_client(on: bool) -> Result<()> {
     let mut c = conf();
     c["client"] = on.into();
@@ -323,7 +344,7 @@ pub fn start(app: AppHandle) {
         return;
     }
     for name in EVENTS {
-        app.listen_any(name, move |e| broadcast(name, e.payload()));
+        app.listen_any(name, move |e| broadcast(name, serde_json::from_str(e.payload()).unwrap_or(Value::Null)));
     }
     std::thread::spawn(move || {
         let listener = match TcpListener::bind(("0.0.0.0", PORT)) {
@@ -346,9 +367,17 @@ pub fn start(app: AppHandle) {
     });
 }
 
-fn broadcast(name: &str, payload: &str) {
-    let line = json!({"event": name, "payload": serde_json::from_str::<Value>(payload).unwrap_or(Value::Null)}).to_string();
+fn broadcast(name: &str, payload: Value) {
+    let line = json!({"event": name, "payload": payload}).to_string();
     SUBS.lock().unwrap().retain(|tx| tx.send(line.clone()).is_ok());
+}
+
+/// A live event from the PC (this computer is its screen), passed on to the phones signed in here. It is not emitted
+/// in this app again, so it can never come back round.
+pub fn forward(name: &str, payload: Value) {
+    if client_mode() && EVENTS.contains(&name) {
+        broadcast(name, payload);
+    }
 }
 
 /// CORS for this app's own screens only (a web page in a browser gets no access to the answers).
@@ -565,18 +594,9 @@ fn handle(mut s: TcpStream, app: &AppHandle) -> Result<()> {
     }
 }
 /// Hands one call to this app's window and waits for its answer (long tasks may take hours).
-fn call(app: &AppHandle, cmd: &str, mut args: Value) -> (bool, Value) {
+fn call(app: &AppHandle, cmd: &str, args: Value) -> (bool, Value) {
     if !ALLOWED.contains(&cmd) {
         return (false, "not available from another computer".into());
-    }
-    if cmd == "save_settings" {
-        // Masked secrets coming back keep the real ones that live only here.
-        let current = serde_json::to_value(crate::settings::Settings::load()).unwrap_or_default();
-        for k in SECRETS {
-            if args["settings"][k] == MASK {
-                args["settings"][k] = current[k].clone();
-            }
-        }
     }
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (tx, rx) = mpsc::channel();
@@ -692,7 +712,8 @@ mod tests {
         assert_eq!(decode("a%20b+c%2Fd"), "a b c/d");
         // RFC 4231 test case 2.
         assert_eq!(hmac(b"Jefe", b"what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-        assert!(!ALLOWED.iter().any(|c| c.starts_with("remote_") || c.contains(':') || c.contains('|')));
+        // The one remote_ command a screen may ask: where the work runs (read-only, answered by the window).
+        assert!(!ALLOWED.iter().any(|c| (c.starts_with("remote_") && *c != "remote_where") || c.contains(':') || c.contains('|')));
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         assert_ne!(computer(ip("fe80::1")), computer(ip("fe80::2")));
         assert_eq!(computer(ip("::ffff:192.168.1.2")), ip("192.168.1.2"));
@@ -703,6 +724,14 @@ mod tests {
         assert!(!challenge_ok(&n, me, now + 31), "works only once");
         assert!(!challenge_ok(&make_challenge(me, now), me, now + 61), "expires after a minute");
         assert_ne!(computer(ip("192.168.1.2")), computer(ip("192.168.1.3")));
+    }
+
+    #[test]
+    fn masked_secrets_keep_the_saved_ones() {
+        let saved = json!({"gemini_key": "real", "pexels_key": "p", "writer": "codex"});
+        let mut new = json!({"gemini_key": MASK, "pexels_key": "typed", "writer": "claude"});
+        keep_masked(&mut new, &saved);
+        assert_eq!(new, json!({"gemini_key": "real", "pexels_key": "typed", "writer": "claude"}));
     }
 
     /// What the badge and Settings see right now through AIYT_RELAY (no token, read-only): `cargo test probe_live -- --ignored --nocapture`.

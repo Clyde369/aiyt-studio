@@ -26,6 +26,31 @@ fn save(v: &Value) -> Result<()> {
     write_atomic(&path(), &serde_json::to_string_pretty(v)?)
 }
 
+/// The PC's formula for the pinned channel, kept on this screen where its own formula code reads it. Only a real
+/// formula at least as new as the copy here replaces it: an empty or failed answer never does.
+pub fn keep_copy(v: &Value) -> Result<bool> {
+    keep_at(&path(), v)
+}
+
+fn keep_at(path: &std::path::Path, v: &Value) -> Result<bool> {
+    if !v["formula"].as_object().is_some_and(|f| !f.is_empty()) {
+        return Ok(false);
+    }
+    let here: Option<Value> = fs::read_to_string(path).ok().and_then(|x| serde_json::from_str(&x).ok());
+    let at = |f: &Value| f["analysed_at"].as_u64().unwrap_or(0);
+    if here.as_ref().is_some_and(|h| h == v || (h["formula"].is_object() && at(h) > at(v))) {
+        return Ok(false);
+    }
+    write_atomic(path, &serde_json::to_string_pretty(v)?)?;
+    Ok(true)
+}
+
+/// This channel's formula and what its results proved, as script instructions with the proven length; None when there
+/// is no formula or the winners were clips.
+pub fn recipe() -> Option<(String, u32)> {
+    load().filter(|f| f["formula"].is_object() && !clip_based(f)).map(|f| (crate::brain::proven_brief(&f, &crate::brain::load()), length(&f)))
+}
+
 /// The channel's public shorts, fastest-growing first: views per day since upload (fair to new and old shorts),
 /// engagement, and how the app made them when it did.
 fn performance(s: &Settings) -> Result<Vec<Value>> {
@@ -408,6 +433,26 @@ mod tests {
         assert_eq!(days_until(&[10.0; 90], |_| 10.0, 2000.0, 730), None);
         // Fewer than 90 known days count the rest as zero.
         assert_eq!(days_until(&[30.0; 30], |_| 30.0, 2700.0, 200), Some(60));
+    }
+
+    #[test]
+    fn a_good_copy_is_never_replaced_by_an_empty_answer() {
+        let dir = std::env::temp_dir().join(format!("aiyt-formula-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p = dir.join("formula.json");
+        let good = json!({"formula": {"name": "Calm"}, "analysed_at": 100});
+        assert!(!keep_at(&p, &json!(null)).unwrap() && !p.exists(), "nothing to keep yet");
+        assert!(keep_at(&p, &good).unwrap());
+        for bad in [json!(null), json!({}), json!({"formula": {}}), json!({"formula": "x"}), json!("not available from another computer")] {
+            assert!(!keep_at(&p, &bad).unwrap(), "{bad}");
+        }
+        assert!(!keep_at(&p, &good).unwrap(), "unchanged: not written again");
+        assert!(!keep_at(&p, &json!({"formula": {"name": "Older"}, "analysed_at": 50})).unwrap(), "an older one keeps the newer copy");
+        assert!(keep_at(&p, &json!({"formula": {"name": "Newer"}, "analysed_at": 200})).unwrap());
+        let kept: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(kept["formula"]["name"], "Newer");
+        assert!(!dir.join("formula.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

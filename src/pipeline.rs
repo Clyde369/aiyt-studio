@@ -121,6 +121,10 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     if !st.voice.is_empty() {
         (own.voice, own.kokoro_voice, own.piper_voice) = (st.voice.clone(), st.kokoro_voice.clone(), st.piper_voice.clone());
     }
+    if own.mac_fallback {
+        let title = crate::settings::channels().into_iter().find(|c| c.id == crate::settings::active_channel()).map(|c| c.title).unwrap_or_default();
+        own.mac_friendly(&crate::voice::tip(&title), crate::on_path("codex"));
+    }
     let s = &own;
     (st.made_on, st.made_with) = (crate::remote::host_name(), engines(s, &st, &job_dir(id)?));
     save_state(id, &st)?;
@@ -153,7 +157,7 @@ fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
     };
     let script: Value = fs::read_to_string(dir.join("script.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
     let rest: Vec<String> = if crate::story::is_story(dir) {
-        vec!["story voices".into(), if s.story.images == "gemini" { "Gemini pictures" } else { "SDXL" }.into()]
+        vec!["story voices".into(), if s.mac_fallback { "ChatGPT pictures" } else if s.story.images == "gemini" { "Gemini pictures" } else { "SDXL" }.into()]
     } else if script["flow"]["subs"] == true {
         vec!["your video".into(), "Whisper".into()]
     } else if script["flow"].is_object() {
@@ -163,13 +167,18 @@ fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
     } else {
         let pictures = match s.visuals.as_str() {
             "ai" if s.image_model == "gemini" => "Gemini images",
+            "ai" if s.image_model == "chatgpt" => "ChatGPT pictures",
             "ai" => "FLUX",
             "pexels" => "Pexels",
             "pixabay" => "Pixabay",
             "gradient" => "gradient",
             v => v,
         };
-        vec![voice, pictures.into()]
+        let mut v = vec![voice, pictures.to_string()];
+        if s.mac_fallback {
+            v.push("Whisper".into());
+        }
+        v
     };
     std::iter::once(if m.is_empty() { w } else { format!("{w} {m}") }).chain(rest).collect::<Vec<_>>().join(" · ")
 }
@@ -257,13 +266,34 @@ fn build_steps(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Res
 
     // Same house look as clips: hook banner on top (older scripts without a hook use their thumbnail text).
     let hook = script["hook"].as_str().filter(|h| !h.trim().is_empty()).or(script["thumbnail_text"].as_str()).unwrap_or("");
-    fs::write(dir.join("captions.ass"), media::captions_ass(s, narration, hook, script["cta_line"].as_str().unwrap_or(""), dur))?;
+    let cta_line = script["cta_line"].as_str().unwrap_or("");
+    let heard = if s.mac_fallback { heard_captions(s, &dir, narration, log) } else { None };
+    fs::write(dir.join("captions.ass"), match heard {
+        Some(segments) => media::captions_ass_heard(s, narration, &segments, hook, cta_line, dur),
+        None => media::captions_ass(s, narration, hook, cta_line, dur),
+    })?;
     stage(id, 4, 5, &format!("Rendering {dur:.0}s video…"), log);
     media::render(s, &dir, dur)?;
     stage(id, 5, 5, "Making thumbnail…", log);
     media::thumbnail(&dir, script["thumbnail_text"].as_str().unwrap_or(""))?;
     log("Short ready ✔");
     Ok(())
+}
+
+/// Subtitles timed by Whisper listening to the voice, with the script's own words. None (the usual timing is used) when
+/// Whisper is not available or heard nothing.
+fn heard_captions(s: &Settings, dir: &std::path::Path, narration: &str, log: &dyn Fn(&str)) -> Option<Vec<(f64, f64, String)>> {
+    match crate::tools::transcribe(dir, "voice.wav", "voice_heard.srt", &s.caption_language, log) {
+        Ok(timed) if !timed.is_empty() => {
+            let words: Vec<String> = narration.split_whitespace().map(String::from).collect();
+            Some(crate::tools::align(&words, &[], &timed))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log(&format!("  Whisper subtitles unavailable ({e:#}); timing them from the script"));
+            None
+        }
+    }
 }
 
 /// Queue `parts` shorts from one video. They share one download and one AI pass that picks `parts`

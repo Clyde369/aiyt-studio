@@ -1,6 +1,7 @@
 /* ---------- local app, or a remote screen for the PC ----------
    On a remote screen (set up in Settings → Use on another computer) every call and live event goes to the PC over the
-   home network; the PC does the work. Otherwise everything runs in this app as usual. */
+   home network; the PC does the work. While the PC can't be reached, the screen makes shorts itself, by hand only (the
+   PC is the only automator). Otherwise everything runs in this app as usual. */
 const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
 const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
 // The pairing code is typed once to sign in and never kept; older versions kept it here.
@@ -8,7 +9,7 @@ if (REMOTE && 'code' in REMOTE) {
   delete REMOTE.code;
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
-const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download']);
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 const SESSION_MS = 12 * 3600 * 1000;
 /** The session token while it can still work (the PC ends sessions after 12 hours, or when its app restarts). */
@@ -19,8 +20,16 @@ function endSession() {
   checkWhere();
 }
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
-// Work that must happen on the PC when this is its screen: never on this computer instead.
+// Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
 const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
+// Only the PC automates (two automators would post twice), and its settings and setups stay its own.
+const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
+const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
+const PC_ONLY = new Set(['save_settings', 'setup_flux', 'setup_gpu_voice', 'setup_story_tools']);
+const PC_ONLY_OFF = "Settings and setup live on the PC. It's off right now; try again when it's back.";
+// The PC can't be reached (not merely signed out): this computer makes shorts itself until it answers again.
+const UNREACHABLE = new Set(['relay', 'pc_off', 'closed', 'error']);
+let fallback = false;
 const clientMode = tauriInvoke('remote_status').then((s) => !!s.client).catch(() => false);
 async function invoke(cmd, args = {}, signal) {
   if (LOCAL_CMDS.has(cmd)) return tauriInvoke(cmd, args);
@@ -28,17 +37,19 @@ async function invoke(cmd, args = {}, signal) {
     if (GENERATING.has(cmd) && (await clientMode)) throw 'This computer is set up as a screen for your PC but is not connected to it. Connect in Settings → Use on another computer, or press Disconnect there to work on this computer.';
     return tauriInvoke(cmd, args);
   }
-  if (GENERATING.has(cmd)) await pcReady(cmd);
+  // Before work is sent the PC must answer now: if it can't, this computer makes it; if it is only signed out, nothing starts.
+  if (GENERATING.has(cmd) || !where.state) await checkWhere();
+  if (fallback) return onThisMac(cmd, args);
   if (!sessionToken()) throw SIGN_IN;
   let r;
   try {
     r = await fetch(`${remoteBase()}/call`, { method: 'POST', headers: { Authorization: `Bearer ${sessionToken()}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ cmd, args }), signal });
   } catch (e) {
     if (signal && signal.aborted) throw e;
-    checkWhere();
-    throw GENERATING.has(cmd)
-      ? 'The connection to the PC was lost while it worked. The PC may still be making it: check the Library once it is back, before you start it again.'
-      : `PC not reachable at ${REMOTE.host}${where.reason ? `: ${where.reason}` : ''}`;
+    await checkWhere();
+    if (GENERATING.has(cmd)) throw 'The connection to the PC was lost while it worked. The PC may still be making it: check the Library once it is back, before you start it again.';
+    if (fallback) return onThisMac(cmd, args);
+    throw `PC not reachable at ${REMOTE.host}${where.reason ? `: ${where.reason}` : ''}`;
   }
   if (r.status === 401) {
     endSession();
@@ -49,33 +60,19 @@ async function invoke(cmd, args = {}, signal) {
   if (!j.ok) throw j.value;
   return j.value;
 }
-/** Before work is sent: the PC must answer now. Otherwise nothing is sent, and you may try again. */
-async function pcReady(cmd) {
-  for (;;) {
-    await checkWhere();
-    if (where.state === 'pc') return;
-    if (!sessionToken() || where.state === 'signin' || where.state === 'expired') throw SIGN_IN;
-    if (!(await askRetry(`PC not reachable: ${where.reason}. Nothing was started. Retry?`))) throw 'Not started: the PC is not reachable';
-  }
+/** The PC is off: this computer does it, by hand only. */
+async function onThisMac(cmd, args) {
+  if (AUTOMATION.has(cmd)) throw AUTOMATION_OFF;
+  if (PC_ONLY.has(cmd)) throw PC_ONLY_OFF;
+  return tauriInvoke(cmd, args);
 }
-function askRetry(msg) {
-  return new Promise((done) => {
-    const t = document.createElement('div');
-    t.className = 'toast err';
-    t.innerHTML = `<span>${esc(msg)}</span> <button class="small">Retry</button> <button class="ghost small">Cancel</button>`;
-    const end = (v) => { t.remove(); done(v); };
-    const [yes, no] = t.querySelectorAll('button');
-    yes.onclick = () => end(true);
-    no.onclick = () => end(false);
-    setTimeout(() => t.isConnected && end(false), 60000);
-    $('#toasts').append(t);
-  });
-}
-const convertFileSrc = (p) => (REMOTE ? `${remoteBase()}/file?t=${encodeURIComponent(sessionToken())}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
+const convertFileSrc = (p) => (REMOTE && !fallback ? `${remoteBase()}/file?t=${encodeURIComponent(sessionToken())}&path=${encodeURIComponent(p)}` : tauriFileSrc(p));
 const remoteHandlers = {};
 let remoteStream = null;
 function listen(name, cb) {
   if (!REMOTE) return tauriListen(name, cb);
+  // This computer's own events too: the shorts it makes while the PC is off.
+  tauriListen(name, (e) => cb({ payload: e.payload, here: true }));
   (remoteHandlers[name] ||= []).push(cb);
   if (!remoteStream) openRemoteStream();
   return Promise.resolve(() => {});
@@ -106,6 +103,7 @@ async function openRemoteStream() {
           try {
             const e = JSON.parse(data);
             (remoteHandlers[e.event] || []).forEach((cb) => cb({ payload: e.payload }));
+            tauriInvoke('remote_forward', { event: e.event, payload: e.payload ?? null }).catch(() => {}); // to the phones signed in here
           } catch { /* a malformed line is skipped */ }
         }
       }
@@ -113,13 +111,14 @@ async function openRemoteStream() {
     await new Promise((res) => setTimeout(res, 3000));
   }
 }
-// On the PC: calls from a remote screen run here exactly like a click in this window.
-if (!REMOTE) tauriListen('remote-call', async (e) => {
+// Calls from a remote screen (or a phone) run here exactly like a click in this window: on a screen, where its own
+// clicks go (the PC, or this computer while the PC is off).
+tauriListen('remote-call', async (e) => {
   const { id, cmd, args } = e.payload || {};
-  // The PC already allows only the app's own screen commands; never plugin or remote-control commands either way.
+  // Rust already allows only the app's own screen commands; never plugin or remote-control commands either way.
   if (typeof cmd !== 'string' || /[:|]/.test(cmd) || LOCAL_CMDS.has(cmd)) return tauriInvoke('remote_reply', { id, ok: false, value: 'not available' });
   try {
-    tauriInvoke('remote_reply', { id, ok: true, value: await tauriInvoke(cmd, args || {}) ?? null });
+    tauriInvoke('remote_reply', { id, ok: true, value: (await (cmd === 'remote_where' ? whereNow() : invoke(cmd, args || {}))) ?? null });
   } catch (err) {
     tauriInvoke('remote_reply', { id, ok: false, value: String(err) });
   }
@@ -276,7 +275,7 @@ $('#btnCancel').onclick = (e) => {
 // Results and problems pop up as toasts; every step stays in the queue window's activity log.
 const TOASTED = /^\s*(✔|✖|⏳|💬|⚙|■|🔥)/;
 listen('log', (e) => {
-  log(REMOTE ? `PC · ${e.payload}` : e.payload);
+  log(REMOTE ? `${e.here ? 'Mac' : 'PC'} · ${e.payload}` : e.payload);
   if (TOASTED.test(e.payload)) toast(e.payload.trim(), e.payload.trim().startsWith('✖'));
   if (busy || qState.length) refreshSoon(); // step progress lives in each job's file
 });
@@ -341,36 +340,80 @@ let where = { state: '', reason: '' }, whereChecking = null, lastSignIn = '';
 /** Looks for the PC (every 15 s, when the window gets focus, and before work is sent) and shows where the work runs. */
 function checkWhere() {
   whereChecking ||= (async () => {
-    const was = where.state;
+    const was = where.state, wasHere = fallback;
     if (!REMOTE) {
       where = (await clientMode) ? { state: 'signin', reason: 'set up as a screen for the PC, but not connected: nothing runs on this Mac' } : { state: 'mac', reason: '' };
     } else {
       where = await tauriInvoke('remote_probe', { host: REMOTE.host, token: sessionToken() }).catch((e) => ({ state: 'error', reason: String(e) }));
       if (where.state === 'expired') endSession();
     }
+    const here = !!REMOTE && UNREACHABLE.has(where.state);
+    // Rust lets this computer work only while the window says so; work already running here finishes here.
+    if (here && !fallback) fallback = !!(await tauriInvoke('remote_fallback', { on: true }).catch(() => false));
+    if (!here && (fallback || !was)) {
+      fallback = false;
+      await tauriInvoke('remote_fallback', { on: false }).catch(() => {});
+    }
     renderWhere();
-    if (was && was !== 'pc' && where.state === 'pc') {
+    if ((was && was !== 'pc' && where.state === 'pc') || fallback !== wasHere) {
       loadJobs();
       loadRemote();
     }
+    if (where.state !== 'pc') formulaSynced = 0;
+    else if (Date.now() - formulaSynced > 30 * 60000) syncFormula();
   })().finally(() => (whereChecking = null));
   return whereChecking;
 }
 function renderWhere() {
   const el = $('#where'), w = where, gpu = w.gpu ? w.gpu.name || (w.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
   const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
+    : fallback ? 'PC is off · making on this Mac (cloud text, Kokoro, Whisper, stock/ChatGPT pictures)'
     : w.state === 'mac' ? 'Running on this Mac'
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
-  el.className = `where ${w.state === 'pc' ? 'on' : w.state ? 'off' : ''}`;
-  el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens' : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
+  el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
+  el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
+    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; automation waits for the PC, and work goes back to the PC as soon as it answers`
+    : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
   $('#whereText').textContent = text;
+}
+
+/** For a phone signed in here (remote_where): where its work runs right now. */
+async function whereNow() {
+  if (REMOTE) {
+    if (!where.state) await checkWhere();
+    const gpu = where.gpu ? where.gpu.name || (where.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
+    if (where.state === 'pc') return { state: 'pc', host: where.host || REMOTE.host, gpu, reason: '' };
+    if (fallback) return { state: 'mac', host: (await tauriInvoke('app_info').catch(() => ({}))).host || 'this Mac', gpu: '', reason: where.reason };
+    return { state: 'off', host: REMOTE.host, gpu: '', reason: where.reason };
+  }
+  if (await clientMode) return { state: 'off', host: '', gpu: '', reason: 'set up as a screen for the PC, but not connected' };
+  const [me, g] = await Promise.all([tauriInvoke('app_info'), tauriInvoke('gpu_status')]);
+  return { state: me.os === 'macos' ? 'mac' : 'pc', host: me.host || '', gpu: g.name || (g.nvidia ? 'NVIDIA GPU' : ''), reason: '' };
+}
+
+/** While connected: the PC's formula and lessons for every channel on both computers, kept here so shorts this Mac
+    makes while the PC is off follow them. A failed or empty answer never replaces a good copy. */
+let formulaSynced = 0;
+async function syncFormula() {
+  formulaSynced = Date.now();
+  const [mine, pc] = await Promise.all([tauriInvoke('list_channels'), invoke('list_channels')]).catch(() => []);
+  if (!mine || !pc) return (formulaSynced = 0);
+  for (const c of arr(mine.channels).filter((m) => arr(pc.channels).some((p) => p.id === m.id))) {
+    if (where.state !== 'pc') return;
+    const f = await invoke('formula_get', { id: c.id }).catch(() => null);
+    // An older PC ignores the channel asked for and answers for its own active channel.
+    const formula = f && (f.channel === c.id || (!f.channel && c.id === pc.active)) ? f : null;
+    const b = await invoke('brain_status', { id: c.id }).catch(() => null);
+    const brain = b && b.brain ? { adopted: b.brain.adopted, dropped: b.brain.dropped } : null;
+    await tauriInvoke('remote_keep_formula', { id: c.id, formula, brain }).catch(() => {});
+  }
 }
 setInterval(checkWhere, 15000);
 window.addEventListener('focus', () => checkWhere());
 
 /** Where a short was made and with what, from what the PC recorded (or, for older shorts, the PC's settings now). */
 function madeLine(j) {
-  const here = REMOTE ? 'PC' : 'Mac';
+  const here = REMOTE && !fallback ? 'PC' : 'Mac';
   if (j.made_with) return `<div class="ran" title="Made on ${esc(j.made_on)}">${here} · ${esc(j.made_with)}</div>`;
   const v = settings.voice === 'kokoro' ? `Kokoro ${settings.kokoro_voice}` : settings.voice === 'piper' ? `Piper ${settings.piper_voice}` : settings.voice || '';
   const p = { ai: settings.image_model === 'gemini' ? 'Gemini images' : 'FLUX', pexels: 'Pexels', pixabay: 'Pixabay', gradient: 'gradient' }[settings.visuals] || '';
@@ -382,12 +425,22 @@ function madeLine(j) {
 async function loadRemote() {
   if (REMOTE) {
     $('#rmBanner').classList.remove('hidden');
-    $('#rmBanner').innerHTML = `<span class="ellip">Screen for <b>${esc(info.host || REMOTE.host)}</b></span><button class="ghost small" id="btnRmLeave">Disconnect</button>`;
+    const pcName = fallback ? 'the PC' : info.host || REMOTE.host;
+    $('#rmBanner').innerHTML = `<span class="ellip">Screen for <b>${esc(pcName)}</b></span><button class="ghost small" id="btnRmLeave">Disconnect</button>`;
     $('#btnRmLeave').onclick = leaveRemote;
-    $('#rmOn').disabled = true;
-    $('#rmInfo').textContent = 'This app is a screen for your PC right now. Disconnect to use its own channels.';
-    $('#rmClient').innerHTML = sessionToken()
-      ? `Connected to <b>${esc(info.host || REMOTE.host)}</b> through ${esc(REMOTE.host)}. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
+    // This screen can still let a phone in: the phone's buttons go where this screen's do.
+    $('#rmOnHead').textContent = 'Your phone';
+    $('#rmOnText').textContent = 'Let my phone connect to this Mac';
+    $('#rmOn').setAttribute('aria-label', 'Let my phone connect to this Mac');
+    const st = await tauriInvoke('remote_status').catch(() => ({}));
+    $('#rmOn').checked = !!st.enabled;
+    $('#rmInfo').innerHTML = st.enabled
+      ? `On. On your phone enter: address <b>${arr(st.addresses).map(esc).join(' or ') || 'this Mac\'s network address'}</b> and this Mac's pairing code. ${st.running ? '' : '<br><b>Restart the app to start it.</b>'}<br>The phone's buttons run where this Mac's do: on the PC, or on this Mac while the PC is off. Turning this off and on makes a new code (the old one stops working).`
+      : 'Off. Turn it on to get a pairing code for your phone (this Mac has its own code, apart from the PC\'s).';
+    $('#rmClient').innerHTML = fallback
+      ? `The PC is off, so this Mac makes what you ask for by hand; automation waits for the PC. Work goes back to it through ${esc(REMOTE.host)} as soon as it answers. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
+      : sessionToken()
+      ? `Connected to <b>${esc(pcName)}</b> through ${esc(REMOTE.host)}. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
       : `Signed out of ${esc(REMOTE.host)}. Enter the pairing code to sign in again.<label class="lbl">Pairing code</label><input id="rmCode2" autocomplete="off" placeholder="xxxxx-xxxxx-xxxxx-xxxxx" /><div class="row end" style="margin-top:8px"><button class="ghost small" id="btnRmLeave2">Disconnect</button><button class="primary" id="btnRmAgain">Sign in</button></div>`;
     $('#btnRmLeave2').onclick = leaveRemote;
     $('#btnRmAgain') && ($('#btnRmAgain').onclick = () => connectTo(REMOTE.host, $('#rmCode2').value.trim().toLowerCase()));
@@ -411,7 +464,9 @@ async function leaveRemote() {
 $('#rmOn').onchange = async (e) => {
   const st = await tauriInvoke('remote_enable', { on: e.target.checked }).catch((err) => (toast(String(err), true), null));
   if (st && st.code) {
-    $('#rmInfo').innerHTML = `Pairing code (shown once, type it on the other computer): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it.`;
+    $('#rmInfo').innerHTML = REMOTE
+      ? `Pairing code (shown once, type it on your phone): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>macOS may ask to allow incoming connections for AIYT Studio: allow it.`
+      : `Pairing code (shown once, type it on the other computer): <b class="code">${esc(st.code)}</b><br>Address: <b>${arr(st.addresses).map(esc).join(' or ')}</b><br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it.`;
   } else loadRemote();
 };
 $('#btnRmConnect') && ($('#btnRmConnect').onclick = () => connectTo($('#rmHost').value.trim().replace(/^https?:\/\//, '').replace(/[:/].*$/, ''), $('#rmCode').value.trim().toLowerCase()));
@@ -802,7 +857,7 @@ function openModal(j) {
   $('#mStatus').textContent = j.status;
   $('#mError').textContent = j.error || (j.video_id ? 'Already on YouTube: edit it in YouTube Studio.' : '');
   $('#mYoutube').classList.toggle('hidden', !j.video_id);
-  $('#mDownload').classList.toggle('hidden', !REMOTE || !j.video);
+  $('#mDownload').classList.toggle('hidden', !REMOTE || fallback || !j.video);
   $('#mSave').classList.toggle('hidden', !!j.video_id || j.description == null);
   $('#modal').classList.remove('hidden');
 }
@@ -1064,7 +1119,7 @@ function renderBrand() {
   $('#rbResult').innerHTML = `
     <div class="card"><h3>Channel art</h3>
       <div class="brand-art"><img class="banner" id="rbBanner" src="${esc(artSrc(b.banner))}" alt="Banner"><img class="avatar" id="rbAvatar" src="${esc(artSrc(b.avatar))}" alt="Profile picture"></div>
-      ${REMOTE ? '<div class="row" style="margin:8px 0"><button class="small" id="rbSave">⬇ Save to this Mac</button></div>' : ''}
+      ${REMOTE && !fallback ? '<div class="row" style="margin:8px 0"><button class="small" id="rbSave">⬇ Save to this Mac</button></div>' : ''}
       <div class="grid4">
         <div><label class="lbl">Name</label><select id="rbName">${arr(b.names).map((n) => `<option>${esc(n)}</option>`).join('')}</select></div>
         <div><label class="lbl">Tagline</label><input id="rbTagline" value="${esc(b.tagline)}"></div>

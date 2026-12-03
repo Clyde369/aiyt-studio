@@ -51,6 +51,32 @@ fn push(v: &mut Value, kind: &str, text: &str) {
     }
 }
 
+/// The formula as script instructions, with every change this channel's results proved (`v` is the brain).
+pub fn proven_brief(f: &Value, v: &Value) -> String {
+    let adopted: Vec<String> = v["adopted"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    format!("{}{}", formula::brief(f), if adopted.is_empty() { String::new() } else { format!("\nAlso proven on this channel: {}", adopted.join("; ")) })
+}
+
+/// The PC's lessons (what it adopted and dropped) for the pinned channel, kept on this screen so shorts it makes while
+/// the PC is off follow them too. Nothing else in the brain changes, and an answer without them changes nothing.
+pub fn keep_lessons(pc: &Value) -> Result<bool> {
+    if !take_lessons(&mut load(), pc) {
+        return Ok(false);
+    }
+    update(|v| take_lessons(v, pc))
+}
+
+fn take_lessons(v: &mut Value, pc: &Value) -> bool {
+    let mut changed = false;
+    for k in ["adopted", "dropped"] {
+        if pc[k].is_array() && v[k] != pc[k] {
+            v[k] = pc[k].clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Writes one line in the channel's log of what the autopilot noticed, decided or did.
 pub fn note(kind: &str, text: &str) {
     let _ = update(|v| push(v, kind, text));
@@ -288,8 +314,7 @@ pub fn ideas(need: usize, log: &dyn Fn(&str), fresh: &dyn Fn(&[String]) -> Vec<S
     if let Some(f) = &f {
         let topics = fresh(&formula::unused_topics(hits + vars));
         let (proven, changed) = topics.split_at(hits.min(topics.len()));
-        let adopted: Vec<String> = v["adopted"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
-        let base = format!("{}{}", formula::brief(f), if adopted.is_empty() { String::new() } else { format!("\nAlso proven on this channel: {}", adopted.join("; ")) });
+        let base = proven_brief(f, &v);
         let mut made: Vec<String> = vec![];
         let jobs = proven.iter().map(|t| (t, "hit", base.clone(), "")).chain(changed.iter().take(vars).map(|t| (t, "variant", format!("{base}\nTHIS SHORT IS AN EXPERIMENT: follow the formula, but change exactly this one thing: {variable}"), variable.as_str())));
         for (t, arm, brief, var) in jobs {
@@ -375,6 +400,19 @@ pub fn minutes_each() -> f64 {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn the_pcs_lessons_replace_only_lessons() {
+        let mut v = fresh();
+        v["journal"] = json!([{"text": "mine"}]);
+        assert!(take_lessons(&mut v, &json!({"adopted": ["question hook"], "dropped": ["slower voice"], "journal": []})));
+        assert_eq!((v["adopted"].clone(), v["dropped"].clone(), v["journal"].clone()), (json!(["question hook"]), json!(["slower voice"]), json!([{"text": "mine"}])));
+        assert!(!take_lessons(&mut v, &json!(null)), "no answer: nothing changes");
+        assert!(!take_lessons(&mut v, &json!({"adopted": "broken"})));
+        assert_eq!(v["adopted"], json!(["question hook"]));
+        let f = json!({"formula": {"name": "Calm"}});
+        assert!(proven_brief(&f, &v).ends_with("Also proven on this channel: question hook") && !proven_brief(&f, &fresh()).contains("Also proven"));
+    }
 
     #[test]
     fn the_mix_always_adds_up() {

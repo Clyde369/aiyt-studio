@@ -57,6 +57,9 @@ pub fn voice(s: &Settings, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
         }
         engine @ ("kokoro" | "piper") => {
             // Never a quiet switch to another voice: say what is missing and how to fix it.
+            if engine == "kokoro" && crate::tools::kokoro_ready().is_none() && s.mac_fallback {
+                crate::tools::kokoro_model(log)?; // a Mac making shorts while the PC is off sets Kokoro up once
+            }
             if engine == "kokoro" && crate::tools::kokoro_ready().is_none() {
                 bail!("the Kokoro voice {} is not set up on this PC yet. Press ▶ next to Voice to set it up (one 130 MB download, then it runs fully on this PC), or pick another voice in the Voice list", s.kokoro_voice);
             }
@@ -158,10 +161,11 @@ fn finish_voice(dir: &Path, input: &[&str], raw: &str) -> Result<()> {
 
 /// AI image with the image model chosen in Settings: local FLUX (free, on your GPU) or Gemini (paid key).
 pub fn image(s: &Settings, prompt: &str, ratio: &str, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
-    if s.image_model == "gemini" {
+    if s.image_model == "gemini" && !s.mac_fallback {
         return gemini_image_ratio(s, prompt, ratio, out);
     }
-    if s.image_model == "chatgpt" {
+    // A Mac making it while the PC is off: ChatGPT pictures (FLUX is far too slow there).
+    if s.image_model == "chatgpt" || s.mac_fallback {
         let started = std::time::Instant::now();
         crate::llm::chatgpt_image(s, prompt, ratio, out)?;
         log(&format!("  image made by ChatGPT in {:.0}s", started.elapsed().as_secs_f64()));
@@ -348,6 +352,11 @@ const SMALL_FONT: &str = if cfg!(target_os = "macos") { "Helvetica Neue" } else 
 /// clips use Whisper's real segment timing instead.
 pub fn captions_ass(s: &Settings, narration: &str, hook: &str, cta_line: &str, dur: f64) -> String {
     house_ass(s, hook, &[(0.0, dur, narration.to_string())], dur, cta_window(narration, cta_line, dur))
+}
+
+/// The same house look with subtitles on the times Whisper heard them.
+pub fn captions_ass_heard(s: &Settings, narration: &str, segments: &[(f64, f64, String)], hook: &str, cta_line: &str, dur: f64) -> String {
+    house_ass(s, hook, segments, dur, cta_window(narration, cta_line, dur))
 }
 
 /// When the subscribe line is spoken: its position in the narration mapped onto the audio by character count

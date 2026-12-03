@@ -77,6 +77,7 @@ nav button.hot::after { content: ""; width: 7px; height: 7px; border-radius: 50%
 .where .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; margin-top: 4px; }
 .where.on { background: color-mix(in srgb, var(--ok) 13%, transparent); color: color-mix(in srgb, var(--ok) 70%, var(--text)); } .where.on .dot { background: var(--ok); }
 .where.off { background: color-mix(in srgb, var(--err) 14%, transparent); color: color-mix(in srgb, var(--err) 60%, var(--text)); } .where.off .dot { background: var(--err); }
+.where.here { background: color-mix(in srgb, var(--warn) 14%, transparent); color: color-mix(in srgb, var(--warn) 62%, var(--text)); } .where.here .dot { background: var(--warn); }
 .remote-banner { margin: 0 0 8px; padding: 6px 8px; border-radius: var(--r); background: var(--accent-soft); font-size: var(--t-sm); display: flex; gap: 6px; align-items: center; justify-content: space-between; white-space: nowrap; }
 .remote-banner .ellip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .remote-banner button { padding: 2px 8px; min-height: 24px; flex-shrink: 0; }
