@@ -1091,6 +1091,24 @@ pub fn analytics(s: &Settings) -> Result<Value> {
               "hidden_subs": c["statistics"]["hiddenSubscriberCount"], "list": list, "history": hist}))
 }
 
+/// This channel's latest 50 uploads as YouTube has them, scheduled ones included (only the owner sees those): when each
+/// goes or went live (Unix seconds) and its title. Whatever computer posted them, so the PC and its screen share one
+/// count. 3 quota units.
+pub fn schedule(s: &Settings) -> Result<Vec<(u64, String)>> {
+    let ch = get(s, "channels", &[("part", "contentDetails"), ("mine", "true")])?;
+    let uploads = ch["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"].as_str().context("no uploads playlist")?.to_string();
+    let items = get(s, "playlistItems", &[("part", "contentDetails"), ("playlistId", &uploads), ("maxResults", "50")])?;
+    let ids: Vec<&str> = items["items"].as_array().into_iter().flatten().filter_map(|i| i["contentDetails"]["videoId"].as_str()).collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let vids = get(s, "videos", &[("part", "snippet,status"), ("id", &ids.join(","))])?;
+    Ok(vids["items"].as_array().into_iter().flatten().filter_map(|v| {
+        let at = v["status"]["publishAt"].as_str().and_then(parse_rfc3339).or_else(|| v["snippet"]["publishedAt"].as_str().and_then(parse_rfc3339))?;
+        Some((at, v["snippet"]["title"].as_str().unwrap_or("").to_string()))
+    }).collect())
+}
+
 /// YouTube's own "trending now" chart for a country (optionally one category), Shorts-length first. 1 quota unit.
 pub fn trending_chart(s: &Settings, region: &str, category: &str) -> Result<Vec<Value>> {
     let mut q = vec![("part", "snippet,statistics,contentDetails"), ("chart", "mostPopular"), ("regionCode", region), ("maxResults", "50")];

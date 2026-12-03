@@ -66,13 +66,28 @@ pub fn keep_lessons(pc: &Value) -> Result<bool> {
     update(|v| take_lessons(v, pc))
 }
 
-/// An empty list from the PC (a fresh or unreadable brain there) never wipes lessons already kept here.
+/// An empty list from the PC (a fresh or unreadable brain there) never wipes lessons already kept here. The PC's
+/// mix, its next change to test and its test ideas come with a real brain (one with a whole mix): the autopilot on a
+/// screen plans by them while the PC is off, and never learns or changes them itself.
 fn take_lessons(v: &mut Value, pc: &Value) -> bool {
     let mut changed = false;
     for k in ["adopted", "dropped"] {
         if pc[k].as_array().is_some_and(|a| !a.is_empty()) && v[k] != pc[k] {
             v[k] = pc[k].clone();
             changed = true;
+        }
+    }
+    let whole_mix = ARMS.iter().all(|a| pc["mix"][*a].as_f64().is_some_and(|x| (0.0..=100.0).contains(&x)));
+    if whole_mix {
+        let mut plan = vec![("mix", pc["mix"].clone()), ("locked", json!(pc["locked"] == true)), ("next_test", if pc["next_test"].is_object() { pc["next_test"].clone() } else { Value::Null })];
+        if pc["test_ideas"].is_array() {
+            plan.push(("test_ideas", pc["test_ideas"].clone()));
+        }
+        for (k, x) in plan {
+            if v[k] != x {
+                v[k] = x;
+                changed = true;
+            }
         }
     }
     changed
@@ -413,6 +428,10 @@ mod tests {
         assert!(!take_lessons(&mut v, &json!({"adopted": [], "dropped": []})), "an empty answer keeps the lessons");
         assert!(!take_lessons(&mut v, &fresh()), "a fresh brain on the PC keeps them too");
         assert_eq!((v["adopted"].clone(), v["dropped"].clone()), (json!(["question hook"]), json!(["slower voice"])));
+        // The PC's plan comes only with a whole mix; a broken mix changes none of it.
+        assert!(!take_lessons(&mut v, &json!({"mix": {"hit": 50}, "next_test": {"variable": "x"}})));
+        assert!(take_lessons(&mut v, &json!({"mix": {"hit": 50, "variant": 30, "test": 20}, "next_test": {"variable": "show the payoff first"}, "test_ideas": ["Caves"]})));
+        assert_eq!((v["mix"]["hit"].clone(), v["next_test"]["variable"].clone(), v["test_ideas"].clone(), v["adopted"].clone()), (json!(50), json!("show the payoff first"), json!(["Caves"]), json!(["question hook"])));
         let f = json!({"formula": {"name": "Calm"}});
         assert!(proven_brief(&f, &v).ends_with("Also proven on this channel: question hook") && !proven_brief(&f, &fresh()).contains("Also proven"));
     }

@@ -1,7 +1,8 @@
 /* ---------- local app, or a remote screen for the PC ----------
    On a remote screen (set up in Settings → Use on another computer) every call and live event goes to the PC over the
-   home network; the PC does the work. While the PC can't be reached, the screen makes shorts itself, by hand only (the
-   PC is the only automator). Otherwise everything runs in this app as usual. */
+   home network; the PC does the work. While the PC can't be reached, the screen makes shorts itself: by hand, and by the
+   PC's own autopilot plan for the channels the PC automates (its settings stay the PC's). Otherwise everything runs in
+   this app as usual. */
 const tauriInvoke = window.__TAURI__.core.invoke, tauriFileSrc = window.__TAURI__.core.convertFileSrc, tauriListen = window.__TAURI__.event.listen;
 const REMOTE = (() => { try { return JSON.parse(localStorage.getItem('aiyt-remote') || 'null'); } catch { return null; } })();
 // The pairing code is typed once to sign in and never kept; older versions kept it here.
@@ -9,7 +10,7 @@ if (REMOTE && 'code' in REMOTE) {
   delete REMOTE.code;
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
-const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula']);
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula', 'remote_writer']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 const SESSION_MS = 12 * 3600 * 1000;
 /** The session token while it can still work (the PC ends sessions after 12 hours, or when its app restarts). */
@@ -22,7 +23,7 @@ function endSession() {
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
 // Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
 const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
-// Only the PC automates (two automators would post twice), and its settings and setups stay its own.
+// The PC's automation settings stay its own: while it is off nobody changes them here (this Mac runs its copied plan).
 const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
 const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
 const PC_ONLY = new Set(['save_settings', 'setup_flux', 'setup_gpu_voice', 'setup_story_tools']);
@@ -66,6 +67,7 @@ async function invoke(cmd, args = {}, signal) {
   if (!r.ok) throw `The PC answered: ${await r.text()}`;
   const j = await r.json();
   if (!j.ok) throw j.value;
+  if (AUTOMATION.has(cmd)) formulaSynced = 0; // the PC's plan changed: copy it again on the next check
   return j.value;
 }
 /** The PC is off: this computer does it, by hand only. */
@@ -359,30 +361,32 @@ function checkWhere() {
     // even after its session ended. A PC that answers but wants a sign-in gets one; nothing expired is ever sent to it.
     const here = !!REMOTE && UNREACHABLE.has(where.state);
     // Rust lets this computer work only while the window says so; work already running here finishes here.
-    if (here && !fallback) fallback = !!(await tauriInvoke('remote_fallback', { on: true }).catch(() => false));
+    // Rust also asks the PC itself (through the same address) right before its autopilot makes or posts anything.
+    if (here && !fallback) fallback = !!(await tauriInvoke('remote_fallback', { on: true, host: REMOTE.host }).catch(() => false));
     if (!here && (fallback || !was)) {
       fallback = false;
-      await tauriInvoke('remote_fallback', { on: false }).catch(() => {});
+      await tauriInvoke('remote_fallback', { on: false, host: REMOTE ? REMOTE.host : null }).catch(() => {});
     }
     renderWhere();
     if ((was && was !== 'pc' && where.state === 'pc') || fallback !== wasHere) {
       loadJobs();
       loadRemote();
+      if (pilotShown()) loadPilot();
     }
     if (where.state !== 'pc') formulaSynced = 0;
-    else if (Date.now() - formulaSynced > 30 * 60000) syncFormula();
+    else if (!formulaSyncing && Date.now() - formulaSynced > 10 * 60000) formulaSyncing = syncFormula().finally(() => (formulaSyncing = null));
   })().finally(() => (whereChecking = null));
   return whereChecking;
 }
 function renderWhere() {
   const el = $('#where'), w = where, gpu = w.gpu ? w.gpu.name || (w.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
   const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
-    : fallback ? 'PC is off · making on this Mac (cloud text, Kokoro, Whisper, stock/ChatGPT pictures)'
+    : fallback ? 'PC is off · making on this Mac (ChatGPT/Claude/local text, Kokoro, Whisper, stock/ChatGPT pictures)'
     : w.state === 'mac' ? 'Running on this Mac'
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
-    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; automation waits for the PC, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
+    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; the autopilot runs here by the PC's plan for the channels the PC automates, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
     : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
   $('#whereText').textContent = text;
 }
@@ -401,21 +405,23 @@ async function whereNow() {
   return { state: me.os === 'macos' ? 'mac' : 'pc', host: me.host || '', gpu: g.name || (g.nvidia ? 'NVIDIA GPU' : ''), reason: '' };
 }
 
-/** While connected: the PC's formula and lessons for every channel on both computers, kept here so shorts this Mac
-    makes while the PC is off follow them. A failed or empty answer never replaces a good copy. */
-let formulaSynced = 0;
+/** While connected: the PC's formula, lessons and autopilot plan for every channel on both computers, kept here so
+    what this Mac makes while the PC is off follows them. A failed or empty answer never replaces a good copy. */
+let formulaSynced = 0, formulaSyncing = null;
 async function syncFormula() {
   formulaSynced = Date.now();
-  const [mine, pc] = await Promise.all([tauriInvoke('list_channels'), invoke('list_channels')]).catch(() => []);
+  const [mine, pc, ap] = await Promise.all([tauriInvoke('list_channels'), invoke('list_channels'), invoke('autopilot_status')]).catch(() => []);
   if (!mine || !pc) return (formulaSynced = 0);
+  const tz = ap && ap.settings ? ap.settings.tz_offset_min : null;
   for (const c of arr(mine.channels).filter((m) => arr(pc.channels).some((p) => p.id === m.id))) {
     if (where.state !== 'pc') return;
     const f = await invoke('formula_get', { id: c.id }).catch(() => null);
     // An older PC ignores the channel asked for and answers for its own active channel.
     const formula = f && (f.channel === c.id || (!f.channel && c.id === pc.active)) ? f : null;
     const b = await invoke('brain_status', { id: c.id }).catch(() => null);
-    const brain = b && b.brain ? { adopted: b.brain.adopted, dropped: b.brain.dropped } : null;
-    await tauriInvoke('remote_keep_formula', { id: c.id, formula, brain }).catch(() => {});
+    const brain = b && b.brain ? { adopted: b.brain.adopted, dropped: b.brain.dropped, mix: b.brain.mix, locked: b.brain.locked, next_test: b.brain.next_test, test_ideas: b.brain.test_ideas } : null;
+    const plan = b && b.id === c.id && tz != null ? { on: b.on, target: b.target, making_hours: b.making_hours, posting_hours: b.posting_hours, running: b.running, auto_publish: b.auto_publish, story: b.story, tz_offset_min: tz } : null;
+    await tauriInvoke('remote_keep_formula', { id: c.id, formula, brain, plan }).catch(() => {});
   }
 }
 setInterval(checkWhere, 15000);
@@ -423,7 +429,7 @@ window.addEventListener('focus', () => checkWhere());
 
 /** Where a short was made and with what, from what the PC recorded (or, for older shorts, the PC's settings now). */
 function madeLine(j) {
-  const here = REMOTE && !fallback ? 'PC' : 'Mac';
+  const here = j.mac_auto ? 'Autopilot, made on the Mac' : REMOTE && !fallback ? 'PC' : 'Mac';
   if (j.made_with) return `<div class="ran" title="Made on ${esc(j.made_on)}">${here} · ${esc(j.made_with)}</div>`;
   const v = settings.voice === 'kokoro' ? `Kokoro ${settings.kokoro_voice}` : settings.voice === 'piper' ? `Piper ${settings.piper_voice}` : settings.voice || '';
   const p = { ai: settings.image_model === 'gemini' ? 'Gemini images' : 'FLUX', pexels: 'Pexels', pixabay: 'Pixabay', gradient: 'gradient' }[settings.visuals] || '';
@@ -448,12 +454,14 @@ async function loadRemote() {
       ? `On. On your phone enter: address <b>${arr(st.addresses).map(esc).join(' or ') || 'this Mac\'s network address'}</b> and this Mac's pairing code. ${st.running ? '' : '<br><b>Restart the app to start it.</b>'}<br>The phone's buttons run where this Mac's do: on the PC, or on this Mac while the PC is off. Turning this off and on makes a new code (the old one stops working).`
       : 'Off. Turn it on to get a pairing code for your phone (this Mac has its own code, apart from the PC\'s).';
     $('#rmClient').innerHTML = fallback
-      ? `The PC is off, so this Mac makes what you ask for by hand; automation waits for the PC. Work goes back to it through ${esc(REMOTE.host)} as soon as it answers. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
+      ? `The PC is off, so this Mac makes what you ask for, and runs the PC's autopilot plan for the channels it automates. Work goes back to it through ${esc(REMOTE.host)} as soon as it answers. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
       : sessionToken()
       ? `Connected to <b>${esc(pcName)}</b> through ${esc(REMOTE.host)}. <button class="ghost small" id="btnRmLeave2">Disconnect</button>`
       : `Signed out of ${esc(REMOTE.host)}. Enter the pairing code to sign in again.<label class="lbl">Pairing code</label><input id="rmCode2" autocomplete="off" placeholder="xxxxx-xxxxx-xxxxx-xxxxx" /><div class="row end" style="margin-top:8px"><button class="ghost small" id="btnRmLeave2">Disconnect</button><button class="primary" id="btnRmAgain">Sign in</button></div>`;
     $('#btnRmLeave2').onclick = leaveRemote;
     $('#btnRmAgain') && ($('#btnRmAgain').onclick = () => connectTo(REMOTE.host, $('#rmCode2').value.trim().toLowerCase()));
+    $('#rmWriterBox').classList.remove('hidden');
+    $('#rmWriter').value = await tauriInvoke('remote_writer', {}).catch(() => 'auto');
     $('#rmModels').classList.remove('hidden');
     const m = await tauriInvoke('remote_models', { host: REMOTE.host }).catch(() => null);
     $('#rmModels').textContent = !m ? 'Ollama on PC unreachable'
@@ -466,6 +474,13 @@ async function loadRemote() {
     ? `On. On the other computer enter: address <b>${arr(st.addresses).map(esc).join(' or ') || 'this PC\'s network address'}</b> and your pairing code. ${st.running ? '' : '<br><b>Restart the app to start it.</b>'}<br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it. Turning this off and on makes a new code (the old one stops working).`
     : 'Off. Turn it on to get a pairing code for your Mac.';
 }
+$('#rmWriter').onchange = async (e) => {
+  const w = await tauriInvoke('remote_writer', { writer: e.target.value }).catch((err) => (toast(String(err), true), null));
+  if (w) {
+    e.target.value = w;
+    toast(`When the PC is off, this Mac writes with ${e.target.selectedOptions[0].textContent.replace(/ \(.*/, '')}`);
+  }
+};
 async function leaveRemote() {
   localStorage.removeItem('aiyt-remote');
   await tauriInvoke('remote_client', { on: false }).catch(() => {});
@@ -732,6 +747,7 @@ function subline(j) {
   if (j.status === 'generating') return j.stage || 'Generating…';
   if (j.status === 'queued') return 'Waiting in the queue';
   if (j.status === 'flow') return flowBusy.get(j.id) || 'Waiting on the Flow page';
+  if (j.mac_auto && j.error && !j.video_id) return j.error;
   return `Made ${fmt(new Date(j.created * 1000))}`;
 }
 const PUBLISHED = ['uploaded', 'scheduled'];
@@ -2632,6 +2648,7 @@ function renderPilot(r) {
   if (document.activeElement !== $('#fpPost')) $('#fpPost').value = p.post_hours || '07:00-22:00';
   $('#autoCard').style.opacity = p.enabled ? 0.55 : '';
   $('#fpState').textContent = p.enabled ? 'Running' : 'Paused';
+  renderMacPilot(r);
   renderChans(r);
   if ($('#fpBody').contains(document.activeElement)) return; // never redraw under a box you are typing in
   $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? 'Inside the default making hours.' : `Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
@@ -2652,6 +2669,17 @@ $('#fpBody').addEventListener('change', async (e) => {
     toast('Saved for this channel');
   }
 });
+/** The PC is off: what this Mac's autopilot does in its place (the channels the PC automates, by its copied plan). */
+function renderMacPilot(r) {
+  const box = $('#apMac');
+  box.classList.toggle('hidden', !(REMOTE && fallback));
+  if (!(REMOTE && fallback)) return;
+  const on = arr(r.channels).filter((c) => c.on), now = on.filter((c) => !c.hold);
+  const head = on.length ? `PC is off: this Mac is running automation for ${on.length} channel${on.length > 1 ? 's' : ''} with Mac models` : "PC is off: no channel the PC automates has its plan on this Mac yet, so nothing is automated here";
+  const doing = now.length ? `Making now: ${now.map((c) => `${c.title || c.id}${c.making ? ` (${c.making} lined up)` : ''}`).join(', ')}` : on.length ? `Waiting: ${on.map((c) => `${c.title || c.id}: ${c.hold}`).join(' · ')}` : '';
+  $('#apMacText').textContent = doing ? `${head}. ${doing}.` : `${head}.`;
+  box.title = "Kokoro, Whisper, stock or ChatGPT pictures and the script writer picked in Settings. What it makes goes up at the PC's posting times; anything not posted when the PC comes back stays in this Mac's Library for you.";
+}
 /* ---------- the autopilot's brain, per channel ---------- */
 const ARM = { hit: 'Proven', variant: 'Variant', test: 'New idea' };
 const ARM_HINT = { hit: "made on the channel's winning formula", variant: 'the formula with one thing changed, to see if it does better', test: 'a new idea, to find the next winner' };
@@ -2721,7 +2749,7 @@ function renderBrain() {
       <section aria-labelledby="apToday"><h3 id="apToday">Today</h3>
         ${slots.length ? `<ol class="ap-plan">${slots.map((s) => `<li class="ap-slot st-${esc(s.status.split(' ').join('-'))}">
           <time>${s.at ? hhmmOf(s.at) : '—'}</time><span class="ap-arm ${esc(s.arm || 'none')}" title="${esc(ARM_HINT[s.arm] || '')}">${esc(ARM[s.arm] || 'Manual')}</span>
-          <span class="ap-slot-title">${s.title ? esc(s.title) : '<span class="muted">to be planned</span>'}</span><span class="ap-slot-status">${esc(s.status)}</span></li>`).join('')}</ol>`
+          <span class="ap-slot-title">${s.title ? esc(s.title) : '<span class="muted">to be planned</span>'}</span><span class="ap-slot-status">${esc(s.status)}${s.mac ? ' · made on the Mac' : ''}</span></li>`).join('')}</ol>`
           : `<p class="muted small">Nothing planned for today${r.per_day === 0 ? ': this channel is off' : ''}.</p>`}
         <h3>Mix</h3>
         <div class="ap-mix">${['hit', 'variant', 'test'].map((a) => `<div class="ap-mix-row"><span class="ap-arm ${a}">${ARM[a]}</span><span class="ap-bar"><i style="width:${pct(a)}%"></i></span><b>${pct(a)}%</b><span class="muted small">${esc(score(a))}</span></div>`).join('')}</div>

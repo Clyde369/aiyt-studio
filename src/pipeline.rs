@@ -60,6 +60,8 @@ pub struct JobState {
     /// The computer that made it, and its AI, voice and picture engines.
     pub made_on: String,
     pub made_with: String,
+    /// Made by a Mac's autopilot while its PC was off.
+    pub mac_auto: bool,
 }
 
 /// Job ids come from the UI; only allow plain folder names inside the output folder.
@@ -180,7 +182,10 @@ fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
         }
         v
     };
-    std::iter::once(if m.is_empty() { w } else { format!("{w} {m}") }).chain(rest).collect::<Vec<_>>().join(" · ")
+    let writer = if s.mac_fallback {
+        match crate::remote::mac_writer().as_str() { "codex" => "ChatGPT".into(), "claude" => "Claude".into(), "ollama" => "local writer".into(), _ => "ChatGPT/Claude/local".into() }
+    } else if m.is_empty() { w } else { format!("{w} {m}") };
+    std::iter::once(writer).chain(rest).collect::<Vec<_>>().join(" · ")
 }
 
 fn build_steps(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<()> {

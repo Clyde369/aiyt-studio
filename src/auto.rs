@@ -149,9 +149,71 @@ pub fn pilot_failed(tz_offset_min: i64) {
     save_pilot(&v);
 }
 
+/// The PC's autopilot plan for the pinned channel, as a screen last copied it: {on, target, making_hours, posting_hours,
+/// running, auto_publish, story, tz_offset_min, at}. A screen whose PC is off automates only by this, never by its own
+/// (stale) settings.
+pub fn pc_plan() -> Option<Value> {
+    fs::read_to_string(crate::settings::channel_dir().join("pc_plan.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).filter(plan_ok)
+}
+
+/// Keeps the PC's plan for the pinned channel. Only a complete, valid plan replaces the copy here.
+pub fn keep_pc_plan(v: &Value) -> anyhow::Result<bool> {
+    keep_plan_at(&crate::settings::channel_dir().join("pc_plan.json"), v)
+}
+
+static PLAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn keep_plan_at(path: &std::path::Path, v: &Value) -> anyhow::Result<bool> {
+    if !plan_ok(v) {
+        return Ok(false);
+    }
+    let keys = ["on", "target", "making_hours", "posting_hours", "running", "auto_publish", "story", "tz_offset_min"];
+    let mut plan = json!({});
+    for k in keys {
+        plan[k] = v[k].clone();
+    }
+    let _l = PLAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let here: Option<Value> = fs::read_to_string(path).ok().and_then(|x| serde_json::from_str(&x).ok());
+    if here.as_ref().is_some_and(|h| keys.iter().all(|k| h[*k] == plan[*k])) {
+        return Ok(false);
+    }
+    plan["at"] = crate::youtube::now_secs().into();
+    write_atomic(path, &plan.to_string())?;
+    Ok(true)
+}
+
+fn plan_ok(v: &Value) -> bool {
+    let flags = ["on", "running", "auto_publish", "story"].iter().all(|k| v[*k].is_boolean());
+    flags
+        && v["target"].as_u64().is_some_and(|n| n <= 20)
+        && parse_hours(v["making_hours"].as_str().unwrap_or("")).is_some_and(|h| !h.is_empty())
+        && post_window(v["posting_hours"].as_str().unwrap_or("")).is_some()
+        && v["tz_offset_min"].as_i64().is_some_and(|t| (-840..=840).contains(&t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_pc_plan_is_kept() {
+        let dir = std::env::temp_dir().join(format!("aiyt-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p = dir.join("pc_plan.json");
+        let good = json!({"on": true, "target": 4, "making_hours": "02:00-07:00, 20:00-00:00", "posting_hours": "07:00-22:00", "running": true,
+            "auto_publish": true, "story": false, "tz_offset_min": -120, "mix": "ignored"});
+        assert!(keep_plan_at(&p, &good).unwrap());
+        assert!(!keep_plan_at(&p, &good).unwrap(), "unchanged: not written again");
+        for bad in [json!(null), json!({}), json!({"on": true}), { let mut b = good.clone(); b["making_hours"] = "soon".into(); b }, { let mut b = good.clone(); b["target"] = 99.into(); b }] {
+            assert!(!keep_plan_at(&p, &bad).unwrap(), "{bad}");
+        }
+        let kept: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(plan_ok(&kept) && kept["target"] == 4 && kept["mix"].is_null() && kept["at"].is_u64());
+        let mut off = good.clone();
+        off["on"] = false.into();
+        assert!(keep_plan_at(&p, &off).unwrap(), "a real change replaces it");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn autopilot_hours_and_posts() {

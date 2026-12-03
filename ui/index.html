@@ -143,6 +143,7 @@
         <div><h1>Autopilot</h1><p>Runs each channel on its own: plans the day, makes and schedules shorts, and learns from how they do.</p></div>
         <label class="ap-master" title="Pauses or resumes the autopilot for every channel you automated"><span id="fpState">Paused</span><label class="switch"><input type="checkbox" id="fpOn" aria-label="Autopilot running (pause for every channel)" /><span></span></label></label>
       </header>
+      <div class="where here hidden" id="apMac" role="status"><span class="dot" aria-hidden="true"></span><span id="apMacText"></span></div>
       <div class="ap-chans" id="apChans" role="group" aria-label="Channel"></div>
       <div id="brainPanel" class="ap-panel" aria-live="polite"></div>
       <details class="ap-more" id="fpCard">
@@ -443,6 +444,9 @@
                 <label class="lbl">The PC's address</label><input id="rmHost" placeholder="e.g. 192.168.1.20" />
                 <label class="lbl">Pairing code</label><input id="rmCode" placeholder="xxxxx-xxxxx-xxxxx-xxxxx" autocomplete="off" />
                 <div class="row end" style="margin-top:8px"><button class="primary" id="btnRmConnect">Connect to the PC</button></div></div>
+              <div class="hidden" id="rmWriterBox"><label class="lbl" for="rmWriter">When the PC is off, write scripts with <span class="hint">this Mac only</span></label>
+                <select id="rmWriter"><option value="auto">Auto (ChatGPT, then Claude, then local)</option><option value="codex">ChatGPT</option><option value="claude">Claude</option><option value="ollama">Local</option></select>
+                <p class="muted small" style="margin:6px 0 0">For scripts, titles, descriptions and tags this Mac makes while the PC is off, by hand or by the autopilot. Local needs Ollama with a model on this Mac.</p></div>
               <div class="muted small hidden" id="rmModels" style="margin-top:10px"></div></div>
           </div>
         </div>

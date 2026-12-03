@@ -406,12 +406,13 @@ impl Settings {
         Some((first.into(), String::new()))
     }
 
-    /// Engines that are quick on a Mac, for a short it makes while the PC is off (in memory only, never saved): text by a
-    /// cloud AI, Kokoro (the channel's own Kokoro voice, else the one suggested for it), Whisper-timed subtitles, and stock
+    /// Engines that are quick on a Mac, for a short it makes while the PC is off (in memory only, never saved): text by the
+    /// writer picked for the Mac (llm::generate), Kokoro (the channel's own Kokoro voice, else the one suggested for it), Whisper-timed subtitles, and stock
     /// video or ChatGPT pictures instead of FLUX. `tip` is voice::tip for the channel; `chatgpt` = the Codex app is here.
     pub fn mac_friendly(&mut self, tip: &serde_json::Value, chatgpt: bool) {
         self.mac_fallback = true;
         self.cloud_text = true;
+        self.gpu_encode = "auto".into(); // Apple's VideoToolbox encoder
         if self.voice != "kokoro" {
             self.voice = "kokoro".into();
             if let Some(v) = tip["voice"].as_str().filter(|_| tip["engine"] == "kokoro") {

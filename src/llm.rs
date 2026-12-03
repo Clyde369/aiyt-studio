@@ -64,7 +64,63 @@ pub fn see(s: &Settings, prompt: &str, frames: &[Vec<u8>]) -> Result<String> {
 pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
     let prompt = &format!("{}{prompt}", crate::mission::preface(task));
     let (writer, model) = s.pick(task);
-    let model = model.as_str();
+    if s.mac_fallback {
+        return mac_generate(s, task, prompt, &writer, &model);
+    }
+    generate_with(s, task, prompt, &writer, &model)
+}
+
+/// A screen writing while its PC is off: the writer picked for it (Settings), or in turn ChatGPT, Claude and a local
+/// model, each tried when the one before fails (not installed, a usage limit, an error).
+fn mac_generate(s: &Settings, task: &str, prompt: &str, main: &str, main_model: &str) -> Result<String> {
+    let mut errs = vec![];
+    for w in mac_writers(&crate::remote::mac_writer(), &crate::on_path) {
+        let mut model = if w == main { main_model.to_string() } else { String::new() };
+        if w == "ollama" {
+            match local_model(s, &model) {
+                Ok(m) => model = m,
+                Err(e) => {
+                    errs.push(format!("{e:#}"));
+                    continue;
+                }
+            }
+        }
+        match generate_with(s, task, prompt, w, &model) {
+            Ok(text) => return Ok(text),
+            Err(e) if cancelled() => return Err(e),
+            Err(e) => errs.push(format!("{}: {e:#}", match w { "codex" => "ChatGPT", "claude" => "Claude", _ => "Local" })),
+        }
+    }
+    bail!("no script writer worked on this Mac ({})", errs.join("; "))
+}
+
+/// The writers to try on a screen whose PC is off, in order. Auto skips ChatGPT and Claude when their apps are missing;
+/// the local one is always last and says plainly what it needs.
+pub fn mac_writers(choice: &str, has: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    match choice {
+        "codex" => vec!["codex"],
+        "claude" => vec!["claude"],
+        "ollama" => vec!["ollama"],
+        _ => ["codex", "claude", "ollama"].into_iter().filter(|w| *w == "ollama" || has(w)).collect(),
+    }
+}
+
+/// The local model to write with: Ollama must answer quickly on this computer and have a model (the one named if it is
+/// there, else its first one: the PC's model is often too big for a Mac). Never waits on a missing Ollama.
+fn local_model(s: &Settings, model: &str) -> Result<String> {
+    const NEEDS: &str = "Local writer needs Ollama with a model on this Mac";
+    let host = s.ollama_host.trim_end_matches('/');
+    let tags: Value = ureq::get(&format!("{host}/api/tags")).timeout(std::time::Duration::from_secs(3)).call().ok().and_then(|r| r.into_json().ok()).ok_or_else(|| anyhow!(NEEDS))?;
+    let have: Vec<String> = tags["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(String::from)).collect();
+    pick_local(model, &have).ok_or_else(|| anyhow!(NEEDS))
+}
+
+fn pick_local(model: &str, have: &[String]) -> Option<String> {
+    have.iter().find(|h| !model.is_empty() && (*h == model || h.strip_suffix(":latest") == Some(model))).or(have.first()).cloned()
+}
+
+fn generate_with(s: &Settings, task: &str, prompt: &str, writer: &str, model: &str) -> Result<String> {
+    let writer = writer.to_string();
     let record = |m: &str, i: u64, o: u64| crate::usage::record(&writer, m, task, i, o);
     let with_model = |mut args: Vec<String>, flag: &str| {
         if !model.is_empty() {
@@ -146,7 +202,10 @@ pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
         "ollama" => {
             let model = if model.is_empty() { "llama3.2:3b" } else { model };
             let host = s.ollama_host.trim_end_matches('/');
-            let resp: Value = ureq::post(&format!("{host}/api/generate"))
+            let req = ureq::post(&format!("{host}/api/generate"));
+            // A screen writing while the PC is off never waits forever on a local model.
+            let req = if s.mac_fallback { req.timeout(std::time::Duration::from_secs(600)) } else { req };
+            let resp: Value = req
                 .send_json(json!({"model": model, "prompt": prompt, "stream": false, "format": "json"}))
                 .map_err(|e| match e {
                     ureq::Error::Transport(_) => anyhow!("can't reach Ollama at {host}; is it running?"),
@@ -522,6 +581,24 @@ fn secret_filter_survives_tricks() {
     assert!(looks_like_secret("A\u{200B}IzaSyD")); // zero-width split
     let v: Value = serde_json::from_str(r#"{"reply": "key: AIzaSyD-abc"}"#).unwrap();
     assert!(any_string(&v, &looks_like_secret)); // JSON escape only visible after decoding
+}
+
+#[cfg(test)]
+#[test]
+fn a_mac_writes_with_chatgpt_then_claude_then_local() {
+    assert_eq!(mac_writers("auto", &|_| true), ["codex", "claude", "ollama"]);
+    assert_eq!(mac_writers("auto", &|w| w == "claude"), ["claude", "ollama"]);
+    assert_eq!(mac_writers("auto", &|_| false), ["ollama"], "local is always the last try");
+    assert_eq!((mac_writers("codex", &|_| false), mac_writers("claude", &|_| true), mac_writers("ollama", &|_| true)), (vec!["codex"], vec!["claude"], vec!["ollama"]));
+    assert_eq!(mac_writers("gemini", &|_| true), ["codex", "claude", "ollama"], "unknown: auto");
+    let have = ["qwen3:4b".to_string(), "llama3.2:latest".to_string()];
+    assert_eq!((pick_local("llama3.2", &have), pick_local("qwen3:32b", &have), pick_local("", &have), pick_local("", &[])),
+        (Some("llama3.2:latest".into()), Some("qwen3:4b".into()), Some("qwen3:4b".into()), None), "the PC's model if it is here, else the Mac's own");
+    // No Ollama on this computer: a clear answer at once, never a hang (nothing listens on port 9).
+    let s = Settings { ollama_host: "http://127.0.0.1:9".into(), ..Default::default() };
+    let t = std::time::Instant::now();
+    assert_eq!(local_model(&s, "").unwrap_err().to_string(), "Local writer needs Ollama with a model on this Mac");
+    assert!(t.elapsed().as_secs() < 4);
 }
 
 /// One real ChatGPT picture (uses your ChatGPT allowance): `cargo test chatgpt_image_live -- --ignored --nocapture`.

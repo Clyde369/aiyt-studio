@@ -32,7 +32,7 @@ pub fn keep_masked(new: &mut Value, saved: &Value) {
     }
 }
 /// Events the screens listen to.
-const EVENTS: [&str; 13] = ["voice-tips", "news", "log", "queue", "queue-state", "jobs-changed", "usage-changed", "smart-pick", "story-changed", "director-changed", "auto-changed", "channel-changed", "remote-ping"];
+const EVENTS: [&str; 14] = ["voice-tips", "news", "log", "queue", "queue-state", "jobs-changed", "usage-changed", "smart-pick", "story-changed", "director-changed", "auto-changed", "autopilot-changed", "channel-changed", "remote-ping"];
 /// The app's own commands another computer may run (everything on its screens). Anything else, including Tauri's
 /// built-in plugin commands and the remote-control settings themselves, is refused.
 pub const ALLOWED: &[&str] = &[
@@ -68,6 +68,11 @@ static SESSIONS: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A screen whose PC is off makes shorts itself (set by its window; in memory only, so a restart starts as a screen).
 static FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Where this screen reaches its PC (the relay or the PC), for checking it again right before automated work.
+static PC_HOST: Mutex<String> = Mutex::new(String::new());
+/// Counts every switch between the PC and this screen: what the screen's autopilot made in one PC-off stretch is never
+/// posted by it in a later one.
+static STRETCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn conf_path() -> std::path::PathBuf {
     config_dir().join("remote.json")
@@ -321,8 +326,43 @@ pub fn fallback() -> bool {
     FALLBACK.load(std::sync::atomic::Ordering::SeqCst) && client_mode()
 }
 
-pub fn set_fallback(on: bool) {
-    FALLBACK.store(on, std::sync::atomic::Ordering::SeqCst);
+pub fn set_fallback(on: bool, host: Option<&str>) {
+    if let Some(h) = host {
+        *PC_HOST.lock().unwrap() = h.trim().to_string();
+    }
+    if FALLBACK.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
+        STRETCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub fn stretch() -> u64 {
+    STRETCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// AIYT Studio on the PC answers right now (asked through the relay). Not knowing where the PC is counts as an
+/// answer: automated work on this screen then waits rather than risk doing the PC's work twice.
+pub fn pc_answers() -> bool {
+    let host = PC_HOST.lock().unwrap().clone();
+    if lan_host(&host).is_err() {
+        return true;
+    }
+    ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build().get(&format!("http://{host}:{PORT}/challenge")).set("Origin", "tauri://localhost").call().is_ok()
+}
+
+/// Who writes scripts and titles on this screen while the PC is off: auto (ChatGPT, then Claude, then local), or one
+/// of them. Kept on this computer only (never in the settings the PC sees).
+pub const MAC_WRITERS: [&str; 4] = ["auto", "codex", "claude", "ollama"];
+
+pub fn mac_writer() -> String {
+    let v: Value = std::fs::read_to_string(config_dir().join("mac_writer.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+    v["writer"].as_str().filter(|w| MAC_WRITERS.contains(w)).unwrap_or("auto").to_string()
+}
+
+pub fn set_mac_writer(w: &str) -> Result<()> {
+    if !MAC_WRITERS.contains(&w) {
+        bail!("unknown writer");
+    }
+    write_atomic(&config_dir().join("mac_writer.json"), &json!({"writer": w}).to_string())
 }
 
 pub fn set_client(on: bool) -> Result<()> {
