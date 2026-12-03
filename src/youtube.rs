@@ -141,7 +141,7 @@ pub fn connect(s: &Settings) -> Result<String> {
 /// Units YouTube charges this project per day, and what each call costs (legacy metering: the conservative case).
 pub const QUOTA_LIMIT: u64 = 10_000;
 const COST_SEARCH: u64 = 100;
-const COST_UPLOAD: u64 = 1_600;
+pub const COST_UPLOAD: u64 = 1_600;
 
 /// Days since 1970-01-01 for a calendar date.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

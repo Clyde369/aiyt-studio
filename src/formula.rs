@@ -250,6 +250,22 @@ pub fn auto_topics(n: usize) -> Vec<String> {
     f["suggestions"].as_array().into_iter().flatten().filter(|s| s["used"] != true).filter_map(|s| s["topic"].as_str().map(String::from)).take(n).collect()
 }
 
+/// Topics the winning formula suggested that are not made yet.
+pub fn unused_topics(n: usize) -> Vec<String> {
+    let Some(f) = load() else { return vec![] };
+    f["suggestions"].as_array().into_iter().flatten().filter(|s| s["used"] != true).filter_map(|s| s["topic"].as_str().map(String::from)).take(n).collect()
+}
+
+pub fn mark_used(topics: &[String]) {
+    let Some(mut f) = load() else { return };
+    for s in f["suggestions"].as_array_mut().into_iter().flatten() {
+        if topics.iter().any(|t| Some(t.as_str()) == s["topic"].as_str()) {
+            s["used"] = true.into();
+        }
+    }
+    let _ = save(&f);
+}
+
 pub fn set_auto(on: bool) -> Result<()> {
     let mut f = load().context("analyse your shorts first")?;
     f["use_for_auto"] = on.into();

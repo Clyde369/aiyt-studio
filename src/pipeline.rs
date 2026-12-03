@@ -55,6 +55,8 @@ pub struct JobState {
     pub voice: String,
     pub kokoro_voice: String,
     pub piper_voice: String,
+    /// Seconds it took to make (the autopilot plans its day with it).
+    pub made_secs: u64,
     /// The computer that made it, and its AI, voice and picture engines.
     pub made_on: String,
     pub made_with: String,
@@ -122,11 +124,15 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     let s = &own;
     (st.made_on, st.made_with) = (crate::remote::host_name(), engines(s, &st, &job_dir(id)?));
     save_state(id, &st)?;
+    let started = std::time::Instant::now();
     let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if crate::flow::own_sound(&job_dir(id)?) { crate::flow::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
     if let Ok(now) = load_state(id) {
         st.topic = now.topic; // your own video is named after what is said in it
     }
     st.status = if result.is_ok() { "draft".into() } else { "failed".into() };
+    if result.is_ok() {
+        st.made_secs = started.elapsed().as_secs();
+    }
     st.error = match &result {
         Err(_) if llm::cancelled() => "Cancelled. Press Retry to continue, or Delete to start over.".into(),
         r => r.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default(),

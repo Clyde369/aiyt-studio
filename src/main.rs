@@ -2,6 +2,7 @@
 
 mod active;
 mod auto;
+mod brain;
 mod director;
 mod factory;
 mod flow;
@@ -736,9 +737,9 @@ fn may_publish(s: &Settings, id: &str, log: &dyn Fn(&str)) -> bool {
 /// Up to `n` new shorts for the pinned (non-story) channel, best first: its winning formula, today's Growth Director
 /// picks (competitors' breakouts; at most `director_limit`), follow-ups to its own shorts that are blowing up, then
 /// what is trending in general, in its niche and on YouTube's most-popular chart. Returns the new job ids.
-fn find_shorts(s: &Settings, n: usize, director_limit: u64, log: &dyn Fn(&str)) -> anyhow::Result<Vec<String>> {
+fn find_shorts(s: &Settings, n: usize, director_limit: u64, with_formula: bool, log: &dyn Fn(&str)) -> anyhow::Result<Vec<String>> {
     // 0) The channel chose to follow its winning formula: its suggestions go first, made exactly that way.
-    let planned = fresh_topics(&formula::auto_topics(n), log);
+    let planned = if with_formula { fresh_topics(&formula::auto_topics(n), log) } else { vec![] };
     let mut ids = if planned.is_empty() { vec![] } else { formula::queue(s, &planned, log)? };
     // 0b) Today's Growth Director picks: complete, pre-checked packages.
     for idx in director::auto_picks(s, ((n - ids.len().min(n)) as u64).min(director_limit)) {
@@ -817,12 +818,20 @@ fn target(s: &Settings) -> u32 {
     s.pilot_per_day.unwrap_or(s.autopilot.per_day)
 }
 
+/// The pinned channel's making and posting hours: its own, else the autopilot's.
+fn making_hours(s: &Settings) -> String {
+    if s.pilot_hours.trim().is_empty() { s.autopilot.hours.clone() } else { s.pilot_hours.clone() }
+}
+fn posting_hours(s: &Settings) -> String {
+    if s.pilot_post_hours.trim().is_empty() { s.autopilot.post_hours.clone() } else { s.pilot_post_hours.clone() }
+}
+
 /// The pinned channel's next release time: the first posting time after its latest one in the next few days.
 fn next_release(s: &Settings) -> String {
     let now = youtube::now_secs();
     let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
         .filter_map(youtube::parse_rfc3339).filter(|t| *t <= now + AHEAD).max();
-    youtube::to_rfc3339(auto::next_post(target(s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &s.autopilot.post_hours))
+    youtube::to_rfc3339(auto::next_post(target(s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &posting_hours(s)))
 }
 
 /// Why the autopilot is not making a short for the pinned channel right now (None = it can).
@@ -846,8 +855,8 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
         "paused until tomorrow after 3 failures today (see the log)".into()
     } else if waiting >= target(s) as usize {
         format!("{waiting} shorts waiting to go live: a day's worth")
-    } else if !auto::in_hours(&ap.hours, minute) {
-        "waiting for the making hours".into()
+    } else if !auto::in_hours(&making_hours(s), minute) {
+        format!("waiting for its making hours ({})", making_hours(s))
     } else {
         return None;
     })
@@ -884,8 +893,11 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
                 story::steer(&log);
                 story::next_parts(&s, 1, &log)?
             } else {
-                log(&format!("⚙ Autopilot · {title}: finding {need} shorts from what is popular…"));
-                find_shorts(&s, need, director::MAX_PER_DAY, &log)?
+                log(&format!("⚙ Autopilot · {title}: planning {need} shorts…"));
+                if let Err(e) = brain::learn(&s, title, false, &log) {
+                    log(&format!("  today's review skipped: {e:#}"));
+                }
+                brain::ideas(need, &log, &|t| fresh_topics(t, &log), &|n| find_shorts(&s, n, director::MAX_PER_DAY, false, &log))?
             };
             let _ = app.emit("jobs-changed", ());
             todo.extend(ids.iter().cloned());
@@ -955,8 +967,8 @@ fn autopilot_loop(app: AppHandle) {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
         let ap = Settings::load().autopilot;
-        if remote::client_mode() || !ap.enabled || auto::quiet(&ap) {
-            continue; // outside the making hours it does not even look (held-back uploads still go up on their own loop)
+        if remote::client_mode() || !ap.enabled {
+            continue; // each channel's own making hours are checked in its turn
         }
         each_channel(|c| {
             if let Err(e) = autopilot_turn(&app, &c.title) {
@@ -999,6 +1011,116 @@ async fn autopilot_set(enabled: bool, per_day: u32, hours: String, post_hours: O
         s.autopilot = settings::Autopilot { enabled, per_day: per_day.clamp(1, 20), hours: hours.trim().into(), post_hours, tz_offset_min };
         s.save()?;
         Ok(autopilot_report())
+    })
+    .await
+}
+
+/// What the pinned channel can still make today and what stops it first.
+fn capacity_now(s: &Settings) -> Value {
+    let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
+    let left = (target(s) as u64).saturating_sub(autopilot_waiting(&jobs, &todo) as u64);
+    let cap = cap_state()["cap"].as_u64().unwrap_or(10);
+    let uploads_left = if youtube::now_secs() < blocked_until() { 0 } else { cap.saturating_sub(uploads_last_24h().len() as u64) };
+    let quota = youtube::QUOTA_LIMIT.saturating_sub(youtube::quota()["units"].as_u64().unwrap_or(0)) / youtube::COST_UPLOAD;
+    let writer = s.pick("script").0;
+    let ai = usage::summary(s, false).as_array().into_iter().flatten().find(|p| p["id"] == writer.as_str()).and_then(|p| p["estimate"].as_u64());
+    let minute = auto::local_now(s.autopilot.tz_offset_min).1;
+    brain::capacity(left, uploads_left, quota, ai, brain::minutes_left(&making_hours(s), minute), brain::minutes_each())
+}
+
+/// Today's shorts for the pinned channel, in posting order: what is live or scheduled, what is being made, and the
+/// slots still to fill with the kind each will be.
+fn day_plan(s: &Settings) -> Vec<Value> {
+    let tz = s.autopilot.tz_offset_min;
+    let (day, _) = auto::local_now(tz);
+    let local_day = |t: u64| (t as i64 - tz * 60).div_euclid(86400);
+    let b = brain::load();
+    let arm_of = |id: &str| b["experiments"].as_array().and_then(|a| a.iter().find(|e| e["job"] == id)).map(|e| e["arm"].clone()).unwrap_or(Value::Null);
+    let todo = autopilot_todo();
+    let mut out: Vec<(u64, Value)> = vec![];
+    for j in pipeline::list_jobs() {
+        let id = j["id"].as_str().unwrap_or("");
+        let at = [j["publish_at"].as_str(), j["pending_at"].as_str()].into_iter().flatten().find_map(youtube::parse_rfc3339);
+        let made_today = todo.iter().any(|t| t == id);
+        if at.is_some_and(|t| local_day(t) == day) || made_today {
+            let status = if j["status"] == "generating" { "making" } else if made_today && j["video_id"] == "" { "lined up" } else if j["status"] == "uploaded" { "live" } else if j["pending_upload"] == true { "waiting to upload" } else { "scheduled" };
+            out.push((at.unwrap_or(u64::MAX), json!({"at": at, "title": j["title"], "arm": arm_of(id), "status": status, "id": id})));
+        }
+    }
+    let left = (target(s) as usize).saturating_sub(out.len());
+    let [h, v, t] = brain::allocate(left, &b["mix"]);
+    let mut after = out.iter().filter(|o| o.0 != u64::MAX).map(|o| o.0).max().unwrap_or(0).max(youtube::now_secs() + 1800);
+    for arm in std::iter::repeat_n("hit", h).chain(std::iter::repeat_n("variant", v)).chain(std::iter::repeat_n("test", t)) {
+        let at = auto::next_post(target(s), after, tz, &posting_hours(s));
+        if local_day(at) != day {
+            break;
+        }
+        after = at;
+        out.push((at, json!({"at": at, "title": null, "arm": arm, "status": "planned"})));
+    }
+    out.sort_by_key(|o| o.0);
+    out.into_iter().map(|o| o.1).collect()
+}
+
+/// Everything the Autopilot page shows for one channel: its plan for today, what it can still do, its mix, what it learned
+/// and what it is thinking.
+#[tauri::command]
+async fn brain_status(id: String) -> Res<Value> {
+    blocking(move || {
+        let title = settings::channels().into_iter().find(|c| c.id == id).map(|c| c.title).ok_or_else(|| anyhow::anyhow!("unknown channel"))?;
+        let _pin = settings::pin_channel(&id);
+        let s = Settings::load();
+        let mut b = brain::load();
+        let titles: std::collections::HashMap<String, Value> = pipeline::list_jobs().into_iter().filter_map(|j| Some((j["id"].as_str()?.to_string(), j))).collect();
+        let exps: Vec<Value> = b["experiments"].as_array().into_iter().flatten().rev().take(40).map(|e| {
+            let j = e["job"].as_str().and_then(|k| titles.get(k));
+            let mut e = e.clone();
+            (e["title"], e["status"], e["video_id"]) = (j.map(|j| j["title"].clone()).unwrap_or_default(), j.map(|j| j["status"].clone()).unwrap_or(json!("deleted")), j.map(|j| j["video_id"].clone()).unwrap_or_default());
+            e
+        }).collect();
+        let journal: Vec<Value> = b["journal"].as_array().into_iter().flatten().rev().take(60).cloned().collect();
+        (b["experiments"], b["journal"]) = (json!(exps), json!(journal));
+        let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
+        Ok(json!({"id": id, "title": title, "story": s.story.enabled, "per_day": s.pilot_per_day, "target": target(&s), "default_per_day": s.autopilot.per_day,
+            "hours": s.pilot_hours, "post_hours": s.pilot_post_hours, "default_hours": s.autopilot.hours, "default_post_hours": s.autopilot.post_hours,
+            "making_hours": making_hours(&s), "posting_hours": posting_hours(&s), "on": s.autopilot.enabled, "auto_publish": s.auto_publish,
+            "hold": autopilot_hold(&s, &jobs, &todo), "has_formula": formula::load().is_some(), "brain": b, "capacity": capacity_now(&s), "plan": day_plan(&s)}))
+    })
+    .await
+}
+
+/// One channel's autopilot settings: shorts a day (None = the default, 0 = off), its own hours ("" = the autopilot's), and
+/// the mix of proven shorts, variants and new ideas (`locked` = keep it; otherwise it learns).
+#[tauri::command]
+async fn brain_set(id: String, per_day: Option<u32>, hours: String, post_hours: String, mix: Option<Value>, locked: bool) -> Res<()> {
+    if !hours.trim().is_empty() && auto::parse_hours(&hours).is_none_or(|r| r.is_empty()) {
+        return Err("Making hours must look like 02:00-07:00, 20:00-00:00".into());
+    }
+    if !post_hours.trim().is_empty() && auto::post_window(&post_hours).is_none() {
+        return Err("Posting hours must be one range within the day, like 07:00-22:00".into());
+    }
+    blocking(move || {
+        anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "unknown channel");
+        let _pin = settings::pin_channel(&id);
+        let mut s = Settings::load();
+        (s.pilot_per_day, s.pilot_hours, s.pilot_post_hours) = (per_day.map(|n| n.min(20)), hours.trim().into(), post_hours.trim().into());
+        s.save()?;
+        let mix = mix.map(|m| brain::ARMS.map(|a| m[a].as_f64().unwrap_or(-1.0)));
+        anyhow::ensure!(mix.is_none_or(|m| m.iter().all(|x| (0.0..=100.0).contains(x)) && (m.iter().sum::<f64>() - 100.0).abs() < 0.5), "the mix must add up to 100%");
+        brain::set_mix(mix, locked)
+    })
+    .await
+}
+
+/// Reviews the channel's results and asks the AI what to try next, now instead of tomorrow.
+#[tauri::command]
+async fn brain_think(app: AppHandle, id: String) -> Res<String> {
+    fresh();
+    blocking(move || {
+        not_a_screen()?;
+        let title = settings::channels().into_iter().find(|c| c.id == id).map(|c| c.title).ok_or_else(|| anyhow::anyhow!("unknown channel"))?;
+        let _pin = settings::pin_channel(&id);
+        brain::learn(&Settings::load(), &title, true, &logger(app))
     })
     .await
 }
@@ -1052,7 +1174,7 @@ fn run_auto_day(app: &AppHandle, day: i64) -> anyhow::Result<()> {
         story::next_parts(&s, n, &log)?
     } else {
         // Within the Director's own "makes by itself" setting.
-        find_shorts(&s, n, director::load()["auto_make"].as_u64().unwrap_or(1), &log)?
+        find_shorts(&s, n, director::load()["auto_make"].as_u64().unwrap_or(1), true, &log)?
     };
     let _ = app.emit("jobs-changed", ());
     let slots = auto::slot_minutes(&plan, ids.len());
@@ -3010,7 +3132,7 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
+            brain_status, brain_set, brain_think, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

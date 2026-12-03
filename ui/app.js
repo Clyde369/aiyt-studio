@@ -2566,6 +2566,8 @@ function renderPilot(r) {
   if (document.activeElement !== $('#fpHours')) $('#fpHours').value = p.hours;
   if (document.activeElement !== $('#fpPost')) $('#fpPost').value = p.post_hours || '07:00-22:00';
   $('#autoCard').style.opacity = p.enabled ? 0.55 : '';
+  $('#fpState').textContent = p.enabled ? 'On' : 'Off';
+  renderChans(r);
   if ($('#fpBody').contains(document.activeElement)) return; // never redraw under a box you are typing in
   $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? '🟢 Making hours: making shorts.' : `🌙 Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
     <div class="tablewrap"><table class="an-table"><tr><th>Channel</th><th title="Empty = the number above. 0 = leave this channel out">Shorts a day</th><th class="num" title="Scheduled on YouTube in the next 3 days and not live yet, or made and about to go up">Waiting to go live</th><th>Now</th><th>Last scheduled</th></tr>
@@ -2585,10 +2587,112 @@ $('#fpBody').addEventListener('change', async (e) => {
     toast('Saved for this channel');
   }
 });
+/* ---------- the autopilot's brain, per channel ---------- */
+const ARM = { hit: 'Proven', variant: 'Variant', test: 'New idea' };
+const ARM_HINT = { hit: "made on the channel's winning formula", variant: 'the formula with one thing changed, to see if it does better', test: 'a new idea, to find the next winner' };
+const KIND = { thinking: 'Thinking', learned: 'Learned', plan: 'Plan', you: 'You', made: 'Made' };
+let brainCh = null, brainData = null, pilotChannels = [];
+const hhmmOf = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function renderChans(r) {
+  pilotChannels = arr(r.channels);
+  if (!brainCh || !pilotChannels.some((c) => c.id === brainCh)) brainCh = (pilotChannels.find((c) => c.id === settings.active_channel) || pilotChannels[0] || {}).id || null;
+  $('#apChans').innerHTML = pilotChannels.map((c) => {
+    const off = c.per_day === 0, busy = !c.hold;
+    return `<button class="ap-chan${c.id === brainCh ? ' sel' : ''}" data-brain="${esc(c.id)}" aria-pressed="${c.id === brainCh}">
+      <span class="ap-dot ${off ? 'off' : busy ? 'on' : 'wait'}" aria-hidden="true"></span><span class="ap-chan-name">${esc(c.title || c.id)}</span>
+      <span class="ap-chan-sub">${off ? 'off' : `${num(c.waiting)}/${num(c.target)} ready`}</span></button>`;
+  }).join('');
+}
+$('#apChans').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-brain]');
+  if (!b) return;
+  brainCh = b.dataset.brain;
+  $$('#apChans .ap-chan').forEach((x) => { x.classList.toggle('sel', x === b); x.setAttribute('aria-pressed', x === b); });
+  loadBrain();
+});
+async function loadBrain() {
+  if (!brainCh) return;
+  const id = brainCh;
+  const r = await call('brain_status', { id }, { quiet: true }).catch((e) => ({ error: String(e) }));
+  if (id !== brainCh) return;
+  if (r.error) return ($('#brainPanel').innerHTML = `<p class="note err">${esc(r.error)}</p>`);
+  brainData = r;
+  renderBrain();
+}
+function renderBrain() {
+  const r = brainData, b = r.brain || {}, cap = r.capacity || {}, mix = b.mix || {}, arms = b.arms || {};
+  if ($('#brainPanel').contains(document.activeElement) && document.activeElement.matches('input, select')) return; // never redraw under a box you are typing in
+  const status = !r.on ? 'Autopilot is off for every channel' : r.per_day === 0 ? 'Off for this channel' : r.hold ? cap0(r.hold) : 'Working now';
+  const slots = arr(r.plan);
+  const pct = (a) => Math.round(+mix[a] || 0);
+  const score = (a) => (arms[a] && arms[a].score != null ? `${arms[a].score.toFixed(2)}× normal · ${arms[a].n} results` : `${(arms[a] && arms[a].n) || 0} results so far`);
+  const exps = arr(b.experiments);
+  $('#brainPanel').innerHTML = `
+    <div class="ap-top">
+      <div><h2>${esc(r.title)}</h2><p class="ap-status">${esc(status)}${r.story ? ' · story channel: makes the next part' : ''}</p></div>
+      <div class="ap-cap" title="${esc(arr(cap.parts).map((p) => `${p.what}: ${p.n}`).join(' · '))}">
+        <span class="ap-big">${num(cap.can || 0)}</span><span>more it can make today<br><span class="muted small">limited by ${esc(cap.limited_by || '–')}${cap.minutes_each ? ` · about ${cap.minutes_each} min each` : ''}</span></span>
+      </div>
+    </div>
+    <div class="ap-cols">
+      <section aria-labelledby="apToday"><h3 id="apToday">Today</h3>
+        ${slots.length ? `<ol class="ap-plan">${slots.map((s) => `<li class="ap-slot st-${esc(s.status.split(' ').join('-'))}">
+          <time>${s.at ? hhmmOf(s.at) : '—'}</time><span class="ap-arm ${esc(s.arm || 'none')}" title="${esc(ARM_HINT[s.arm] || '')}">${esc(ARM[s.arm] || 'Manual')}</span>
+          <span class="ap-slot-title">${s.title ? esc(s.title) : '<span class="muted">to be planned</span>'}</span><span class="ap-slot-status">${esc(s.status)}</span></li>`).join('')}</ol>`
+          : `<p class="muted small">Nothing planned for today${r.per_day === 0 ? ': this channel is off' : ''}.</p>`}
+        <h3>Mix</h3>
+        <div class="ap-mix">${['hit', 'variant', 'test'].map((a) => `<div class="ap-mix-row"><span class="ap-arm ${a}">${ARM[a]}</span><span class="ap-bar"><i style="width:${pct(a)}%"></i></span><b>${pct(a)}%</b><span class="muted small">${esc(score(a))}</span></div>`).join('')}</div>
+        <p class="muted small">${b.locked ? 'You fixed this mix.' : 'It moves the mix 5 points at a time towards what does better, once each kind has 3 results.'}</p>
+        <h3>What it is testing</h3>
+        <ul class="ap-learn">
+          <li><b>Next change:</b> ${b.next_test && b.next_test.variable ? `${esc(b.next_test.variable)}<span class="muted small"> · ${esc(b.next_test.hypothesis || '')}</span>` : '<span class="muted">none yet; it picks one when it reviews results</span>'}</li>
+          <li><b>Kept:</b> ${arr(b.adopted).length ? arr(b.adopted).map(esc).join(', ') : '<span class="muted">nothing yet</span>'}</li>
+          <li><b>Dropped:</b> ${arr(b.dropped).length ? arr(b.dropped).map(esc).join(', ') : '<span class="muted">nothing yet</span>'}</li>
+          ${r.has_formula ? '' : '<li class="warn">No winning formula yet: every short is a new idea. Analytics → Winning formula builds one once 3 shorts are public.</li>'}
+        </ul>
+      </section>
+      <section aria-labelledby="apThink" class="ap-think"><div class="row between"><h3 id="apThink">What it is thinking</h3><button class="small" id="brainThink">Review results now</button></div>
+        <ol class="ap-journal">${arr(b.journal).length ? arr(b.journal).map((n) => `<li class="${esc(n.kind)}"><span class="ap-kind">${esc(KIND[n.kind] || n.kind)}</span><p>${esc(n.text)}</p><time>${ago(n.t)}</time></li>`).join('')
+          : '<li class="muted small">Nothing yet. It writes here when it plans a day, reviews results or changes course.</li>'}</ol>
+      </section>
+    </div>
+    <section aria-labelledby="apExp"><h3 id="apExp">Recent shorts and how they did <span class="hint">views 24 hours after going live, against this channel's normal</span></h3>
+      ${exps.length ? `<div class="tablewrap"><table class="ap-table"><thead><tr><th>Made</th><th>Kind</th><th>Short</th><th>Change tested</th><th class="num">24h views</th><th class="num">vs normal</th></tr></thead><tbody>
+        ${exps.map((e) => `<tr><td>${ago(e.at)}</td><td><span class="ap-arm ${esc(e.arm)}">${esc(ARM[e.arm] || e.arm)}</span></td><td>${esc(e.title || e.idea)}<span class="muted small"> · ${esc(e.status)}</span></td>
+          <td>${esc(e.variable || '–')}</td><td class="num">${e.views_24h != null ? num(e.views_24h) : '–'}</td><td class="num ${e.score >= 1.2 ? 'good' : e.score != null && e.score < 0.8 ? 'bad' : ''}">${e.score != null ? `${e.score.toFixed(2)}×` : 'waiting'}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted small">No autopilot shorts yet for this channel.</p>'}
+    </section>
+    <details class="ap-more"><summary>This channel's settings</summary>
+      <div class="grid3">
+        <div><label class="lbl" for="bPer">Shorts a day <span class="hint">empty = ${num(r.default_per_day)}, 0 = off</span></label><input id="bPer" type="number" min="0" max="20" value="${r.per_day == null ? '' : r.per_day}" placeholder="${num(r.default_per_day)}" /></div>
+        <div><label class="lbl" for="bHours">Making hours <span class="hint">empty = ${esc(r.default_hours)}</span></label><input id="bHours" value="${esc(r.hours || '')}" placeholder="${esc(r.default_hours)}" /></div>
+        <div><label class="lbl" for="bPost">Posting hours <span class="hint">empty = ${esc(r.default_post_hours)}</span></label><input id="bPost" value="${esc(r.post_hours || '')}" placeholder="${esc(r.default_post_hours)}" /></div>
+      </div>
+      <div class="grid3">${['hit', 'variant', 'test'].map((a) => `<div><label class="lbl" for="bMix-${a}">${ARM[a]} % <span class="hint">${esc(ARM_HINT[a])}</span></label><input id="bMix-${a}" type="number" min="0" max="100" value="${pct(a)}" /></div>`).join('')}</div>
+      <label class="row" style="margin-top:10px"><input type="checkbox" id="bLocked" ${b.locked ? 'checked' : ''} /> <span>Keep my mix (don't learn it from results)</span></label>
+      ${r.auto_publish ? '' : '<p class="note warn">Auto-publish is off for this channel: the autopilot makes shorts and leaves them in the Library for you. Turn it on in Director.</p>'}
+      <div class="row end"><button class="primary" id="brainSave">Save for this channel</button></div>
+    </details>`;
+}
+const cap0 = (s) => String(s || '').replace(/^./, (c) => c.toUpperCase());
+$('#brainPanel').addEventListener('click', async (e) => {
+  if (e.target.id === 'brainThink') return task('Reviewing results and planning what to try next…', async () => {
+    await call('brain_think', { id: brainCh });
+    await loadBrain();
+  });
+  if (e.target.id !== 'brainSave') return;
+  const v = (k) => $(k).value.trim(), mix = { hit: +v('#bMix-hit') || 0, variant: +v('#bMix-variant') || 0, test: +v('#bMix-test') || 0 };
+  if (Math.round(mix.hit + mix.variant + mix.test) !== 100) return toast('The mix must add up to 100%', true);
+  await call('brain_set', { id: brainCh, perDay: v('#bPer') === '' ? null : Math.max(0, Math.min(20, Math.round(+v('#bPer')) || 0)), hours: v('#bHours'), postHours: v('#bPost'), mix, locked: $('#bLocked').checked })
+    .then(() => toast('Saved for this channel')).catch(() => {});
+  document.activeElement.blur();
+  loadPilot();
+});
 async function loadPilot() {
   const r = await call('autopilot_status', {}, { quiet: true }).catch(() => null);
   if (!r) return;
   renderPilot(r);
+  loadBrain();
   // Clocks changed (daylight saving, or this PC moved zone): keep the work hours on local time.
   if (r.settings.enabled && !REMOTE && r.settings.tz_offset_min !== new Date().getTimezoneOffset()) savePilot();
 }

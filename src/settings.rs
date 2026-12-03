@@ -93,6 +93,9 @@ pub struct Settings {
     pub autopilot: Autopilot,
     /// This channel's autopilot shorts a day (None = the autopilot's default, 0 = this channel is left out).
     pub pilot_per_day: Option<u32>,
+    /// This channel's own making and posting hours ("" = the autopilot's).
+    pub pilot_hours: String,
+    pub pilot_post_hours: String,
 }
 
 /// Full autopilot: every channel keeps a day's worth of shorts (`per_day`) waiting to go live, posted between
@@ -188,6 +191,8 @@ impl Default for Settings {
             story: StoryPrefs::default(),
             autopilot: Autopilot::default(),
             pilot_per_day: None,
+            pilot_hours: String::new(),
+            pilot_post_hours: String::new(),
         }
     }
 }
@@ -222,6 +227,8 @@ pub struct ChannelProfile {
     pub kokoro_voice: String,
     pub piper_voice: String,
     pub pilot_per_day: Option<u32>,
+    pub pilot_hours: String,
+    pub pilot_post_hours: String,
 }
 
 impl Default for ChannelProfile {
@@ -239,6 +246,8 @@ impl From<&Settings> for ChannelProfile {
             auto_publish: s.auto_publish,
             voice: s.voice.clone(), kokoro_voice: s.kokoro_voice.clone(), piper_voice: s.piper_voice.clone(),
             pilot_per_day: s.pilot_per_day,
+            pilot_hours: s.pilot_hours.clone(),
+            pilot_post_hours: s.pilot_post_hours.clone(),
         }
     }
 }
@@ -318,6 +327,7 @@ impl Settings {
         self.auto_publish = p.auto_publish;
         (self.voice, self.kokoro_voice, self.piper_voice) = (p.voice, p.kokoro_voice, p.piper_voice);
         self.pilot_per_day = p.pilot_per_day;
+        (self.pilot_hours, self.pilot_post_hours) = (p.pilot_hours, p.pilot_post_hours);
     }
 }
 

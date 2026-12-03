@@ -36,7 +36,7 @@ pub const ALLOWED: &[&str] = &[
     "formula_get", "formula_analyse", "formula_make", "formula_auto", "forecast", "live_stats", "queue_state", "queue_remove", "channels_overview",
     "director_status", "director_brief", "director_discover", "director_add", "director_competitor", "director_ask", "director_set",
     "set_auto_publish", "director_make", "autopilot_status", "autopilot_set", "autopilot_channel",
-    "voice_overview", "voice_suggest", "voice_apply", "factory_status", "factory_limits", "factory_balance", "flow_approve", "stop_job", "reupload", "write_package", "news_list", "news_check", "news_seen", "news_dismiss", "news_make", "mission_get", "mission_set", "upload_timers", "flow_plan", "flow_add", "flow_list", "flow_chunk", "flow_make",
+    "brain_status", "brain_set", "brain_think", "voice_overview", "voice_suggest", "voice_apply", "factory_status", "factory_limits", "factory_balance", "flow_approve", "stop_job", "reupload", "write_package", "news_list", "news_check", "news_seen", "news_dismiss", "news_make", "mission_get", "mission_set", "upload_timers", "flow_plan", "flow_add", "flow_list", "flow_chunk", "flow_make",
 ];
 /// Only this app's own screens may call (never a web page in a browser): Windows and macOS app origins.
 const ORIGINS: [&str; 3] = ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];

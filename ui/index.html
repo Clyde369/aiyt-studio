@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AIYT Studio</title>
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="autopilot.css" />
 </head>
 <body>
   <aside class="sidebar">
@@ -133,18 +134,25 @@
     </section>
     <!-- AUTOPILOT -->
     <section class="page" id="page-autopilot">
-      <header><h1>Autopilot</h1><p>Run it daily on a schedule, or make one batch now.</p></header>
-      <div class="card" id="fpCard">
-        <div class="row between"><h3 style="margin:0">🚀 Full autopilot <span class="hint">every channel, from finding ideas to scheduling on YouTube</span></h3>
-          <label class="switch"><input type="checkbox" id="fpOn" aria-label="Full autopilot" /><span></span></label></div>
-        <p class="note" style="margin:6px 0 0">During the <b>making hours</b> it makes a day's worth of shorts for every channel and uploads each one to YouTube with its own release time. YouTube then releases them one by one through the <b>posting hours</b>, so outside the making hours your PC does almost nothing: no making, no AI research (only uploads that YouTube held back, check-ins and comments). Ideas come from what is most popular: competitors' breakouts (Growth Director), your own shorts that are taking off, and YouTube's trending videos in each niche. Story channels continue a story that is catching on and start a new one when it is not. Fact shorts pass the pre-flight check before they go up (story parts are checked by ear, but have no pre-flight yet). Runs while this app is open on the PC, and replaces Daily automation, Stories auto make & publish and the Director's own picks while it is on.</p>
+      <header class="ap-head">
+        <div><h1>Autopilot</h1><p>Runs each channel on its own: plans the day, makes and schedules shorts, and learns from how they do.</p></div>
+        <label class="ap-master"><span id="fpState">Off</span><label class="switch"><input type="checkbox" id="fpOn" aria-label="Autopilot on for all channels" /><span></span></label></label>
+      </header>
+      <div class="ap-chans" id="apChans" role="group" aria-label="Channel"></div>
+      <div id="brainPanel" class="ap-panel" aria-live="polite"></div>
+      <details class="ap-more" id="fpCard">
+        <summary>Defaults for every channel</summary>
+        <p class="note">A channel without its own settings uses these. Outside a channel's making hours the computer stays quiet; YouTube keeps releasing what is already scheduled.</p>
         <div class="grid3">
           <div><label class="lbl" for="fpPer">Shorts a day per channel <span class="hint">change one channel below</span></label><input id="fpPer" type="number" min="1" max="20" /></div>
           <div><label class="lbl" for="fpHours">Making hours <span class="hint">PC busy</span></label><input id="fpHours" placeholder="02:00-07:00, 20:00-00:00" /></div>
           <div><label class="lbl" for="fpPost">Posting hours <span class="hint">YouTube releases them</span></label><input id="fpPost" placeholder="07:00-22:00" /></div>
         </div>
-        <div id="fpBody" class="muted small" style="margin-top:10px"></div>
-      </div>
+        
+        <div id="fpBody" class="muted small"></div>
+      </details>
+      <details class="ap-more">
+        <summary>Other ways to automate</summary>
       <div class="card" id="autoCard">
         <div class="row between"><h3 style="margin:0">Daily automation</h3><label class="row"><input type="checkbox" id="auOn" /> <b>On</b></label></div>
         <p class="note" style="margin:6px 0 0">Every day the AI picks shorts for your channel (a short that is blowing up first, then what is trending in general and in your niche), makes them, and publishes each at its time. If making them runs past a time, that short is published as soon as it is ready. Runs while this app is open.</p>
@@ -178,6 +186,7 @@
         <p class="note">Uses your Create settings (writer, voice, visuals, length). Scheduled shorts are uploaded as private and YouTube publishes each at its time, so your PC can be off after the uploads finish.</p>
         <div class="row end"><button class="primary" id="btnAutopilot">Start autopilot</button></div>
       </div>
+      </details>
     </section>
 
     <!-- TRENDS -->
