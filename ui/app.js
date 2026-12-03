@@ -355,8 +355,9 @@ function checkWhere() {
       where = await tauriInvoke('remote_probe', { host: REMOTE.host, token: sessionToken() }).catch((e) => ({ state: 'error', reason: String(e) }));
       if (where.state === 'expired') endSession();
     }
-    // Only a screen signed in to its PC stands in for it: one that never paired (or whose session ended) asks to sign in.
-    const here = !!REMOTE && !!sessionToken() && UNREACHABLE.has(where.state);
+    // Only a screen paired with its PC stands in for it (aiyt-remote is written by a sign-in and removed by Disconnect),
+    // even after its session ended. A PC that answers but wants a sign-in gets one; nothing expired is ever sent to it.
+    const here = !!REMOTE && UNREACHABLE.has(where.state);
     // Rust lets this computer work only while the window says so; work already running here finishes here.
     if (here && !fallback) fallback = !!(await tauriInvoke('remote_fallback', { on: true }).catch(() => false));
     if (!here && (fallback || !was)) {
@@ -378,10 +379,10 @@ function renderWhere() {
   const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
     : fallback ? 'PC is off · making on this Mac (cloud text, Kokoro, Whisper, stock/ChatGPT pictures)'
     : w.state === 'mac' ? 'Running on this Mac'
-    : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}${UNREACHABLE.has(w.state) && REMOTE && !sessionToken() ? '. Not signed in, so this Mac does not stand in for it' : ''}` : 'Checking where it runs…';
+    : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
-    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; automation waits for the PC, and work goes back to the PC as soon as it answers`
+    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; automation waits for the PC, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
     : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
   $('#whereText').textContent = text;
 }
