@@ -1511,6 +1511,102 @@ function renderMonetization() {
 
 /* ---------- Kokoro voices + voice preview ---------- */
 const VOICE_KIND = { af: 'US female', am: 'US male', bf: 'UK female', bm: 'UK male' };
+
+/* ---------- which voice each channel speaks with, and the suggested one ---------- */
+let voices = [];
+const cap = (s) => String(s || '').replace(/^./, (c) => c.toUpperCase());
+function voiceLabel(engine, id) {
+  if (engine === 'kokoro') return `Kokoro · ${cap(String(id).split('_')[1])} (${VOICE_KIND[String(id).slice(0, 2)] || 'voice'})`;
+  if (engine === 'piper') { const [lang, name] = String(id).split('-'); return `Piper · ${cap(String(name || '').replace('_', ' '))} (${lang === 'en_GB' ? 'UK' : 'US'})`; }
+  if (engine === 'gemini') return `Gemini voice · ${id || 'Puck'}`;
+  if (engine === 'local') return 'Computer voice (basic)';
+  return engine || 'not set';
+}
+/** The channel's voice as it is now (the selected channel's straight from its settings, so a change shows at once). */
+function voiceOf(c) {
+  if (!c) return { engine: '', voice: '' };
+  if (!c.selected) return c;
+  const engine = settings.voice || c.engine;
+  return { ...c, engine, voice: engine === 'kokoro' ? settings.kokoro_voice : engine === 'piper' ? settings.piper_voice : engine === 'gemini' ? settings.gemini_voice : '' };
+}
+function voicePanel(c, big) {
+  if (!c) return '';
+  const v = voiceOf(c), t = c.tip, same = t && t.engine === v.engine && t.voice === v.voice;
+  const play = (engine, id) => `<button class="ghost small" data-vplay="${esc(engine)}" data-vid="${esc(id)}" title="Listen">▶</button>`;
+  return `<div class="voice-now">🎙 <span>${big ? 'This channel speaks with' : `Voice for <b>${esc(c.title)}</b>:`}</span> <b class="voice-name">${esc(voiceLabel(v.engine, v.voice))}</b>${v.engine === 'kokoro' || v.engine === 'piper' ? play(v.engine, v.voice) : ''}
+    ${c.story ? `<span class="muted small">· story narrator ${esc(voiceLabel('kokoro', c.narrator))}</span>` : ''}</div>
+    ${!t ? '<div class="voice-tip muted small">The AI is choosing a voice for this channel…</div>'
+      : same ? `<div class="voice-tip ok small">✓ ${t.by === 'ai' ? 'The AI' : 'The app'} recommends this voice: ${esc(t.why)}</div>`
+      : `<div class="voice-tip small">${t.by === 'ai' ? '✨ The AI recommends' : '💡 Suggested'} <b>${esc(voiceLabel(t.engine, t.voice))}</b>${play(t.engine, t.voice)} ${esc(t.why)} <button class="small primary" data-vuse="${esc(c.id)}">Use it</button></div>`}`;
+}
+function renderVoices() {
+  const sel = voices.find((c) => c.selected);
+  $$('[data-voice-slot]').forEach((el) => {
+    const html = voicePanel(sel, el.classList.contains('big'));
+    if (el.dataset.html !== html) el.innerHTML = el.dataset.html = html;
+  });
+  $('#voiceTable').innerHTML = voices.map((c) => {
+    const v = voiceOf(c), t = c.tip, same = t && t.engine === v.engine && t.voice === v.voice;
+    return `<div class="voice-row"><b class="ellip">${esc(c.title)}</b><span>${esc(voiceLabel(v.engine, v.voice))}</span>
+      <span class="small ${same ? 'ok' : 'muted'}">${!t ? 'choosing…' : same ? '✓ recommended' : `${t.by === 'ai' ? 'AI' : 'suggested'}: ${esc(voiceLabel(t.engine, t.voice))}`}</span>
+      <span>${t && !same ? `<button class="small" data-vuse="${esc(c.id)}">Use it</button>` : ''}<button class="ghost small" data-vask="${esc(c.id)}" title="Ask the AI again">↻</button></span></div>`;
+  }).join('') + (voices.some((c) => c.tip && !(c.tip.engine === voiceOf(c).engine && c.tip.voice === voiceOf(c).voice)) ? '<div class="row end"><button id="vUseAll">Use every recommended voice</button></div>' : '');
+  $$('[data-voice-table-copy]').forEach((el) => (el.innerHTML = $('#voiceTable').innerHTML));
+  $$('[data-voice-news]').forEach((el) => {
+    const c = voices.find((x) => x.id === el.dataset.voiceNews);
+    el.textContent = c ? `🎙 ${voiceLabel(voiceOf(c).engine, voiceOf(c).voice)}` : '';
+  });
+}
+async function loadVoices() {
+  const r = await call('voice_overview', {}, { quiet: true }).catch(() => null);
+  if (!r) return;
+  voices = arr(r);
+  renderVoices();
+}
+async function useVoice(id) {
+  const c = voices.find((x) => x.id === id);
+  if (!c || !c.tip) return;
+  await call('voice_apply', { id, engine: c.tip.engine, voice: c.tip.voice });
+  if (c.selected) {
+    settings.voice = c.tip.engine;
+    if (c.tip.engine === 'kokoro') settings.kokoro_voice = c.tip.voice; else settings.piper_voice = c.tip.voice;
+    ['voice', 'kokoro_voice', 'piper_voice'].forEach(syncSetting);
+  }
+  toast(`${c.title} now speaks with ${voiceLabel(c.tip.engine, c.tip.voice)}`);
+  await loadVoices();
+}
+document.addEventListener('click', async (e) => {
+  const play = e.target.closest('[data-vplay]'), use = e.target.closest('[data-vuse]'), ask = e.target.closest('[data-vask]');
+  if (play) return task('Making a voice preview…', async () => {
+    const path = await call('preview_voice', { voice: play.dataset.vplay, id: play.dataset.vid });
+    if (previewAudio) previewAudio.pause();
+    previewAudio = new Audio(fresh(convertFileSrc(path)));
+    await previewAudio.play();
+  });
+  if (use) return useVoice(use.dataset.vuse).catch((err) => toast(String(err), true));
+  if (ask) return task('Asking the AI which voice fits…', async () => {
+    await call('voice_suggest', { id: ask.dataset.vask });
+    await loadVoices();
+  });
+  if (e.target.id === 'vUseAll') {
+    for (const c of voices) if (c.tip && !(c.tip.engine === voiceOf(c).engine && c.tip.voice === voiceOf(c).voice)) await useVoice(c.id).catch((err) => toast(String(err), true));
+  }
+});
+// A panel above every button that makes shorts, so you always see (and can change) the voice before you start.
+for (const sel of ['#btnGenerate', '#drMake', '#btnFlow', '#btnAutoNow', '#btnAutopilot', '#btnMakeClips', '#btnFormula', '#qGo', '#stIdea']) {
+  const el = $(sel);
+  if (!el) continue;
+  const slot = document.createElement('div');
+  slot.className = 'voice-slot';
+  slot.dataset.voiceSlot = '';
+  (el.closest('.row') || el).before(slot);
+}
+{
+  const fp = $('#fpOn') && $('#fpOn').closest('.card');
+  if (fp) fp.insertAdjacentHTML('beforeend', '<details class="voice-all"><summary class="small">🎙 Voices the autopilot uses, per channel</summary><div data-voice-table-copy></div></details>');
+}
+listen('voice-tips', loadVoices);
+$$('[data-setting="voice"], [data-setting="kokoro_voice"], [data-setting="piper_voice"]').forEach((el) => el.addEventListener('change', () => setTimeout(renderVoices, 50)));
 async function loadKokoroVoices() {
   const list = arr(await call('kokoro_voices', {}, { quiet: true }).catch(() => []));
   const label = (v) => `${v.split('_')[1].replace(/^./, (c) => c.toUpperCase())} · ${VOICE_KIND[v.slice(0, 2)] || ''}${v === 'bf_emma' ? ' (default)' : ''}`;
@@ -1983,6 +2079,7 @@ function renderNews() {
     return `<div class="card news-ev${e.seen ? '' : ' new'}" data-news="${esc(e.id)}"><div class="news-icon" aria-hidden="true">${NEWS_ICON[e.kind] || '📣'}</div><div class="grow">
       <div class="row between"><b>${esc(e.title)}</b><span class="small muted">${esc(title(e.channel) || e.channel_title)} · ${ago(e.t)}</span></div>
       <div class="small">${esc(e.text)}</div>
+      <div class="small muted" data-voice-news="${esc(e.channel)}"></div>
       ${e.video && p && e.status === 'new' ? `<div class="small news-plan"><b>Next:</b> ${esc(p.topic)}${p.formula ? ` <span class="muted">· formula: ${esc(p.formula)}</span>` : ''}</div>` : ''}
       <div class="row wrap" style="margin-top:8px">${!e.video ? '' : e.status === 'made' ? '<span class="badge good">video made</span>' : making ? '<span class="badge generating">being made…</span>'
         : `<span class="small">Make a video from this formula?</span>${story ? '' : '<button class="small primary" data-nmake="app">In the app</button>'}<button class="small${story ? ' primary' : ''}" data-nmake="flow">With Google Flow</button>`}
@@ -1990,6 +2087,7 @@ function renderNews() {
         ${making ? '' : '<button class="ghost small" data-ndrop title="Remove from the list">Dismiss</button>'}</div></div></div>`;
   }).join('') : '<div class="card muted">Nothing unusual yet. When a video gets far more views, likes or comments than its channel normally does, it shows up here and you get a notification.</div>';
   if (html !== newsHtml) $('#newsEvents').innerHTML = newsHtml = html;
+  renderVoices();
   const did = arr(news.activity);
   $('#newsActivity').innerHTML = did.length ? did.map((a) => {
     const [word, cls] = DID[a.kind] || [a.kind, ''];
@@ -2976,6 +3074,7 @@ async function renderCap() {
   renderWhere();
   checkWhere();
   settings = await call('get_settings');
+  loadVoices();
   bindSettings();
   $('#apStart').value = $('#libStart').value = defaultStart();
   renderSlots();

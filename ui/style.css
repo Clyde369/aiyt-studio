@@ -321,6 +321,16 @@ mark.u-tip { text-decoration: underline dotted var(--muted) 2px; text-underline-
 .chat .a { align-self: flex-start; background: var(--panel2); padding: 10px 14px; border-radius: 12px 12px 12px 2px; max-width: 90%; white-space: pre-wrap; }
 .card-issues { margin-top: 6px; } .card-issues summary { list-style: none; }
 /* remote screen */
+.voice-slot { margin: 10px 0; padding: 10px 12px; border-radius: 10px; background: #7c3aed14; box-shadow: inset 0 0 0 1px #7c3aed44; font-size: 13px; }
+.voice-slot:empty { display: none; }
+.voice-slot.big { font-size: 14px; margin: 0 0 12px; }
+.voice-slot .voice-now { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.voice-slot .voice-name { color: var(--text); }
+.voice-slot .voice-tip { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.voice-tip.ok, .voice-row .ok { color: #86efac; }
+.voice-all { margin: 0 0 12px; } .voice-all summary { cursor: pointer; margin-bottom: 6px; }
+.voice-row { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(120px, 1.3fr) minmax(110px, 1.3fr) auto; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); font-size: 12.5px; }
+.voice-row .ellip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .where { display: flex; gap: 8px; align-items: flex-start; margin: 0 0 12px; padding: 8px 10px; border-radius: 10px; font-size: 12px; font-weight: 600; background: var(--panel2); color: var(--muted); line-height: 1.35; }
 .where .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; margin-top: 4px; }
 .where.on { background: #22c55e1f; color: #86efac; box-shadow: inset 0 0 0 1px #22c55e55; } .where.on .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }

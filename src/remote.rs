@@ -22,7 +22,7 @@ pub const PORT: u16 = 47820;
 const SECRETS: [&str; 5] = ["gemini_key", "pexels_key", "pixabay_key", "google_client_secret", "twitch_client_secret"];
 const MASK: &str = "••••••••";
 /// Events the screens listen to.
-const EVENTS: [&str; 12] = ["news", "log", "queue", "queue-state", "jobs-changed", "usage-changed", "smart-pick", "story-changed", "director-changed", "auto-changed", "channel-changed", "remote-ping"];
+const EVENTS: [&str; 13] = ["voice-tips", "news", "log", "queue", "queue-state", "jobs-changed", "usage-changed", "smart-pick", "story-changed", "director-changed", "auto-changed", "channel-changed", "remote-ping"];
 /// The app's own commands another computer may run (everything on its screens). Anything else, including Tauri's
 /// built-in plugin commands and the remote-control settings themselves, is refused.
 pub const ALLOWED: &[&str] = &[
@@ -36,7 +36,7 @@ pub const ALLOWED: &[&str] = &[
     "formula_get", "formula_analyse", "formula_make", "formula_auto", "forecast", "live_stats", "queue_state", "queue_remove", "channels_overview",
     "director_status", "director_brief", "director_discover", "director_add", "director_competitor", "director_ask", "director_set",
     "set_auto_publish", "director_make", "autopilot_status", "autopilot_set", "autopilot_channel",
-    "factory_status", "factory_limits", "factory_balance", "flow_approve", "stop_job", "reupload", "write_package", "news_list", "news_check", "news_seen", "news_dismiss", "news_make", "mission_get", "mission_set", "upload_timers", "flow_plan", "flow_add", "flow_list", "flow_chunk", "flow_make",
+    "voice_overview", "voice_suggest", "voice_apply", "factory_status", "factory_limits", "factory_balance", "flow_approve", "stop_job", "reupload", "write_package", "news_list", "news_check", "news_seen", "news_dismiss", "news_make", "mission_get", "mission_set", "upload_timers", "flow_plan", "flow_add", "flow_list", "flow_chunk", "flow_make",
 ];
 /// Only this app's own screens may call (never a web page in a browser): Windows and macOS app origins.
 const ORIGINS: [&str; 3] = ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"];

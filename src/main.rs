@@ -21,6 +21,7 @@ mod tools;
 mod trends;
 mod twitch;
 mod usage;
+mod voice;
 mod watch;
 mod youtube;
 
@@ -545,12 +546,17 @@ fn keep_old_voices() {
 
 /// Makes a short sample with the current voice settings so you can hear it before generating.
 #[tauri::command]
-async fn preview_voice(app: AppHandle, voice: Option<String>, text: Option<String>) -> Res<String> {
+async fn preview_voice(app: AppHandle, voice: Option<String>, text: Option<String>, id: Option<String>) -> Res<String> {
     fresh();
     blocking(move || {
         let mut s = Settings::load();
         if let Some(v) = voice.filter(|v| !v.is_empty()) {
             s.voice = v; // preview a specific engine from Settings
+        }
+        match (s.voice.as_str(), id.filter(|i| !i.is_empty())) {
+            ("kokoro", Some(i)) if tools::KOKORO_VOICES.contains(&i.as_str()) => s.kokoro_voice = i,
+            ("piper", Some(i)) if tools::PIPER_VOICES.contains(&i.as_str()) => s.piper_voice = i,
+            _ => {}
         }
         let log = logger(app);
         if s.voice == "kokoro" {
@@ -570,6 +576,65 @@ async fn preview_voice(app: AppHandle, voice: Option<String>, text: Option<Strin
 #[tauri::command]
 fn kokoro_voices() -> Vec<&'static str> {
     tools::KOKORO_VOICES.to_vec()
+}
+
+/// Every channel's voice and the voice suggested for it. Channels without the AI's pick yet get one asked for, once,
+/// in the background ("voice-tips" when it is there).
+#[tauri::command]
+async fn voice_overview(app: AppHandle) -> Res<Vec<Value>> {
+    blocking(move || {
+        let (mut out, mut missing) = (vec![], vec![]);
+        each_channel(|c| {
+            let s = Settings::load();
+            let (engine, id) = voice::current(&s);
+            out.push(json!({"id": c.id, "title": c.title, "engine": engine, "voice": id, "story": s.story.enabled, "narrator": s.story.narrator_voice,
+                "selected": c.id == settings::selected_channel(), "tip": voice::tip(&c.title)}));
+            if !voice::has_ai_tip() && !c.id.is_empty() {
+                missing.push((c.id.clone(), c.title.clone()));
+            }
+        });
+        static ASKING: AtomicBool = AtomicBool::new(false);
+        if !missing.is_empty() && !remote::client_mode() && !ASKING.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                for (id, title) in missing {
+                    let _pin = settings::pin_channel(&id);
+                    if let Err(e) = voice::ask(&Settings::load(), &title) {
+                        logger(app.clone())(&format!("  voice suggestion for {title} not made: {e:#}"));
+                    }
+                }
+                ASKING.store(false, Ordering::SeqCst);
+                let _ = app.emit("voice-tips", ());
+            });
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// Asks the AI again which voice fits this channel.
+#[tauri::command]
+async fn voice_suggest(id: String) -> Res<Value> {
+    fresh();
+    blocking(move || {
+        not_a_screen()?;
+        let title = settings::channels().into_iter().find(|c| c.id == id).map(|c| c.title).ok_or_else(|| anyhow::anyhow!("unknown channel"))?;
+        let _pin = settings::pin_channel(&id);
+        voice::ask(&Settings::load(), &title)
+    })
+    .await
+}
+
+/// This channel speaks with this voice from now on, wherever its shorts are made.
+#[tauri::command]
+async fn voice_apply(app: AppHandle, id: String, engine: String, voice: String) -> Res<()> {
+    blocking(move || {
+        anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "unknown channel");
+        let _pin = settings::pin_channel(&id);
+        voice::apply(&engine, &voice)?;
+        let _ = app.emit("voice-tips", ());
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2945,7 +3010,7 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
+            voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")
