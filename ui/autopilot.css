@@ -53,3 +53,4 @@
 .ap-more > summary:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
 .ap-more[open] > summary { margin-bottom: 12px; }
 #page-autopilot > .ap-more { margin-top: 18px; }
+.ap-table th, .ap-table td:first-child { white-space: nowrap; }
