@@ -4,7 +4,7 @@
 .ap-chans { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0 18px; }
 .ap-chan { all: unset; display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: center; padding: 8px 12px; min-height: 24px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; }
 .ap-chan:hover { border-color: var(--muted); }
-.ap-chan:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.ap-chan:focus-visible { outline: 2px solid var(--focus, var(--accent2)); outline-offset: 2px; }
 .ap-chan.sel { border-color: var(--text); background: var(--panel2); }
 .ap-chan-name { font-weight: 600; font-size: 13px; }
 .ap-chan-sub { grid-column: 2; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -50,7 +50,7 @@
 .ap-table .good { color: var(--ok); } .ap-table .bad { color: var(--err); }
 .ap-more { border-top: 1px solid var(--border); padding-top: 12px; }
 .ap-more > summary { cursor: pointer; font-weight: 600; }
-.ap-more > summary:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+.ap-more > summary:focus-visible { outline: 2px solid var(--focus, var(--accent2)); outline-offset: 2px; }
 .ap-more[open] > summary { margin-bottom: 12px; }
 #page-autopilot > .ap-more { margin-top: 18px; }
 .ap-table th, .ap-table td:first-child { white-space: nowrap; }

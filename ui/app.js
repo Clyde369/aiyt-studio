@@ -1603,7 +1603,7 @@ for (const sel of ['#btnGenerate', '#drMake', '#btnFlow', '#btnAutoNow', '#btnAu
 }
 {
   const fp = $('#fpOn') && $('#fpOn').closest('.card');
-  if (fp) fp.insertAdjacentHTML('beforeend', '<details class="voice-all"><summary class="small">🎙 Voices the autopilot uses, per channel</summary><div data-voice-table-copy></div></details>');
+  if (fp) fp.insertAdjacentHTML('beforeend', '<details class="voice-all"><summary class="small">Voices the autopilot uses, per channel</summary><div data-voice-table-copy></div></details>');
 }
 listen('voice-tips', loadVoices);
 $$('[data-setting="voice"], [data-setting="kokoro_voice"], [data-setting="piper_voice"]').forEach((el) => el.addEventListener('change', () => setTimeout(renderVoices, 50)));
@@ -2569,7 +2569,7 @@ function renderPilot(r) {
   $('#fpState').textContent = p.enabled ? 'On' : 'Off';
   renderChans(r);
   if ($('#fpBody').contains(document.activeElement)) return; // never redraw under a box you are typing in
-  $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? '🟢 Making hours: making shorts.' : `🌙 Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
+  $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? 'Inside the default making hours.' : `Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
     <div class="tablewrap"><table class="an-table"><tr><th>Channel</th><th title="Empty = the number above. 0 = leave this channel out">Shorts a day</th><th class="num" title="Scheduled on YouTube in the next 3 days and not live yet, or made and about to go up">Waiting to go live</th><th>Now</th><th>Last scheduled</th></tr>
     ${arr(r.channels).map((c) => `<tr><td><b>${esc(c.title || c.id)}</b>${c.story ? ' <span class="muted small">stories</span>' : ''}</td>
       <td><input class="perday" type="number" min="0" max="20" data-pilot-ch="${esc(c.id)}" value="${c.per_day == null ? '' : num(c.per_day)}" placeholder="${num(p.per_day)}" aria-label="Shorts a day for ${esc(c.title || c.id)}" /></td>
