@@ -2566,7 +2566,7 @@ function renderPilot(r) {
   if (document.activeElement !== $('#fpHours')) $('#fpHours').value = p.hours;
   if (document.activeElement !== $('#fpPost')) $('#fpPost').value = p.post_hours || '07:00-22:00';
   $('#autoCard').style.opacity = p.enabled ? 0.55 : '';
-  $('#fpState').textContent = p.enabled ? 'On' : 'Off';
+  $('#fpState').textContent = p.enabled ? 'Running' : 'Paused';
   renderChans(r);
   if ($('#fpBody').contains(document.activeElement)) return; // never redraw under a box you are typing in
   $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? 'Inside the default making hours.' : `Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
@@ -2597,18 +2597,36 @@ function renderChans(r) {
   pilotChannels = arr(r.channels);
   if (!brainCh || !pilotChannels.some((c) => c.id === brainCh)) brainCh = (pilotChannels.find((c) => c.id === settings.active_channel) || pilotChannels[0] || {}).id || null;
   $('#apChans').innerHTML = pilotChannels.map((c) => {
-    const off = c.per_day === 0, busy = !c.hold;
-    return `<button class="ap-chan${c.id === brainCh ? ' sel' : ''}" data-brain="${esc(c.id)}" aria-pressed="${c.id === brainCh}">
+    const off = !c.on, busy = !c.hold;
+    return `<div class="ap-chan${c.id === brainCh ? ' sel' : ''}${off ? ' is-off' : ''}"><button class="ap-chan-pick" data-brain="${esc(c.id)}" aria-pressed="${c.id === brainCh}">
       <span class="ap-dot ${off ? 'off' : busy ? 'on' : 'wait'}" aria-hidden="true"></span><span class="ap-chan-name">${esc(c.title || c.id)}</span>
-      <span class="ap-chan-sub">${off ? 'off' : `${num(c.waiting)}/${num(c.target)} ready`}</span></button>`;
+      <span class="ap-chan-sub">${off ? 'not automated' : `${num(c.waiting)}/${num(c.target)} ready`}</span></button>
+      <label class="switch small-switch" title="Automate ${esc(c.title || c.id)}"><input type="checkbox" data-pilot-on="${esc(c.id)}" ${c.on ? 'checked' : ''} aria-label="Automate ${esc(c.title || c.id)}" /><span></span></label></div>`;
   }).join('');
 }
 $('#apChans').addEventListener('click', (e) => {
   const b = e.target.closest('[data-brain]');
   if (!b) return;
   brainCh = b.dataset.brain;
-  $$('#apChans .ap-chan').forEach((x) => { x.classList.toggle('sel', x === b); x.setAttribute('aria-pressed', x === b); });
+  $$('#apChans .ap-chan').forEach((x) => x.classList.toggle('sel', x.contains(b)));
+  $$('#apChans [data-brain]').forEach((x) => x.setAttribute('aria-pressed', x === b));
   loadBrain();
+});
+/** Automate one channel, or stop: the others are not touched. */
+async function setChannelOn(id, on, el) {
+  const title = (pilotChannels.find((c) => c.id === id) || {}).title || 'this channel';
+  const r = await call('brain_on', { id, on, tzOffsetMin: new Date().getTimezoneOffset() }).catch(() => null);
+  if (!r) {
+    if (el) el.checked = !on;
+    return;
+  }
+  renderPilot(r);
+  toast(on ? `Automating ${title}${r.settings.enabled ? '' : ' (the autopilot is paused)'}` : `Stopped automating ${title}`);
+  if (id === brainCh) loadBrain();
+}
+$('#apChans').addEventListener('change', (e) => {
+  const s = e.target.closest('[data-pilot-on]');
+  if (s) setChannelOn(s.dataset.pilotOn, s.checked, s);
 });
 async function loadBrain() {
   if (!brainCh) return;
@@ -2622,14 +2640,14 @@ async function loadBrain() {
 function renderBrain() {
   const r = brainData, b = r.brain || {}, cap = r.capacity || {}, mix = b.mix || {}, arms = b.arms || {};
   if ($('#brainPanel').contains(document.activeElement) && document.activeElement.matches('input, select')) return; // never redraw under a box you are typing in
-  const status = !r.on ? 'Autopilot is off for every channel' : r.per_day === 0 ? 'Off for this channel' : r.hold ? cap0(r.hold) : 'Working now';
+  const status = !r.on ? 'Not automated' : !r.running ? 'Paused for every channel' : r.hold ? cap0(r.hold) : 'Working now';
   const slots = arr(r.plan);
   const pct = (a) => Math.round(+mix[a] || 0);
   const score = (a) => (arms[a] && arms[a].score != null ? `${arms[a].score.toFixed(2)}× normal · ${arms[a].n} results` : `${(arms[a] && arms[a].n) || 0} results so far`);
   const exps = arr(b.experiments);
   $('#brainPanel').innerHTML = `
     <div class="ap-top">
-      <div><h2>${esc(r.title)}</h2><p class="ap-status">${esc(status)}${r.story ? ' · story channel: makes the next part' : ''}</p></div>
+      <div><div class="row"><h2>${esc(r.title)}</h2><label class="row ap-on"><label class="switch"><input type="checkbox" id="brainOn" ${r.on ? 'checked' : ''} aria-label="Automate this channel" /><span></span></label><b>${r.on ? 'Automated' : 'Automate this channel'}</b></label></div><p class="ap-status">${esc(status)}${r.story ? ' · story channel: makes the next part' : ''}</p></div>
       <div class="ap-cap" title="${esc(arr(cap.parts).map((p) => `${p.what}: ${p.n}`).join(' · '))}">
         <span class="ap-big">${num(cap.can || 0)}</span><span>more it can make today<br><span class="muted small">limited by ${esc(cap.limited_by || '–')}${cap.minutes_each ? ` · about ${cap.minutes_each} min each` : ''}</span></span>
       </div>
@@ -2664,7 +2682,7 @@ function renderBrain() {
     </section>
     <details class="ap-more"><summary>This channel's settings</summary>
       <div class="grid3">
-        <div><label class="lbl" for="bPer">Shorts a day <span class="hint">empty = ${num(r.default_per_day)}, 0 = off</span></label><input id="bPer" type="number" min="0" max="20" value="${r.per_day == null ? '' : r.per_day}" placeholder="${num(r.default_per_day)}" /></div>
+        <div><label class="lbl" for="bPer">Shorts a day <span class="hint">empty = ${num(r.default_per_day)}</span></label><input id="bPer" type="number" min="1" max="20" value="${r.per_day == null ? '' : r.per_day}" placeholder="${num(r.default_per_day)}" /></div>
         <div><label class="lbl" for="bHours">Making hours <span class="hint">empty = ${esc(r.default_hours)}</span></label><input id="bHours" value="${esc(r.hours || '')}" placeholder="${esc(r.default_hours)}" /></div>
         <div><label class="lbl" for="bPost">Posting hours <span class="hint">empty = ${esc(r.default_post_hours)}</span></label><input id="bPost" value="${esc(r.post_hours || '')}" placeholder="${esc(r.default_post_hours)}" /></div>
       </div>
@@ -2675,6 +2693,9 @@ function renderBrain() {
     </details>`;
 }
 const cap0 = (s) => String(s || '').replace(/^./, (c) => c.toUpperCase());
+$('#brainPanel').addEventListener('change', (e) => {
+  if (e.target.id === 'brainOn') setChannelOn(brainCh, e.target.checked, e.target);
+});
 $('#brainPanel').addEventListener('click', async (e) => {
   if (e.target.id === 'brainThink') return task('Reviewing results and planning what to try next…', async () => {
     await call('brain_think', { id: brainCh });
@@ -2683,7 +2704,7 @@ $('#brainPanel').addEventListener('click', async (e) => {
   if (e.target.id !== 'brainSave') return;
   const v = (k) => $(k).value.trim(), mix = { hit: +v('#bMix-hit') || 0, variant: +v('#bMix-variant') || 0, test: +v('#bMix-test') || 0 };
   if (Math.round(mix.hit + mix.variant + mix.test) !== 100) return toast('The mix must add up to 100%', true);
-  await call('brain_set', { id: brainCh, perDay: v('#bPer') === '' ? null : Math.max(0, Math.min(20, Math.round(+v('#bPer')) || 0)), hours: v('#bHours'), postHours: v('#bPost'), mix, locked: $('#bLocked').checked })
+  await call('brain_set', { id: brainCh, perDay: v('#bPer') === '' ? null : Math.max(1, Math.min(20, Math.round(+v('#bPer')) || 1)), hours: v('#bHours'), postHours: v('#bPost'), mix, locked: $('#bLocked').checked })
     .then(() => toast('Saved for this channel')).catch(() => {});
   document.activeElement.blur();
   loadPilot();

@@ -184,7 +184,8 @@ fn save_settings(mut settings: Settings) -> Res<()> {
     settings.story = saved.story;
     settings.auto_publish = saved.auto_publish;
     settings.autopilot = saved.autopilot; // its own card saves it (and each channel's shorts a day)
-    settings.pilot_per_day = saved.pilot_per_day;
+    (settings.pilot_per_day, settings.pilot_on) = (saved.pilot_per_day, saved.pilot_on);
+    (settings.pilot_hours, settings.pilot_post_hours) = (saved.pilot_hours, saved.pilot_post_hours);
     settings.save().map_err(err)
 }
 
@@ -818,6 +819,27 @@ fn target(s: &Settings) -> u32 {
     s.pilot_per_day.unwrap_or(s.autopilot.per_day)
 }
 
+/// The autopilot works on the pinned channel: you turned it on for it (and not to 0 a day).
+fn pilot_on(s: &Settings) -> bool {
+    s.pilot_on == Some(true) && target(s) > 0
+}
+
+/// Before channels could be chosen one by one, the autopilot ran every channel: if it was on and no channel has been
+/// chosen yet, every channel it ran stays on, once. Otherwise channels are off until you turn them on.
+fn choose_channels_once() {
+    let ap = Settings::load().autopilot;
+    let mut unset = true;
+    each_channel(|_| unset &= Settings::load().pilot_on.is_none());
+    if !(ap.enabled && unset) {
+        return;
+    }
+    each_channel(|_| {
+        let mut s = Settings::load();
+        s.pilot_on = Some(target(&s) > 0);
+        let _ = s.save();
+    });
+}
+
 /// The pinned channel's making and posting hours: its own, else the autopilot's.
 fn making_hours(s: &Settings) -> String {
     if s.pilot_hours.trim().is_empty() { s.autopilot.hours.clone() } else { s.pilot_hours.clone() }
@@ -839,10 +861,10 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
     let ap = &s.autopilot;
     let (day, minute) = auto::local_now(ap.tz_offset_min);
     let waiting = autopilot_waiting(jobs, todo);
-    Some(if !ap.enabled {
-        "off".into()
-    } else if target(s) == 0 {
-        "left out (0 a day)".into()
+    Some(if !pilot_on(s) {
+        "not automated: turn it on in Autopilot".into()
+    } else if !ap.enabled {
+        "paused for every channel".into()
     } else if !youtube::is_connected() {
         "not linked: connect it in Settings".into()
     } else if !s.auto_publish {
@@ -965,6 +987,7 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
 
 /// Every minute: one autopilot turn per channel, in turn, so every channel keeps up and your own tasks get turns too.
 fn autopilot_loop(app: AppHandle) {
+    choose_channels_once();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
         let ap = Settings::load().autopilot;
@@ -974,7 +997,7 @@ fn autopilot_loop(app: AppHandle) {
         each_channel(|c| {
             // Once a day, inside its making hours: review what came back, whatever else it is doing.
             let s = Settings::load();
-            if !s.story.enabled && target(&s) > 0 && youtube::is_connected() && auto::in_hours(&making_hours(&s), auto::local_now(s.autopilot.tz_offset_min).1) {
+            if !s.story.enabled && pilot_on(&s) && youtube::is_connected() && auto::in_hours(&making_hours(&s), auto::local_now(s.autopilot.tz_offset_min).1) {
                 if let Err(e) = brain::learn(&s, &c.title, false, &logger(app.clone())) {
                     logger(app.clone())(&format!("  {}: today's review not finished: {e:#}", c.title));
                 }
@@ -989,13 +1012,14 @@ fn autopilot_loop(app: AppHandle) {
 }
 
 fn autopilot_report() -> Value {
+    choose_channels_once();
     let ap = Settings::load().autopilot;
     let mut channels = vec![];
     each_channel(|c| {
         let s = Settings::load();
         let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
         channels.push(json!({"id": c.id, "title": c.title, "story": s.story.enabled, "waiting": autopilot_waiting(&jobs, &todo),
-            "making": todo.len(), "per_day": s.pilot_per_day, "target": target(&s), "hold": autopilot_hold(&s, &jobs, &todo), "last": auto::pilot()["last"]}));
+            "making": todo.len(), "per_day": s.pilot_per_day, "target": target(&s), "on": pilot_on(&s), "hold": autopilot_hold(&s, &jobs, &todo), "last": auto::pilot()["last"]}));
     });
     json!({"settings": ap, "open": auto::in_hours(&ap.hours, auto::local_now(ap.tz_offset_min).1), "channels": channels})
 }
@@ -1091,7 +1115,7 @@ async fn brain_status(id: String) -> Res<Value> {
         let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
         Ok(json!({"id": id, "title": title, "story": s.story.enabled, "per_day": s.pilot_per_day, "target": target(&s), "default_per_day": s.autopilot.per_day,
             "hours": s.pilot_hours, "post_hours": s.pilot_post_hours, "default_hours": s.autopilot.hours, "default_post_hours": s.autopilot.post_hours,
-            "making_hours": making_hours(&s), "posting_hours": posting_hours(&s), "on": s.autopilot.enabled, "auto_publish": s.auto_publish,
+            "making_hours": making_hours(&s), "posting_hours": posting_hours(&s), "on": pilot_on(&s), "running": s.autopilot.enabled, "auto_publish": s.auto_publish,
             "hold": autopilot_hold(&s, &jobs, &todo), "has_formula": formula::load().is_some(), "brain": b, "capacity": capacity_now(&s), "plan": day_plan(&s)}))
     })
     .await
@@ -1116,6 +1140,38 @@ async fn brain_set(id: String, per_day: Option<u32>, hours: String, post_hours: 
         (s.pilot_per_day, s.pilot_hours, s.pilot_post_hours) = (per_day.map(|n| n.min(20)), hours.trim().into(), post_hours.trim().into());
         s.save()?;
         brain::set_mix(mix, locked)
+    })
+    .await
+}
+
+/// Automate this channel, or stop. Turning one on also un-pauses the autopilot (other channels stay as they are).
+#[tauri::command]
+async fn brain_on(app: AppHandle, id: String, on: bool, tz_offset_min: i64) -> Res<Value> {
+    blocking(move || {
+        anyhow::ensure!(settings::channels().iter().any(|c| c.id == id), "unknown channel");
+        choose_channels_once();
+        {
+            let _pin = settings::pin_channel(&id);
+            let mut s = Settings::load();
+            if on && !youtube::is_connected() {
+                anyhow::bail!("link this channel to YouTube first (Settings)");
+            }
+            s.pilot_on = Some(on);
+            if on && s.pilot_per_day == Some(0) {
+                s.pilot_per_day = None; // 0 a day would keep it off
+            }
+            s.save()?;
+            brain::note("you", if on { "You turned the autopilot on for this channel" } else { "You turned the autopilot off for this channel" });
+        }
+        if on {
+            let mut s = Settings::load();
+            if !s.autopilot.enabled {
+                (s.autopilot.enabled, s.autopilot.tz_offset_min) = (true, tz_offset_min.clamp(-840, 840));
+                s.save()?;
+            }
+        }
+        let _ = app.emit("autopilot-changed", ());
+        Ok(autopilot_report())
     })
     .await
 }
@@ -3140,7 +3196,7 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            brain_status, brain_set, brain_think, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
+            brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")
