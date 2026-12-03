@@ -198,6 +198,39 @@ pub fn pc_models(host: &str) -> Result<Value> {
     Ok(json!({"models": models, "loaded": loaded}))
 }
 
+/// A file name that is safe to save: letters, digits, spaces, dots, dashes; never a path.
+fn safe_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c.is_alphanumeric() || " .-_".contains(c) { c } else { '-' }).collect();
+    let n = n.trim_matches(|c: char| c == '.' || c == ' ' || c == '-').chars().take(120).collect::<String>();
+    if n.is_empty() { "file".into() } else { n }
+}
+
+/// `name` in `dir`, or "name (2).ext"… when that is taken: nothing is ever overwritten.
+fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let (stem, ext) = name.rsplit_once('.').map_or((name.to_string(), String::new()), |(s, e)| (s.to_string(), format!(".{e}")));
+    (1..).map(|k| dir.join(if k == 1 { name.to_string() } else { format!("{stem} ({k}){ext}") })).find(|p| !p.exists()).unwrap_or_else(|| dir.join(name))
+}
+
+/// Copies a file of the PC's (one this screen may see) into this computer's Downloads/AIYT Studio. Returns where it went.
+pub fn download(host: &str, token: &str, path: &str, name: &str) -> Result<String> {
+    lan_host(host)?;
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    let dir = std::path::Path::new(&home).join("Downloads").join("AIYT Studio");
+    std::fs::create_dir_all(&dir)?;
+    let to = free_path(&dir, &safe_name(name));
+    let part = to.with_extension("part");
+    let r = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(60)).build()
+        .get(&format!("http://{host}:{PORT}/file")).set("Origin", "tauri://localhost").query("t", token).query("path", path).call()
+        .map_err(|e| anyhow::anyhow!("the PC did not send it: {e}"))?;
+    let copied = std::io::copy(&mut r.into_reader().take(4 << 30), &mut std::fs::File::create(&part)?);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&part);
+        bail!("the download stopped: {e}");
+    }
+    std::fs::rename(&part, &to)?;
+    Ok(to.to_string_lossy().into())
+}
+
 /// A new pairing code: 4 groups of 5 letters/digits without look-alikes (~100 bits).
 fn new_code() -> String {
     const A: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
@@ -629,6 +662,12 @@ mod tests {
         assert_eq!(state(seen(true, true, true, true, None)), "error");
         assert!(verdict("192.168.0.5", &seen(false, false, false, true, None)).1.contains("192.168.0.5"));
         assert!(lan_host("127.0.0.1").is_ok() && lan_host("192.168.0.5").is_ok());
+        assert_eq!((safe_name("../../etc/passwd"), safe_name("Ghostie! banner.jpg"), safe_name("..")), ("etc-passwd".into(), "Ghostie- banner.jpg".into(), "file".into()));
+        let dir = std::env::temp_dir().join(format!("aiyt-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), "x").unwrap();
+        assert_eq!(free_path(&dir, "a.jpg").file_name().unwrap(), "a (2).jpg");
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(lan_host("8.8.8.8").is_err() && lan_host("").is_err() && lan_host("a/b").is_err());
     }
 

@@ -8,7 +8,7 @@ if (REMOTE && 'code' in REMOTE) {
   delete REMOTE.code;
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
-const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models']);
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 const SESSION_MS = 12 * 3600 * 1000;
 /** The session token while it can still work (the PC ends sessions after 12 hours, or when its app restarts). */
@@ -802,6 +802,7 @@ function openModal(j) {
   $('#mStatus').textContent = j.status;
   $('#mError').textContent = j.error || (j.video_id ? 'Already on YouTube: edit it in YouTube Studio.' : '');
   $('#mYoutube').classList.toggle('hidden', !j.video_id);
+  $('#mDownload').classList.toggle('hidden', !REMOTE || !j.video);
   $('#mSave').classList.toggle('hidden', !!j.video_id || j.description == null);
   $('#modal').classList.remove('hidden');
 }
@@ -848,6 +849,10 @@ $('#mSave').onclick = async () => {
   toast('Saved');
   closeModal();
   loadJobs();
+};
+$('#mDownload').onclick = () => {
+  const j = modalJob, name = String(j.title || j.id).slice(0, 80);
+  task('Saving the video to this Mac…', () => saveToMac([[j.video, `${name}.mp4`], ...(j.thumb ? [[j.thumb, `${name} cover.jpg`]] : [])]));
 };
 $('#mYoutube').onclick = () => call('open_link', { url: `https://youtube.com/shorts/${modalJob.video_id}` });
 
@@ -1035,7 +1040,14 @@ $('#btnMakeClips').onclick = () => {
 /* ---------- rebrand ---------- */
 let brand = null;
 const hexOr = (c, d) => (/^#[0-9a-fA-F]{6}$/.test(c || '') ? c : d);
-const artSrc = (p) => `${convertFileSrc(p)}?v=${Date.now()}`; // bust the cache after re-rendering
+const fresh = (url) => `${url}${url.includes('?') ? '&' : '?'}v=${Date.now()}`; // a new address, so a re-rendered file is not shown from the cache
+const artSrc = (p) => fresh(convertFileSrc(p));
+/** Copies the PC's files to this Mac's Downloads/AIYT Studio (screen mode only; here they are on this computer already). */
+async function saveToMac(files) {
+  let last = '';
+  for (const [path, name] of files) last = await tauriInvoke('remote_download', { host: REMOTE.host, token: sessionToken(), path, name });
+  toast(`Saved to this Mac: ${last.replace(/\/[^/]*$/, '')}`);
+}
 $('#btnRebrand').onclick = () => {
   const niche = $('#rbNiche').value.trim();
   if (!niche) return toast('Enter the niche you want to win', true);
@@ -1047,9 +1059,12 @@ $('#btnRebrand').onclick = () => {
 function renderBrand() {
   $('#wzLink').classList.toggle('hidden', !brand.pending);
   const b = brand, st = b.style || {};
+  const artName = (kind, p) => `${(arr(b.names)[0] || 'channel').slice(0, 60)} ${kind}.${String(p).split('.').pop()}`;
+  setTimeout(() => $('#rbSave') && ($('#rbSave').onclick = () => task('Saving the channel art to this Mac…', () => saveToMac([[brand.banner, artName('banner', brand.banner)], [brand.avatar, artName('profile picture', brand.avatar)]]))));
   $('#rbResult').innerHTML = `
     <div class="card"><h3>Channel art</h3>
       <div class="brand-art"><img class="banner" id="rbBanner" src="${esc(artSrc(b.banner))}" alt="Banner"><img class="avatar" id="rbAvatar" src="${esc(artSrc(b.avatar))}" alt="Profile picture"></div>
+      ${REMOTE ? '<div class="row" style="margin:8px 0"><button class="small" id="rbSave">⬇ Save to this Mac</button></div>' : ''}
       <div class="grid4">
         <div><label class="lbl">Name</label><select id="rbName">${arr(b.names).map((n) => `<option>${esc(n)}</option>`).join('')}</select></div>
         <div><label class="lbl">Tagline</label><input id="rbTagline" value="${esc(b.tagline)}"></div>
@@ -1508,7 +1523,7 @@ let previewAudio = null;
 $$('.btnPreview').forEach((b) => (b.onclick = () => task('Making a voice preview (Kokoro is set up once if it is not on this PC yet)…', async () => {
   const path = await call('preview_voice', { voice: b.dataset.voice || null });
   if (previewAudio) previewAudio.pause();
-  previewAudio = new Audio(`${convertFileSrc(path)}?v=${Date.now()}`);
+  previewAudio = new Audio(fresh(convertFileSrc(path)));
   await previewAudio.play();
   log('▶ Playing voice preview');
 })));

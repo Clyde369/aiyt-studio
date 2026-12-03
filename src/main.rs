@@ -602,6 +602,12 @@ async fn remote_probe(host: String, token: String) -> Res<Value> {
     blocking(move || remote::probe(&host, &token)).await
 }
 
+/// Saves one of the PC's files (a video, the channel art) on this computer. Never relayed.
+#[tauri::command]
+async fn remote_download(host: String, token: String, path: String, name: String) -> Res<String> {
+    blocking(move || remote::download(&host, &token, &path, &name)).await
+}
+
 /// Ollama on the PC, for Settings: its models and which are loaded on the GPU. Never relayed.
 #[tauri::command]
 async fn remote_models(host: String) -> Res<Value> {
@@ -2939,7 +2945,7 @@ fn main() {
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
-            remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models
+            remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")
