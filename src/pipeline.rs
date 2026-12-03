@@ -65,6 +65,8 @@ pub struct JobState {
     pub mac_stretch: String,
     /// The autopilot will not post it after all (see `error`): it waits for you to post it by hand.
     pub by_hand: bool,
+    /// Posted by the autopilot (not by you): a queued upload checks YouTube again before it goes up.
+    pub auto_post: bool,
 }
 
 /// Job ids come from the UI; only allow plain folder names inside the output folder.

@@ -10,7 +10,7 @@ if (REMOTE && 'code' in REMOTE) {
   delete REMOTE.code;
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
-const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula', 'remote_writer']);
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula', 'remote_writer', 'remote_pc_session']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 const SESSION_MS = 12 * 3600 * 1000;
 /** The session token while it can still work (the PC ends sessions after 12 hours, or when its app restarts). */
@@ -30,8 +30,11 @@ const PC_ONLY = new Set(['save_settings', 'setup_flux', 'setup_gpu_voice', 'setu
 const PC_ONLY_OFF = "Settings and setup live on the PC. It's off right now; try again when it's back.";
 // The PC can't be reached (not merely signed out): this computer makes shorts itself until it answers again.
 const UNREACHABLE = new Set(['relay', 'pc_off', 'closed', 'error']);
-// Only with the PC itself seen down behind a working relay does this Mac automate: otherwise the PC may still be running.
-const AUTOMATES = new Set(['pc_off', 'closed']);
+// Only with the PC itself seen down behind a working relay does this Mac automate: otherwise the PC may still be running
+// (with its Ollama answering, "closed", its app may be running with remote control off).
+const AUTOMATES = new Set(['pc_off']);
+const WAITS_CLOSED = "Can't confirm the PC's app is off, so automation waits";
+const WAITS_UNSEEN = "Can't see the PC, so automation waits: it may still be running there";
 // After a call to the PC failed, only these are tried again here: they only read, so running them twice is harmless.
 // Anything else may already have reached the PC, and doing it here too could post or delete twice.
 const READS = new Set(['get_settings', 'app_info', 'list_jobs', 'list_channels', 'usage_summary', 'list_models', 'kokoro_voices', 'piper_voices', 'gpu_status',
@@ -348,7 +351,7 @@ document.addEventListener('click', (e) => {
 });
 
 /* ---------- where the work runs ---------- */
-let where = { state: '', reason: '' }, whereChecking = null, lastSignIn = '';
+let where = { state: '', reason: '' }, whereChecking = null, lastSignIn = '', pcSessionSent = null;
 /** Looks for the PC (every 15 s, when the window gets focus, and before work is sent) and shows where the work runs. */
 function checkWhere() {
   whereChecking ||= (async () => {
@@ -369,6 +372,13 @@ function checkWhere() {
       fallback = false;
       await tauriInvoke('remote_fallback', { on: false, host: REMOTE ? REMOTE.host : null, state: where.state }).catch(() => {});
     }
+    // A phone signed in here sees the PC's pictures and videos through this Mac while the PC answers (Rust keeps the
+    // session in memory and sends it only to the PC).
+    const pcSession = where.state === 'pc' && sessionToken() ? `${REMOTE.host} ${sessionToken()}` : '';
+    if (REMOTE && pcSession !== pcSessionSent) {
+      pcSessionSent = pcSession;
+      await tauriInvoke('remote_pc_session', { host: REMOTE.host, token: pcSession ? sessionToken() : '' }).catch(() => {});
+    }
     renderWhere();
     if ((was && was !== 'pc' && where.state === 'pc') || fallback !== wasHere || (fallback && AUTOMATES.has(was) !== AUTOMATES.has(where.state))) {
       loadJobs();
@@ -388,7 +398,7 @@ function renderWhere() {
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
-    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; ${AUTOMATES.has(w.state) ? "the autopilot runs here by the PC's plan for the channels the PC automates" : "automation waits, since the PC can't be seen and may still be running"}, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
+    : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; ${AUTOMATES.has(w.state) ? "the autopilot runs here by the PC's plan for the channels the PC automates" : w.state === 'closed' ? "automation waits, since it can't confirm the PC's app is off" : "automation waits, since the PC can't be seen and may still be running"}, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
     : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
   $('#whereText').textContent = text;
 }
@@ -2682,7 +2692,7 @@ function renderMacPilot(r) {
   const box = $('#apMac');
   box.classList.toggle('hidden', !(REMOTE && fallback));
   if (!(REMOTE && fallback)) return;
-  if (!AUTOMATES.has(where.state)) return ($('#apMacText').textContent = "Can't see the PC, so automation waits: it may still be running there. What you make by hand is made on this Mac.");
+  if (!AUTOMATES.has(where.state)) return ($('#apMacText').textContent = `${where.state === 'closed' ? WAITS_CLOSED : WAITS_UNSEEN}. What you make by hand is made on this Mac.`);
   const on = arr(r.channels).filter((c) => c.on), now = on.filter((c) => !c.hold);
   const head = on.length ? `PC is off: this Mac is running automation for ${on.length} channel${on.length > 1 ? 's' : ''} with Mac models` : "PC is off: no channel the PC automates has its plan on this Mac yet, so nothing is automated here";
   const doing = now.length ? `Making now: ${now.map((c) => `${c.title || c.id}${c.making ? ` (${c.making} lined up)` : ''}`).join(', ')}` : on.length ? `Waiting: ${on.map((c) => `${c.title || c.id}: ${c.hold}`).join(' · ')}` : '';

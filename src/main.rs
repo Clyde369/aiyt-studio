@@ -738,6 +738,13 @@ fn remote_fallback(on: bool, host: Option<String>, state: Option<String>) -> Res
     Ok(remote::fallback())
 }
 
+/// The PC this screen is signed in to and sees answering (empty token: not now), so a phone signed in here can see the
+/// PC's pictures and videos. Kept in memory only. Never relayed.
+#[tauri::command]
+fn remote_pc_session(host: String, token: String) {
+    remote::set_pc_session(&host, if remote::client_mode() { &token } else { "" });
+}
+
 /// Who writes on this screen while the PC is off (Settings; kept on this computer only). Never relayed.
 #[tauri::command]
 fn remote_writer(writer: Option<String>) -> Res<String> {
@@ -1170,8 +1177,8 @@ fn autopilot_hold(s: &Settings, jobs: &[Value], todo: &[String]) -> Option<Strin
     let (day, minute) = auto::local_now(ap.tz_offset_min);
     Some(if !pilot_on(s) && remote::client_mode() {
         "not automated on the PC (or its plan is not copied to this Mac yet)".into()
-    } else if remote::client_mode() && !remote::may_automate() {
-        "Can't see the PC, so automation waits: it may still be running there".into()
+    } else if let Some(why) = remote::automation_waits().filter(|_| remote::client_mode()) {
+        why.into()
     } else if !pilot_on(s) {
         "not automated: turn it on in Autopilot".into()
     } else if !ap.enabled {
@@ -1342,6 +1349,11 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
 /// Schedules a made short at the channel's next posting time after its latest one in the next few days (by the fresh
 /// read just made). Ok(false): YouTube's quota is out; it is kept and goes up after the reset.
 fn post_now(s: &Settings, id: &str, topic: &str, title: &str, log: &dyn Fn(&str)) -> anyhow::Result<bool> {
+    // Posted by the autopilot: if the daily limit queues it, YouTube decides again before the queue posts it.
+    if let Ok(mut st) = pipeline::load_state(id) {
+        st.auto_post = true;
+        let _ = pipeline::save_state(id, &st);
+    }
     let at = next_release(s);
     match upload_one(s, &UploadItem { id: id.to_string(), privacy: "private".into(), publish_at: Some(at.clone()) }, log) {
         Ok(()) => {
@@ -2235,7 +2247,29 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
             break; // capped again
         }
         let id = job["id"].as_str().unwrap_or_default().to_string();
-        let at = job["pending_at"].as_str().filter(|a| !a.is_empty()).map(String::from);
+        let mut at = job["pending_at"].as_str().filter(|a| !a.is_empty()).map(String::from);
+        // The autopilot's own: what YouTube has now decides, as on its main path (a short you queued goes up as asked).
+        let topic = pipeline::load_state(&id).map(|j| j.topic).unwrap_or_default();
+        let read = || {
+            forget_schedule();
+            channel_schedule(s)
+        };
+        match queued_verdict(&job, read, target(s), &topic, story_part(&id).is_some(), youtube::now_secs()) {
+            Verdict::Wait(why) => {
+                log(&format!("  ⏳ queued upload “{topic}” waits: {why}"));
+                continue;
+            }
+            Verdict::Keep(note) => {
+                if let Ok(mut st) = pipeline::load_state(&id) {
+                    (st.pending_upload, st.error, st.by_hand) = (false, note.clone(), true);
+                    let _ = pipeline::save_state(&id, &st);
+                }
+                log(&format!("⏳ {note}"));
+                continue;
+            }
+            Verdict::Post if job["auto_post"] == true => at = Some(next_release(s)),
+            Verdict::Post => {}
+        }
         let item = UploadItem { id: id.clone(), privacy: job["pending_privacy"].as_str().unwrap_or("public").to_string(), publish_at: at };
         if let Err(e) = upload_one(s, &item, log) {
             if youtube::quota()["exhausted"] == true {
@@ -2250,6 +2284,26 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
             log(&format!("✖ queued upload: {e:#}"));
         }
     }
+}
+
+/// A queued upload: the autopilot's go by what YouTube has now (`read` fresh); yours are never held (and nothing is read).
+fn queued_verdict(job: &Value, read: impl FnOnce() -> Option<youtube::Schedule>, target: u32, topic: &str, story_part: bool, now: u64) -> Verdict {
+    if job["auto_post"] != true {
+        return Verdict::Post;
+    }
+    upload_verdict(read().as_ref(), target, topic, story_part, now)
+}
+
+#[cfg(test)]
+#[test]
+fn the_queue_checks_youtube_before_an_autopilot_upload() {
+    let now = 1_800_000_000;
+    let full = || Some(youtube::Schedule { items: vec![(now + 3600, "a".into()), (now + 7200, "b".into())], complete: true });
+    assert_eq!(queued_verdict(&json!({"auto_post": false}), || panic!("a short you queued reads nothing"), 2, "x", false, now), Verdict::Post);
+    assert!(matches!(queued_verdict(&json!({"auto_post": true}), full, 2, "x", false, now), Verdict::Keep(_)), "slots filled meanwhile: kept for you");
+    assert!(matches!(queued_verdict(&json!({"auto_post": true}), || None, 2, "x", false, now), Verdict::Wait(_)), "YouTube unreadable: stays queued");
+    let same = || Some(youtube::Schedule { items: vec![(now + 3600, "Why cats purr".into())], complete: true });
+    assert!(matches!(queued_verdict(&json!({"auto_post": true}), same, 4, "why do cats purr", false, now), Verdict::Keep(_)));
 }
 
 /// Background loop: uploads held back by the daily limit, on their own thread so a long queue never holds up comments.
@@ -2759,6 +2813,11 @@ async fn upload(app: AppHandle, items: Vec<UploadItem>) -> Res<usize> {
         for item in &items {
             if llm::cancelled() {
                 break;
+            }
+            // Yours now, even one the autopilot made: if the daily limit queues it, it goes up as you asked.
+            if let Some(mut st) = pipeline::load_state(&item.id).ok().filter(|st| st.auto_post) {
+                st.auto_post = false;
+                let _ = pipeline::save_state(&item.id, &st);
             }
             match upload_one(&s, item, &log) {
                 Ok(()) => ok += 1,
@@ -3607,7 +3666,7 @@ fn main() {
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
             brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download,
-            remote_fallback, remote_forward, remote_keep_formula, remote_writer
+            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

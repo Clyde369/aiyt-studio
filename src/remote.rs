@@ -75,6 +75,11 @@ static PC_HOST: Mutex<String> = Mutex::new(String::new());
 static STRETCH: Mutex<String> = Mutex::new(String::new());
 /// The window saw the PC itself down behind a working relay (not merely the relay gone): only then may this screen automate.
 static AUTOMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the window's last look for the PC found (probe's state), for saying why automation waits.
+static PC_STATE: Mutex<String> = Mutex::new(String::new());
+/// The PC this screen is signed in to while it answers (host, session token), set by the window and kept in memory only,
+/// to pass the PC's pictures and videos on to a phone signed in here. The token is only ever sent to that PC.
+static PC_SESSION: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 fn conf_path() -> std::path::PathBuf {
     config_dir().join("remote.json")
@@ -334,6 +339,7 @@ pub fn set_fallback(on: bool, host: Option<&str>, state: &str) {
         *PC_HOST.lock().unwrap() = h.trim().to_string();
     }
     AUTOMATE.store(on && automates(state), std::sync::atomic::Ordering::SeqCst);
+    *PC_STATE.lock().unwrap() = state.to_string();
     let was = FALLBACK.swap(on, std::sync::atomic::Ordering::SeqCst);
     let mut st = STRETCH.lock().unwrap();
     *st = next_stretch(was, on, &st);
@@ -351,10 +357,19 @@ pub fn stretch() -> String {
     STRETCH.lock().unwrap().clone()
 }
 
-/// Only a PC seen down behind a relay that answers ("pc_off"), or up with the app closed ("closed"), is surely not
-/// automating: with the relay gone or an odd answer it may still be running, so a screen automates nothing.
+/// Only a PC seen down behind a relay that answers ("pc_off") is surely not automating. With the relay gone or an odd
+/// answer it may still be running, and with its Ollama answering ("closed") its app may be running with remote control
+/// off: a screen then makes by hand only.
 pub fn automates(state: &str) -> bool {
-    matches!(state, "pc_off" | "closed")
+    state == "pc_off"
+}
+
+/// Why this screen's autopilot waits although its PC can't be reached (None: it may automate).
+pub fn automation_waits() -> Option<&'static str> {
+    if may_automate() {
+        return None;
+    }
+    Some(if PC_STATE.lock().unwrap().as_str() == "closed" { "Can't confirm the PC's app is off, so automation waits" } else { "Can't see the PC, so automation waits: it may still be running there" })
 }
 
 /// This screen may automate now, by the window's last look.
@@ -373,11 +388,19 @@ pub fn pc_seen_down() -> bool {
     let Some(addr) = (host.as_str(), PORT).to_socket_addrs().ok().and_then(|mut a| a.next()) else { return false };
     let relay = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok();
     let answered = relay && ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build().get(&format!("http://{host}:{PORT}/challenge")).set("Origin", "tauri://localhost").call().is_ok();
-    down_behind_relay(relay, answered)
+    let ollama = relay && !answered && ureq::get(&format!("http://{host}:11434/api/version")).timeout(Duration::from_secs(3)).call().is_ok();
+    down_behind_relay(relay, answered, ollama)
 }
 
-fn down_behind_relay(relay: bool, answered: bool) -> bool {
-    relay && !answered
+/// The relay answers and nothing of the PC behind it does (its app, or its Ollama: then the PC itself is up).
+fn down_behind_relay(relay: bool, answered: bool, ollama: bool) -> bool {
+    relay && !answered && !ollama
+}
+
+/// The window signed in to the PC and sees it answer (an empty token: it doesn't, or this is no screen).
+pub fn set_pc_session(host: &str, token: &str) {
+    let host = host.trim();
+    *PC_SESSION.lock().unwrap() = (!token.is_empty() && lan_host(host).is_ok()).then(|| (host.to_string(), token.to_string()));
 }
 
 /// Who writes scripts and titles on this screen while the PC is off: auto (ChatGPT, then Claude, then local), or one
@@ -697,7 +720,15 @@ fn call(app: &AppHandle, cmd: &str, args: Value) -> (bool, Value) {
 /// videos can be scrubbed.
 fn serve_file(s: &mut TcpStream, origin: &str, path: &str, range: Option<&str>) -> Result<()> {
     let root = std::fs::canonicalize(crate::settings::out_dir())?;
-    let Ok(p) = std::fs::canonicalize(path) else { return respond(s, origin, 404, "text/plain", b"not found") };
+    let Ok(p) = std::fs::canonicalize(path) else {
+        // Not a file on this computer: a screen signed in to its PC, which answers, passes the PC's file on (a phone
+        // signed in here sees the PC's shorts). The PC checks the path against its own folder.
+        let pc = PC_SESSION.lock().unwrap().clone().filter(|_| client_mode() && !fallback());
+        return match pc {
+            Some((host, token)) => pass_pc_file(s, origin, &host, PORT, &token, path, range),
+            None => respond(s, origin, 404, "text/plain", b"not found"),
+        };
+    };
     if !p.starts_with(&root) || !p.is_file() {
         return respond(s, origin, 403, "text/plain", b"outside the app's folder");
     }
@@ -736,9 +767,104 @@ fn serve_file(s: &mut TcpStream, origin: &str, path: &str, range: Option<&str>) 
     Ok(())
 }
 
+/// What a passed-on file may be, as the PC's own /file serves them.
+const FILE_TYPES: [&str; 7] = ["image/jpeg", "image/png", "video/mp4", "image/webp", "audio/wav", "audio/mpeg", "application/octet-stream"];
+
+/// Streams one file from the PC's /file (signed in with this screen's own session; the token goes only to the PC, on the
+/// home network) to the phone: its status, type, length and byte range, nothing else of the PC's answer.
+fn pass_pc_file(s: &mut TcpStream, origin: &str, host: &str, port: u16, token: &str, path: &str, range: Option<&str>) -> Result<()> {
+    if path.is_empty() || path.len() > 1024 || path.chars().any(char::is_control) || lan_host(host).is_err() {
+        return respond(s, origin, 404, "text/plain", b"not found");
+    }
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(3)).timeout_read(Duration::from_secs(30)).build();
+    let mut req = agent.get(&format!("http://{host}:{port}/file?path={}", encode(path))).set("Authorization", &format!("Bearer {token}"));
+    if let Some(r) = range.filter(|r| byte_range(r)) {
+        req = req.set("Range", r);
+    }
+    match req.call() {
+        Ok(resp) => {
+            let head = passed_head(origin, resp.status(), resp.header("Content-Type"), resp.header("Content-Length"), resp.header("Content-Range"));
+            s.write_all(head.as_bytes())?;
+            std::io::copy(&mut resp.into_reader(), s)?;
+            Ok(())
+        }
+        Err(ureq::Error::Status(code @ (403 | 404 | 416), _)) => respond(s, origin, code, "text/plain", b"not found on the PC"),
+        // The PC's session for this screen ended, or the PC stopped answering: never "sign in again" to the phone.
+        Err(_) => respond(s, origin, 502, "text/plain", b"the PC did not send it"),
+    }
+}
+
+fn byte_range(r: &str) -> bool {
+    r.len() < 64 && r.strip_prefix("bytes=").is_some_and(|x| x.split_once('-').is_some() && x.chars().all(|c| c.is_ascii_digit() || c == '-'))
+}
+
+/// The answer's head for the phone, from the PC's: only known types, digits for the length and a plain byte range.
+fn passed_head(origin: &str, status: u16, ctype: Option<&str>, len: Option<&str>, content_range: Option<&str>) -> String {
+    let status = if status == 206 { "206 Partial Content" } else { "200 OK" };
+    let ctype = ctype.map(str::trim).filter(|c| FILE_TYPES.contains(c)).unwrap_or("application/octet-stream");
+    let mut h = format!("HTTP/1.1 {status}\r\n{}Content-Type: {ctype}\r\nAccept-Ranges: bytes\r\n", cors(origin));
+    if let Some(n) = len.filter(|n| !n.is_empty() && n.len() < 20 && n.chars().all(|c| c.is_ascii_digit())) {
+        h += &format!("Content-Length: {n}\r\n");
+    }
+    if let Some(r) = content_range.filter(|r| r.len() < 80 && r.strip_prefix("bytes ").is_some_and(|x| x.chars().all(|c| c.is_ascii_digit() || "-/*".contains(c)))) {
+        h += &format!("Content-Range: {r}\r\n");
+    }
+    h + "Connection: close\r\n\r\n"
+}
+
+fn encode(x: &str) -> String {
+    x.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone signed in to this Mac asks for a PC file: the Mac fetches it from a stand-in PC on this computer with its
+    /// own session and passes on the bytes, type and range, never the token.
+    #[test]
+    fn a_pc_file_reaches_the_phone_through_the_mac() {
+        use std::io::{BufRead, Read};
+        let pc = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = pc.local_addr().unwrap().port();
+        let fake_pc = std::thread::spawn(move || {
+            let (c, _) = pc.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut head = vec![];
+            loop {
+                let mut l = String::new();
+                r.read_line(&mut l).unwrap();
+                if l.trim().is_empty() { break; }
+                head.push(l.trim().to_string());
+            }
+            let mut c = c;
+            c.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/10\r\nX-Secret: no\r\n\r\nWXYZ").unwrap();
+            head
+        });
+        let phone = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(phone.local_addr().unwrap()).unwrap();
+        let (mut to_phone, _) = phone.accept().unwrap();
+        pass_pc_file(&mut to_phone, "tauri://localhost", "127.0.0.1", port, "pc-token-1234", "C:\\AIYT\\out\\a b\\short.mp4", Some("bytes=2-5")).unwrap();
+        drop(to_phone);
+        let mut got = String::new();
+        client.read_to_string(&mut got).unwrap();
+        let asked = fake_pc.join().unwrap();
+        assert!(asked[0].starts_with("GET /file?path=C%3A%5CAIYT%5Cout%5Ca%20b%5Cshort.mp4 "), "{}", asked[0]);
+        assert!(asked.iter().any(|h| h == "Authorization: Bearer pc-token-1234") && asked.iter().any(|h| h == "Range: bytes=2-5"));
+        assert!(got.starts_with("HTTP/1.1 206 Partial Content\r\n") && got.contains("Content-Type: video/mp4\r\n") && got.contains("Content-Range: bytes 2-5/10\r\n") && got.ends_with("\r\n\r\nWXYZ"), "{got}");
+        assert!(!got.contains("pc-token") && !got.contains("X-Secret"));
+        // Only the home network, and odd headers from the PC are not passed on.
+        let mut sink = TcpStream::connect(phone.local_addr().unwrap()).unwrap();
+        let (mut s2, _) = phone.accept().unwrap();
+        pass_pc_file(&mut s2, "", "8.8.8.8", port, "t", "/x.mp4", None).unwrap();
+        drop(s2);
+        let mut refused = String::new();
+        sink.read_to_string(&mut refused).unwrap();
+        assert!(refused.starts_with("HTTP/1.1 404"));
+        let h = passed_head("", 200, Some("text/html\r\nSet-Cookie: x"), Some("12; evil"), Some("bytes 0-1/2\r\nX: y"));
+        assert!(h.contains("Content-Type: application/octet-stream") && !h.contains("Content-Length") && !h.contains("Content-Range") && !h.contains("Set-Cookie"));
+        assert!(byte_range("bytes=0-") && !byte_range("bytes=0-1\r\nX: y") && !byte_range("items=1-2"));
+    }
 
     #[test]
     fn the_badge_says_where_it_runs_and_why_not() {
@@ -799,13 +925,14 @@ mod tests {
 
     #[test]
     fn a_screen_automates_only_with_the_pc_seen_down() {
-        assert!(automates("pc_off") && automates("closed"));
-        for st in ["relay", "error", "pc", "signin", "expired", ""] {
+        assert!(automates("pc_off"));
+        for st in ["closed", "relay", "error", "pc", "signin", "expired", ""] {
             assert!(!automates(st), "{st}: the PC may still be working");
         }
-        assert!(down_behind_relay(true, false));
-        assert!(!down_behind_relay(false, false), "relay gone: can't see the PC");
-        assert!(!down_behind_relay(true, true), "the PC answers");
+        assert!(down_behind_relay(true, false, false));
+        assert!(!down_behind_relay(false, false, false), "relay gone: can't see the PC");
+        assert!(!down_behind_relay(true, true, false), "the PC answers");
+        assert!(!down_behind_relay(true, false, true), "its Ollama answers: the PC is up, its app may be running");
         // A new random stretch each time it falls back; none while it doesn't.
         let a = next_stretch(false, true, "");
         assert_eq!(next_stretch(true, true, &a), a, "still the same stretch");
