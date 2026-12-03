@@ -22,7 +22,11 @@ pub fn channel_text() -> String {
     load().filter(|f| !clip_based(f)).map(|f| brief(&f)).unwrap_or_default()
 }
 
+/// One check-and-write of a formula file at a time (the copy from the PC and this computer's own saves).
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save(v: &Value) -> Result<()> {
+    let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     write_atomic(&path(), &serde_json::to_string_pretty(v)?)
 }
 
@@ -36,6 +40,7 @@ fn keep_at(path: &std::path::Path, v: &Value) -> Result<bool> {
     if !v["formula"].as_object().is_some_and(|f| !f.is_empty()) {
         return Ok(false);
     }
+    let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let here: Option<Value> = fs::read_to_string(path).ok().and_then(|x| serde_json::from_str(&x).ok());
     let at = |f: &Value| f["analysed_at"].as_u64().unwrap_or(0);
     if here.as_ref().is_some_and(|h| h == v || (h["formula"].is_object() && at(h) > at(v))) {
@@ -451,7 +456,15 @@ mod tests {
         assert!(keep_at(&p, &json!({"formula": {"name": "Newer"}, "analysed_at": 200})).unwrap());
         let kept: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(kept["formula"]["name"], "Newer");
-        assert!(!dir.join("formula.tmp").exists());
+        // Many copies at once: each check-and-write runs alone, the newest wins and no temp file is left behind.
+        let copies: Vec<_> = (300..340).map(|t| {
+            let p = p.clone();
+            std::thread::spawn(move || keep_at(&p, &json!({"formula": {"name": format!("v{t}")}, "analysed_at": t})).unwrap())
+        }).collect();
+        copies.into_iter().for_each(|c| { c.join().unwrap(); });
+        let kept: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(kept["analysed_at"], 339);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "only formula.json is left");
         fs::remove_dir_all(&dir).unwrap();
     }
 

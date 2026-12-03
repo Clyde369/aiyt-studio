@@ -29,6 +29,13 @@ const PC_ONLY = new Set(['save_settings', 'setup_flux', 'setup_gpu_voice', 'setu
 const PC_ONLY_OFF = "Settings and setup live on the PC. It's off right now; try again when it's back.";
 // The PC can't be reached (not merely signed out): this computer makes shorts itself until it answers again.
 const UNREACHABLE = new Set(['relay', 'pc_off', 'closed', 'error']);
+// After a call to the PC failed, only these are tried again here: they only read, so running them twice is harmless.
+// Anything else may already have reached the PC, and doing it here too could post or delete twice.
+const READS = new Set(['get_settings', 'app_info', 'list_jobs', 'list_channels', 'usage_summary', 'list_models', 'kokoro_voices', 'piper_voices', 'gpu_status',
+  'auto_status', 'autopilot_status', 'brain_status', 'smart_picks', 'upload_status', 'story_status', 'formula_get', 'live_stats', 'queue_state', 'channels_overview',
+  'director_status', 'factory_status', 'news_list', 'mission_get', 'upload_timers', 'flow_list', 'analytics', 'monetization', 'published_status', 'forecast',
+  'voice_overview', 'check_update', 'flux_status']);
+const OUTCOME_UNKNOWN = "Outcome unknown: the connection to the PC dropped after this was sent, so the PC may have done it. Check once it's back before you try again.";
 let fallback = false;
 const clientMode = tauriInvoke('remote_status').then((s) => !!s.client).catch(() => false);
 async function invoke(cmd, args = {}, signal) {
@@ -48,6 +55,7 @@ async function invoke(cmd, args = {}, signal) {
     if (signal && signal.aborted) throw e;
     await checkWhere();
     if (GENERATING.has(cmd)) throw 'The connection to the PC was lost while it worked. The PC may still be making it: check the Library once it is back, before you start it again.';
+    if (!READS.has(cmd)) throw OUTCOME_UNKNOWN;
     if (fallback) return onThisMac(cmd, args);
     throw `PC not reachable at ${REMOTE.host}${where.reason ? `: ${where.reason}` : ''}`;
   }
@@ -347,7 +355,8 @@ function checkWhere() {
       where = await tauriInvoke('remote_probe', { host: REMOTE.host, token: sessionToken() }).catch((e) => ({ state: 'error', reason: String(e) }));
       if (where.state === 'expired') endSession();
     }
-    const here = !!REMOTE && UNREACHABLE.has(where.state);
+    // Only a screen signed in to its PC stands in for it: one that never paired (or whose session ended) asks to sign in.
+    const here = !!REMOTE && !!sessionToken() && UNREACHABLE.has(where.state);
     // Rust lets this computer work only while the window says so; work already running here finishes here.
     if (here && !fallback) fallback = !!(await tauriInvoke('remote_fallback', { on: true }).catch(() => false));
     if (!here && (fallback || !was)) {
@@ -369,7 +378,7 @@ function renderWhere() {
   const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
     : fallback ? 'PC is off · making on this Mac (cloud text, Kokoro, Whisper, stock/ChatGPT pictures)'
     : w.state === 'mac' ? 'Running on this Mac'
-    : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
+    : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}${UNREACHABLE.has(w.state) && REMOTE && !sessionToken() ? '. Not signed in, so this Mac does not stand in for it' : ''}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
     : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; automation waits for the PC, and work goes back to the PC as soon as it answers`

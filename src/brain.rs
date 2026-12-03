@@ -66,10 +66,11 @@ pub fn keep_lessons(pc: &Value) -> Result<bool> {
     update(|v| take_lessons(v, pc))
 }
 
+/// An empty list from the PC (a fresh or unreadable brain there) never wipes lessons already kept here.
 fn take_lessons(v: &mut Value, pc: &Value) -> bool {
     let mut changed = false;
     for k in ["adopted", "dropped"] {
-        if pc[k].is_array() && v[k] != pc[k] {
+        if pc[k].as_array().is_some_and(|a| !a.is_empty()) && v[k] != pc[k] {
             v[k] = pc[k].clone();
             changed = true;
         }
@@ -409,7 +410,9 @@ mod tests {
         assert_eq!((v["adopted"].clone(), v["dropped"].clone(), v["journal"].clone()), (json!(["question hook"]), json!(["slower voice"]), json!([{"text": "mine"}])));
         assert!(!take_lessons(&mut v, &json!(null)), "no answer: nothing changes");
         assert!(!take_lessons(&mut v, &json!({"adopted": "broken"})));
-        assert_eq!(v["adopted"], json!(["question hook"]));
+        assert!(!take_lessons(&mut v, &json!({"adopted": [], "dropped": []})), "an empty answer keeps the lessons");
+        assert!(!take_lessons(&mut v, &fresh()), "a fresh brain on the PC keeps them too");
+        assert_eq!((v["adopted"].clone(), v["dropped"].clone()), (json!(["question hook"]), json!(["slower voice"])));
         let f = json!({"formula": {"name": "Calm"}});
         assert!(proven_brief(&f, &v).ends_with("Also proven on this channel: question hook") && !proven_brief(&f, &fresh()).contains("Also proven"));
     }

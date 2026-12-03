@@ -407,6 +407,7 @@ async fn flow_add(app: AppHandle, name: String, clips: usize, burn: bool, about:
 #[tauri::command]
 async fn flow_make(app: AppHandle, id: String, clips: usize, sound: String, post: bool) -> Res<()> {
     blocking(move || {
+        posted_by_hand(post)?;
         let _pin = settings::pin_channel(&pipeline::load_state(&id)?.channel_id);
         let _busy = Busy::wait("Make a Flow short")?;
         anyhow::ensure!(pipeline::load_state(&id).is_ok(), "this short was deleted");
@@ -705,6 +706,26 @@ fn not_automated_here() -> anyhow::Result<()> {
         anyhow::bail!("Automation runs on the PC. It's off right now; try again when it's back.");
     }
     Ok(())
+}
+
+/// A screen posts what it makes by hand, from its Library: a make that would post by itself (asked here, or by a phone
+/// through this screen) is refused. Only the PC posts on its own.
+fn posted_by_hand(posts_itself: bool) -> anyhow::Result<()> {
+    if let Some(why) = auto_post_refused(posts_itself, remote::client_mode()) {
+        anyhow::bail!(why);
+    }
+    Ok(())
+}
+
+fn auto_post_refused(posts_itself: bool, screen: bool) -> Option<&'static str> {
+    (posts_itself && screen).then_some("On this Mac, shorts are posted by hand: turn off posting it automatically, make it, then post it from the Library.")
+}
+
+#[cfg(test)]
+#[test]
+fn a_screen_never_posts_by_itself() {
+    assert!(auto_post_refused(true, true).is_some_and(|w| w.contains("by hand")));
+    assert_eq!((auto_post_refused(false, true), auto_post_refused(true, false), auto_post_refused(false, false)), (None, None, None));
 }
 
 /// The window found the PC off (or back): shorts are made on this computer by hand until it is back. Never relayed.
@@ -2151,6 +2172,7 @@ fn set_auto_publish(on: bool) -> Res<()> {
 #[tauri::command]
 async fn director_make(app: AppHandle, idea: String, publish: bool) -> Res<String> {
     blocking(move || {
+        posted_by_hand(publish)?;
         let _busy = Busy::wait("Director pick")?;
         let (s, log) = (Settings::load(), logger(app.clone()));
         if s.story.enabled {
@@ -2800,6 +2822,7 @@ fn best_topics(s: &Settings, n: usize, log: &dyn Fn(&str)) -> anyhow::Result<Vec
 #[tauri::command]
 async fn quick_batch(app: AppHandle, count: usize, auto_upload: bool) -> Res<Vec<String>> {
     blocking(move || {
+        posted_by_hand(auto_upload)?;
         let _busy = Busy::wait(&format!("⚡ Make {count} now"))?;
         let (s, log) = (Settings::load(), logger(app.clone()));
         if !youtube::is_connected() {
@@ -2908,6 +2931,7 @@ async fn formula_analyse(app: AppHandle) -> Res<Value> {
 #[tauri::command]
 async fn formula_make(app: AppHandle, topics: Vec<String>, auto_upload: bool) -> Res<usize> {
     blocking(move || {
+        posted_by_hand(auto_upload)?;
         let _busy = Busy::wait(&format!("Make {} formula short(s)", topics.len()))?;
         let (s, log) = (Settings::load(), logger(app.clone()));
         let ids = formula::queue(&s, &fresh_topics(&topics, &log), &log)?;
@@ -2994,6 +3018,7 @@ async fn story_new(app: AppHandle, idea: String, style: String) -> Res<Value> {
 #[tauri::command]
 async fn story_make(app: AppHandle, series: String, count: u32, auto_upload: bool) -> Res<usize> {
     blocking(move || {
+        posted_by_hand(auto_upload)?;
         let _busy = Busy::wait(&format!("Story: {count} part(s)"))?;
         let (s, log) = (Settings::load(), logger(app.clone()));
         let ids = story::queue_parts(&s, &series, count.clamp(1, 10), &log)?;

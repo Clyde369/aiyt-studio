@@ -204,14 +204,20 @@ impl Default for Settings {
     }
 }
 
-/// Write via temp file + rename so a crash mid-save never leaves a half-written file (and lost keys).
+/// Write via temp file + rename so a crash mid-save never leaves a half-written file (and lost keys). Each write has its
+/// own temp file, so two writes of the same file at once never mix their halves.
 pub fn write_atomic(path: &std::path::Path, data: &str) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
     fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
