@@ -10,21 +10,26 @@
   <aside class="sidebar">
     <div class="brand"><img src="icon.png" alt="" /><div><b>AIYT Studio</b><small>Shorts on autopilot</small></div></div>
     <div class="where" id="where" role="status" aria-live="polite"><span class="dot"></span><span id="whereText"></span></div>
-    <nav>
+    <nav aria-label="Main">
+      <div class="nav-group" role="presentation">Overview</div>
       <button data-page="news"><svg viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0c0 6 3 7 3 7H3s3-1 3-7"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>News<b class="unread hidden" id="newsUnread"></b></button>
+      <button data-page="analytics"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Analytics</button>
+      <div class="nav-group" role="presentation">Make</div>
       <button data-page="create" class="active"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.8L20 10l-6.1 1.2L12 17l-1.9-5.8L4 10l6.1-1.2z"/><path d="M19 17v4M17 19h4"/></svg>Create</button>
+      <button data-page="flow"><svg viewBox="0 0 24 24"><path d="M3 8c3-4 6-4 9 0s6 4 9 0"/><path d="M3 16c3-4 6-4 9 0s6 4 9 0"/></svg>Video Factory</button>
+      <button data-page="clips"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>Clips</button>
+      <button data-page="stories"><svg viewBox="0 0 24 24"><path d="M4 4h11a3 3 0 0 1 3 3v13H7a3 3 0 0 1-3-3z"/><path d="M18 7h2v13"/><path d="M8 9h6M8 13h6"/></svg>Stories</button>
       <button data-page="director"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>Director</button>
+      <div class="nav-group" role="presentation">Automate</div>
       <button data-page="autopilot"><svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>Autopilot</button>
       <button data-page="trends"><svg viewBox="0 0 24 24"><path d="M12 2c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-6 1-9z"/></svg>Trends</button>
       <button data-page="research"><svg viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>Niche research</button>
-      <button data-page="clips"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/></svg>Clips</button>
-      <button data-page="flow"><svg viewBox="0 0 24 24"><path d="M3 8c3-4 6-4 9 0s6 4 9 0"/><path d="M3 16c3-4 6-4 9 0s6 4 9 0"/></svg>Video Factory</button>
-      <button data-page="stories"><svg viewBox="0 0 24 24"><path d="M4 4h11a3 3 0 0 1 3 3v13H7a3 3 0 0 1-3-3z"/><path d="M18 7h2v13"/><path d="M8 9h6M8 13h6"/></svg>Stories</button>
-      <button data-page="rebrand"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 14.4l-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z"/><path d="M5 21h14"/></svg>Channel setup</button>
+      <div class="nav-group" role="presentation">Publish</div>
       <button data-page="library"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Library</button>
       <button data-page="published"><svg viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></svg>Published</button>
-      <button data-page="analytics"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Analytics</button>
       <button data-page="comments"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Comments</button>
+      <div class="nav-group" role="presentation">Setup</div>
+      <button data-page="rebrand"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 14.4l-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z"/><path d="M5 21h14"/></svg>Channel setup</button>
       <button data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>Settings</button>
     </nav>
     <div class="remote-banner hidden" id="rmBanner" title="This app is a screen for your PC: everything runs there"></div>
@@ -45,7 +50,7 @@
       <div class="smartBox"></div>
       <div class="card">
         <div class="row between"><label class="lbl" for="topics" style="margin:0">Topics <span class="hint">one per line, each line becomes one short</span></label>
-          <div class="row"><input id="ideaCount" type="number" min="1" max="20" value="5" class="w90" title="How many ideas" /><button id="btnChannelIdeas">✨ Suggest for my channel</button></div></div>
+          <div class="row"><input id="ideaCount" type="number" min="1" max="20" value="5" class="w90" title="How many ideas" /><button id="btnChannelIdeas">Suggest for my channel</button></div></div>
         <p class="note" id="channelAbout" style="margin:6px 0 8px"></p>
         <textarea id="topics" rows="5" placeholder="Why octopuses have three hearts&#10;The deepest hole ever dug&#10;What happens if you stop sleeping"></textarea>
         <div class="grid4">
@@ -63,7 +68,7 @@
     <!-- GROWTH DIRECTOR -->
     <section class="page" id="page-director">
       <header class="row between"><div><h1>Growth Director <span class="hint" id="drChan"></span></h1><p>Watches your niche, writes today's best Shorts for this channel, checks every script before it is made, and learns from your results.</p></div>
-        <button class="primary" id="btnDrBrief" title="Write a new brief revision now (reuses competitor data under 6 hours old)">🧭 Run now</button></header>
+        <button class="primary" id="btnDrBrief" title="Write a new brief revision now (reuses competitor data under 6 hours old)">Run now</button></header>
       <div class="card auto-card" id="drAutoCard">
         <div class="dr-switches">
           <label class="row"><label class="switch"><input type="checkbox" id="drDaily" aria-label="Runs every day" /><span></span></label><span><b>Runs by itself every day</b><br><span class="muted small">06:00 competitors · 06:15 discovery · 06:30 brief · results every 15 min</span></span></label>
@@ -75,16 +80,16 @@
         <div class="note" id="drModeNote"></div>
       </div>
       <div id="drWarn"></div>
-      <div class="card" id="drBestCard"><div class="row between"><h3 style="margin:0">⭐ Today's best pick</h3><span class="muted small" id="drBriefAt"></span></div><div id="drBest" class="muted small" style="margin-top:8px">No brief yet. Press Run now, or leave it on: it writes one every morning at 06:30.</div></div>
+      <div class="card" id="drBestCard"><div class="row between"><h3 style="margin:0">Today's best pick</h3><span class="muted small" id="drBriefAt"></span></div><div id="drBest" class="muted small" style="margin-top:8px">No brief yet. Press Run now, or leave it on: it writes one every morning at 06:30.</div></div>
       <div class="card"><div class="row between"><h3 style="margin:0">Daily brief</h3><span class="muted small" id="drFill"></span></div><div id="drPackages" style="margin-top:8px"></div><div id="drIdeas" class="muted small" style="margin-top:8px"></div></div>
       <div class="grid2" style="align-items:start">
         <div class="card"><div class="row between"><h3 style="margin:0" id="drSigTitle">Signals</h3><span class="muted small" id="drSigNote"></span></div><div id="drSignals" class="muted small" style="margin-top:8px"></div></div>
-        <div class="card"><div class="row between"><h3 style="margin:0">👀 Competitors <span class="hint" id="drCompN"></span></h3><button class="ghost small" id="btnDrFind">Discover now</button></div>
+        <div class="card"><div class="row between"><h3 style="margin:0">Competitors <span class="hint" id="drCompN"></span></h3><button class="ghost small" id="btnDrFind">Discover now</button></div>
           <div class="row" style="margin-top:8px"><input id="drAdd" class="grow" placeholder="Add: channel link, @handle or a video link" /><button id="btnDrAdd">Add</button></div>
           <div id="drComps" style="margin-top:8px"></div></div>
       </div>
-      <div class="card"><h3>📈 Results and experiments <span class="hint">public counts at 1 h, 24 h, 3 days, 7 days; private 7-day report when YouTube has it</span></h3><div id="drResults" class="muted small">Your published shorts appear here as they reach each check.</div></div>
-      <div class="card"><div class="row between"><h3 style="margin:0">💬 Ask the Director</h3><span class="muted small">Answers from this channel's data only, with sources</span></div>
+      <div class="card"><h3>Results and experiments <span class="hint">public counts at 1 h, 24 h, 3 days, 7 days; private 7-day report when YouTube has it</span></h3><div id="drResults" class="muted small">Your published shorts appear here as they reach each check.</div></div>
+      <div class="card"><div class="row between"><h3 style="margin:0">Ask the Director</h3><span class="muted small">Answers from this channel's data only, with sources</span></div>
         <div id="drChat" class="chat"></div>
         <div class="row" style="margin-top:8px"><input id="drQ" class="grow" placeholder="e.g. What should I post this weekend? Why did my last short do worse?" /><button class="primary" id="btnDrAsk">Ask</button></div></div>
       <div class="card"><h3>Channel profile</h3><div id="drProfile" class="muted small">Written with the first brief.</div></div>
@@ -101,9 +106,9 @@
         <label class="lbl" for="flTopic">Topic <span class="hint">leave empty and the AI picks one for this channel (Flow)</span></label>
         <input id="flTopic" maxlength="300" placeholder="e.g. The fake proof of payment trick" />
         <div class="row wrap" style="margin-top:12px">
-          <button class="primary" id="btnFlow">✨ Write script and prompts</button>
+          <button class="primary" id="btnFlow">Write script and prompts</button>
           <span class="small" id="vfCost" aria-live="polite"></span>
-          <button id="vfOpen" data-link="https://flow.google.com/">Open Google Flow ↗</button></div>
+          <button id="vfOpen" data-link="https://flow.google.com/">Open Google Flow</button></div>
         <p class="note" id="vfNote"></p>
       </div>
       <details class="card" id="vfCredits"><summary><b>Flow credits</b> <span class="small muted" id="vfSum"></span></summary>
@@ -189,7 +194,7 @@
         <select id="trCat" style="width:180px" title="YouTube category"><option value="">All categories</option><option value="28">Science &amp; Tech</option><option value="27">Education</option><option value="24">Entertainment</option><option value="23">Comedy</option><option value="20">Gaming</option><option value="17">Sports</option><option value="10">Music</option><option value="15">Pets &amp; Animals</option><option value="26">How-to &amp; Style</option><option value="25">News</option><option value="2">Cars</option><option value="22">People &amp; Blogs</option></select>
         <label class="row muted small"><input type="checkbox" id="trShorts" checked /> Shorts only</label>
         <span class="grow"></span>
-        <button id="btnTrends">Refresh trends</button><button class="primary" id="btnPicks">✨ AI picks for my channel</button>
+        <button id="btnTrends">Refresh trends</button><button class="primary" id="btnPicks">AI picks for my channel</button>
       </div>
       <div id="trPicks"></div>
       <div class="grid2" style="align-items:start"><div class="card"><h3>Rising on Google today</h3><div id="trGoogle" class="muted small">Press Refresh trends.</div></div>
@@ -253,14 +258,14 @@
       <header><h1>Stories</h1><p>Animated story series told in parts. The AI studies the most popular stories in your niche, writes original series with recurring characters, and continues the storyline part after part.</p></header>
       <div id="stSetup"></div>
       <div class="card auto-card" id="stAutoCard">
-        <div class="row between"><div><h3 style="margin:0">🔁 Auto make &amp; publish</h3>
+        <div class="row between"><div><h3 style="margin:0">Auto make &amp; publish</h3>
           <div class="muted small" id="stAutoState">Makes the next part of your current story and publishes it (parts already made but not posted go first), part after part, until YouTube's daily upload limit for this channel. Then it waits and carries on when the limit resets. When a story ends it starts a new one from what is popular. Runs while this app is open.</div></div>
           <label class="switch"><input type="checkbox" id="stAutorun" aria-label="Auto make and publish" /><span></span></label></div>
       </div>
       <div class="card">
         <h3>This channel's stories</h3>
         <div class="grid4">
-          <div><label class="lbl">Story channel <span class="hint">Autopilot and ⚡ then make story parts</span></label><select id="stEnabled"><option value="false">Off</option><option value="true">On</option></select></div>
+          <div><label class="lbl">Story channel <span class="hint">Autopilot then makes story parts</span></label><select id="stEnabled"><option value="false">Off</option><option value="true">On</option></select></div>
           <div><label class="lbl">Style</label><select id="stStyle"><option value="pixel">8-bit pixel art (recommended)</option><option value="fast">Fast: drawn with code</option><option value="slow">Slow: AI pictures</option></select></div>
           <div><label class="lbl">Part length <span class="hint" id="stSecsOut"></span></label><input type="range" id="stSecs" min="20" max="90" step="5" /></div>
           <div><label class="lbl">Parts per story</label><input type="number" id="stParts" min="1" max="50" class="w90" /></div>
@@ -274,7 +279,7 @@
       </div>
       <div class="card">
         <h3 style="margin:0 0 8px">Popular stories in your niche</h3>
-        <div class="row wrap"><input id="stNiche" class="grow" placeholder="Story niche, e.g. home energy comedy (empty = the AI works it out from your channel)" /><button class="primary" id="btnStResearch">🔍 Find popular stories</button></div>
+        <div class="row wrap"><input id="stNiche" class="grow" placeholder="Story niche, e.g. home energy comedy (empty = the AI works it out from your channel)" /><button class="primary" id="btnStResearch">Find popular stories</button></div>
         <div id="stResearch" class="muted small" style="margin-top:8px">Find out which stories are getting the most views in your niche, and get original series ideas inspired by them.</div>
       </div>
       <div class="card">
@@ -298,7 +303,7 @@
         </div>
       </div>
       <div class="card">
-        <div class="row between"><h3 style="margin:0">2 · Pick the niche</h3><button class="primary" id="btnNiches">✨ Find the best niches for me</button></div>
+        <div class="row between"><h3 style="margin:0">2 · Pick the niche</h3><button class="primary" id="btnNiches">Find the best niches for me</button></div>
         <p class="note" style="margin:6px 0 10px">The AI shortlists niches, checks each against this month's real Shorts, and scores the chance a new channel grows and earns.</p>
         <div id="wzNiches" class="niche-grid"></div>
         <div class="row wrap"><input id="rbNiche" class="grow" placeholder="…or type a niche, e.g. luxury cars, true crime, AI tools" />
@@ -324,7 +329,7 @@
         <div class="seg small" id="libFilter">
           <button data-f="all" class="active">All</button><button data-f="progress">In progress</button><button data-f="draft">Ready to post</button><button data-f="failed">Failed</button>
         </div>
-        <div class="row">
+        <div class="row wrap">
           <span class="muted small" id="capInfo"></span><span class="muted" id="selCount">0 selected</span><button class="ghost" id="selAll" title="Select every short ready to post">All</button><button class="ghost" id="selHalf" title="Select the older half (post the rest later)">Half</button><button class="ghost" id="selNone">None</button>
           <input type="datetime-local" id="libStart" title="First post" />
           <select id="libPerDay" title="Posts per day"><option value="1">1/day</option><option value="2" selected>2/day</option><option value="3">3/day</option><option value="4">4/day</option></select>
@@ -363,11 +368,11 @@
     <section class="page" id="page-analytics">
       <header class="row between"><div><h1>Analytics</h1><p>How your channel is doing, with estimated Shorts revenue. Numbers come from YouTube; revenue is an estimate from your RPM setting.</p></div>
         <button class="primary" id="btnAnalytics">Refresh</button></header>
-      <div class="card" id="allCard"><div class="row between"><h3 style="margin:0">📺 All your channels</h3><button class="ghost small" id="btnAll">Refresh</button></div>
+      <div class="card" id="allCard"><div class="row between"><h3 style="margin:0">All your channels</h3><button class="ghost small" id="btnAll">Refresh</button></div>
         <div id="allBody" class="muted small" style="margin-top:8px">Loading every channel…</div></div>
       <div class="card" id="monCard"><span class="muted small">Loading your progress…</span></div>
       <div class="card" id="formulaCard">
-        <div class="row between"><h3 style="margin:0">🧪 Your winning formula <span class="hint">what your best shorts have in common, and more shorts made exactly that way</span></h3>
+        <div class="row between"><h3 style="margin:0">Your winning formula <span class="hint">what your best shorts have in common, and more shorts made exactly that way</span></h3>
           <button class="primary" id="btnFormula">Analyse my best shorts</button></div>
         <div id="formulaBody" class="muted small" style="margin-top:8px">Ranks every short by views per day, adds retention and what viewers comment, and compares your best with your weakest to find the exact formula: title, opening line, structure, length, pacing, tone and visuals.</div>
       </div>
@@ -500,7 +505,7 @@
       <label class="lbl">Title</label><input id="mTitle" maxlength="100" />
       <label class="lbl">Description</label><textarea id="mDesc" rows="6"></textarea>
       <label class="lbl">Tags <span class="hint">comma separated</span></label><textarea id="mTags" rows="3"></textarea>
-      <div class="row" id="mWriteRow" style="margin-top:10px"><input id="mAbout" maxlength="600" placeholder="What is in it? (optional)" aria-label="What is in the video" /><button id="mWrite">✨ Write them for me</button></div>
+      <div class="row" id="mWriteRow" style="margin-top:10px"><input id="mAbout" maxlength="600" placeholder="What is in it? (optional)" aria-label="What is in the video" /><button id="mWrite">Write them for me</button></div>
       <div id="mPack" class="pack"></div>
       <p class="note err" id="mError"></p>
       <div class="row end"><button id="mDownload" class="ghost hidden">⬇ Save to this Mac</button><button id="mYoutube" class="ghost hidden">Open on YouTube</button><button class="primary" id="mSave">Save</button></div>
@@ -513,7 +518,7 @@
   </div></div></div>
 
   <div class="modal hidden" id="quickModal"><div class="modal-box quick-box"><div class="modal-form">
-    <div class="row between"><h3 style="margin:0" id="qTitle">⚡ Make 3 shorts now</h3><button class="ghost" id="qClose">✕</button></div>
+    <div class="row between"><h3 style="margin:0" id="qTitle">Make 3 shorts now</h3><button class="ghost" id="qClose">✕</button></div>
     <div id="qStart">
       <p class="muted">Picks the 3 best topics from what is most popular in this channel's niche right now, then makes them with the right tags, look, music and call to action.</p>
       <label class="row" style="margin:10px 0"><input type="checkbox" id="qAuto" /><span><b>Auto-upload</b>: publish each one as soon as it is made (skip review)</span></label>
