@@ -1535,7 +1535,7 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         let mut held = script.clone();
         let mut issues = held["issues"].as_array().cloned().unwrap_or_default();
         issues.retain(|i| i["kind"] != "narration");
-        issues.push(json!({"severity": "blocker", "kind": "narration", "message": why}));
+        issues.push(json!({"severity": "blocker", "kind": "narration", "reason": why}));
         held["issues"] = issues.into();
         if said.is_empty() {
             if let Some(d) = held["description"].as_str() {
@@ -1951,5 +1951,5 @@ fn clips_without_their_narration_wait_for_the_user() {
     assert!(narration_gap(3, 0).unwrap().contains("0 of 3"));
     assert!(narration_gap(3, 2).is_some());
     assert!(narration_gap(2, 2).is_none());
-    assert!(crate::director::has_blocker(&json!({"issues": [{"severity": "blocker", "kind": "narration", "message": "x"}]})));
+    assert!(crate::director::has_blocker(&json!({"issues": [{"severity": "blocker", "kind": "narration", "reason": "x"}]})));
 }
