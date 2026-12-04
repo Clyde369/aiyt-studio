@@ -41,6 +41,8 @@ pub struct Source {
     /// you | watch | own_channel | ccby_search
     pub from: String,
     pub added: u64,
+    /// The engine refused it or failed on it (Unix seconds): tried again a day later, not every turn.
+    pub failed_at: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -214,8 +216,10 @@ fn confirm(id: &str, confirm_id: &str) -> Result<()> {
 /// Whether a source may be cut into Shorts, and why not.
 pub fn clearance(s: &Source) -> (bool, String) {
     match (s.kind.as_str(), s.rights.as_str()) {
-        (_, "authorized") if s.authorized_by.trim().is_empty() => (false, "Authorized by whom? Add the creator and where they agreed".into()),
-        ("file", "own" | "ccby" | "authorized") => (true, String::new()),
+        (_, "authorized") if s.authorized_by.trim().chars().count() < 3 => (false, "Authorized by whom? Add the creator and where they agreed".into()),
+        ("file", "ccby") => (false, "Creative Commons needs the YouTube link, so the licence can be checked and credited".into()),
+        ("file", "own" | "authorized") => (true, String::new()),
+        ("url", "own" | "ccby") if video_id(&s.path_or_url).is_none() => (false, "Only YouTube links can be checked: download the VOD (Twitch, Kick…) and add the file instead".into()),
         ("url", "own") if s.verified => (true, String::new()),
         ("url", "own") => (false, "Not confirmed as a video on one of your linked channels".into()),
         ("url", "ccby") if s.verified => (true, String::new()),
@@ -320,7 +324,8 @@ fn vod_source(p: &Project, s: &Source) -> VodSource {
 
 /// Analyzes up to `max` cleared sources not analyzed yet. Returns the errors (per source).
 fn analyze_new(p: &mut Project, s: &Settings, engine: &dyn Engine, max: usize, log: &dyn Fn(&str)) -> Vec<String> {
-    let todo: Vec<Source> = p.sources.iter().filter(|x| x.cleared && !p.reports.iter().any(|r| r.source.path_or_url == x.path_or_url))
+    let t = now();
+    let todo: Vec<Source> = p.sources.iter().filter(|x| x.cleared && t >= x.failed_at + 86400 && !p.reports.iter().any(|r| r.source.path_or_url == x.path_or_url))
         .filter(|x| x.kind != "file" || Path::new(&x.path_or_url).exists()).take(max).cloned().collect();
     let mut errs = vec![];
     for src in todo {
@@ -331,7 +336,12 @@ fn analyze_new(p: &mut Project, s: &Settings, engine: &dyn Engine, max: usize, l
                 r.source = vod_source(p, &src);
                 p.reports.push(r);
             }
-            Err(e) => errs.push(format!("{}: {e:#}", src.title.chars().take(60).collect::<String>())),
+            Err(e) => {
+                if let Some(x) = p.sources.iter_mut().find(|x| x.id == src.id) {
+                    (x.failed_at, x.note) = (t, format!("{e:#}"));
+                }
+                errs.push(format!("{}: {e:#}", src.title.chars().take(60).collect::<String>()));
+            }
         }
     }
     errs
@@ -718,8 +728,8 @@ pub async fn faceless_watch(app: AppHandle, channel_id: String, path: String, ri
             if !Path::new(path.trim()).is_dir() {
                 bail!("that folder was not found");
             }
-            if !["own", "ccby", "authorized"].contains(&rights.as_str()) || rights == "authorized" && authorized_by.trim().is_empty() {
-                bail!("choose the rights for files in this folder (an authorized creator needs a name)");
+            if !["own", "authorized"].contains(&rights.as_str()) || rights == "authorized" && authorized_by.trim().chars().count() < 3 {
+                bail!("choose the rights for files in this folder: your own, or authorized (with who and how)");
             }
             p.watch = Some(Watch { path: path.trim().into(), rights, authorized_by: authorized_by.trim().into(), genre: genre.trim().into() });
             Ok(scan_watch(p))

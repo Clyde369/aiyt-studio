@@ -111,8 +111,12 @@ fn a_hot_genre_with_only_identifying_links_stays_blocked() {
 
 #[test]
 fn rights_gates_and_references_are_not_sources() {
-    let c = |kind: &str, rights: &str, by: &str, verified: bool| clearance(&Source { kind: kind.into(), rights: rights.into(), authorized_by: by.into(), verified, ..Default::default() }).0;
-    assert!(c("file", "own", "", false) && c("file", "ccby", "", false) && c("file", "authorized", "Streamer X, Discord 3 May", false));
+    let c = |kind: &str, rights: &str, by: &str, verified: bool| clearance(&Source { kind: kind.into(), path_or_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(), rights: rights.into(), authorized_by: by.into(), verified, ..Default::default() }).0;
+    assert!(c("file", "own", "", false) && c("file", "authorized", "Streamer X, Discord 3 May", false));
+    assert!(!c("file", "ccby", "", false), "CC BY needs the YouTube link");
+    let link = |u: &str, rights: &str| clearance(&Source { kind: "url".into(), path_or_url: u.into(), rights: rights.into(), verified: true, ..Default::default() });
+    assert!(link("https://youtu.be/dQw4w9WgXcQ", "ccby").0);
+    assert!(!link("https://www.twitch.tv/videos/123", "own").0 && link("https://kick.com/x/videos/1", "ccby").1.contains("add the file"));
     assert!(!c("file", "authorized", " ", false), "an authorization needs a who");
     assert!(!c("url", "none", "", false) && !c("url", "authorized", "X", true), "a pasted link only identifies a source");
     assert!(!c("url", "ccby", "", false) && c("url", "ccby", "", true), "CC BY only once YouTube confirms it");
@@ -259,4 +263,30 @@ fn links_name_their_video() {
     assert_eq!(video_id("https://youtu.be/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
     assert_eq!(video_id("https://youtube.com/live/dQw4w9WgXcQ?si=x").as_deref(), Some("dQw4w9WgXcQ"));
     assert_eq!(video_id("https://instagram.com/reel/DgJa2-UPeiL"), None);
+}
+
+#[test]
+fn a_refused_source_is_not_analyzed_every_turn() {
+    struct Refuse(RefCell<usize>);
+    impl Engine for Refuse {
+        fn analyze(&self, _s: &Settings, _src: &VodSource, _o: &VodOpts, _log: &dyn Fn(&str)) -> Result<VodReport> {
+            *self.0.borrow_mut() += 1;
+            anyhow::bail!("Creative Commons needs the YouTube link")
+        }
+        fn make(&self, _s: &Settings, _r: &VodReport, _p: &[usize], _o: &VodOpts, _log: &dyn Fn(&str)) -> Result<Vec<String>> {
+            panic!("nothing to make")
+        }
+    }
+    let r = root("refused");
+    let (mut p, _) = ready(&r, A, &[95.0]);
+    apply(&mut p, A).unwrap();
+    pilot_start(&mut p, &Settings::default(), &Mock::new(&[]), A, &|_| {}).unwrap();
+    set_mode(&mut p, "auto", false, A).unwrap();
+    add_source(&mut p, file_source(&r, "refused.mp4")).unwrap();
+    let e = Refuse(RefCell::new(0));
+    for _ in 0..3 {
+        assert!(auto_turn(&mut p, &Settings::default(), &e, 3, &|_| {}, &|t| t.to_vec(), &|_, _| {}).unwrap().is_empty());
+    }
+    assert_eq!(*e.0.borrow(), 1);
+    assert!(p.sources.iter().any(|s| s.note.contains("Creative Commons needs")));
 }

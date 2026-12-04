@@ -3,7 +3,7 @@
    the app once a project is open (switching channels reloads the page; the open project comes back by its own id). */
 const FX = { started: false, id: '', p: null, step: 0, list: [], ranked: null, cancelArm: false, busy: '' };
 const FX_STEPS = ['Channel', 'Sources', 'Rank', 'Direction', 'Brand & drafts', 'Review', 'Pilot', 'Publishing'];
-const FX_RIGHTS = [['own', 'My own recording or an official export of my upload'], ['authorized', 'A file from a creator who authorized me'], ['ccby', 'CC BY (credit the creator)'], ['none', 'Only identifies the source (no rights)']];
+const FX_RIGHTS = [['own', 'My own recording or an official export of my upload'], ['authorized', 'A file from a creator who authorized me'], ['ccby', 'CC BY YouTube link (credited)'], ['none', 'Only identifies the source (no rights)']];
 const FX_LENGTHS = [['15-30', '15–30 s'], ['30-45', '30–45 s'], ['45-60', '45–60 s'], ['60-90', '60–90 s']];
 const fxIcon = {
   lock: '<svg class="fx-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
@@ -168,7 +168,7 @@ function fxStepSources(p) {
   const w = p.watch || {};
   const refs = arr(p.references);
   const st = p.style || null;
-  const rightsSel = (id, v) => `<select id="${id}">${FX_RIGHTS.map(([k, t]) => `<option value="${k}" ${k === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+  const rightsSel = (id, v, watch) => `<select id="${id}">${FX_RIGHTS.filter(([k]) => !watch || k === 'own' || k === 'authorized').map(([k, t]) => `<option value="${k}" ${k === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const chans = FX.list.map((c) => `<option value="${esc(c.id)}" ${c.id === p.ownChannel ? 'selected' : ''}>${esc(c.title || c.id)}</option>`).join('');
   return `
     <div class="ap-cols">
@@ -192,7 +192,7 @@ function fxStepSources(p) {
         <details class="ap-more" ${w.path ? 'open' : ''}><summary>Watched folder <span class="muted small">for Fully automatic</span></summary>
           <p class="muted small">New video files dropped in this folder become sources with the rights you pick here.</p>
           <div class="grid2"><div><label class="lbl" for="fxWPath">${fxIcon.folder} Folder</label><input id="fxWPath" value="${esc(w.path || '')}" placeholder="e.g. /Users/you/Movies/Streams" /></div>
-            <div><label class="lbl" for="fxWRights">Rights for its files</label>${rightsSel('fxWRights', w.rights || 'own')}</div>
+            <div><label class="lbl" for="fxWRights">Rights for its files</label>${rightsSel('fxWRights', w.rights || 'own', true)}</div>
             <div><label class="lbl" for="fxWBy">Authorized by <span class="hint">authorized files only</span></label><input id="fxWBy" value="${esc(w.authorizedBy || '')}" /></div>
             <div><label class="lbl" for="fxWGenre">Game / genre</label><input id="fxWGenre" value="${esc(w.genre || '')}" /></div></div>
           <div class="row end">${w.path ? '<button class="ghost" id="fxWOff">Stop watching</button>' : ''}<button id="fxWSave" ${fxDisabled()}>Watch this folder</button></div>
@@ -280,7 +280,8 @@ function fxStepDrafts(p) {
           return `<li class="fx-pickrow"><div class="ap-slot"><time>${fxTime(k.start)}</time><span class="ap-arm ${i < 3 ? 'hit' : ''}">${i < 3 ? 'Preview' : 'Pilot'}</span>
             <span class="ap-slot-title">${esc(fxSourceTitle(p, k.source))} · ${fxTime(k.start)}–${fxTime(k.end)}</span><span class="ap-slot-status">fit ${Math.round(k.fit)}${j ? ` · ${esc(fxStateName[j.state] || j.state)}` : ''}</span></div>
             <div class="fx-chips">${arr(k.evidence).concat(arr(k.reasons)).slice(0, 6).map((e) => `<span class="ap-arm">${esc(typeof e === 'string' ? e : e.label || e.kind || JSON.stringify(e))}</span>`).join('')}</div>
-            ${arr(k.commentary).length ? `<p class="muted small">Original commentary: ${arr(k.commentary).map((c) => esc(typeof c === 'string' ? c : c.text || c.line || JSON.stringify(c))).join(' · ')}</p>` : ''}</li>`;
+            ${k.cut && typeof k.cut === 'string' ? `<p class="muted small">Cut: ${esc(k.cut)}</p>` : ''}
+            ${arr(k.commentary).length ? `<p class="muted small">Original commentary: ${arr(k.commentary).map((c) => (typeof c === 'string' ? esc(c) : c.line ? esc(c.line) : `at ${fxTime(+c.at || 0)}${c.say || c.idea ? ` (${esc(c.say || c.idea)})` : ''}`)).join(' · ')}${arr(k.commentary).some((c) => c && c.at != null && !c.line) ? ' <span>· lines are written when it is made</span>' : ''}</p>` : ''}</li>`;
         }).join('')}</ol>` : ''}
       </section>
     </div>
@@ -366,7 +367,7 @@ function fxBind(p) {
   $$('#fxKind button', body).forEach((b) => (b.onclick = () => {
     kind = b.dataset.k;
     $$('#fxKind button', body).forEach((x) => x.classList.toggle('active', x === b));
-    $('#fxPath').placeholder = kind === 'file' ? 'Path to a video file on this computer' : 'Link to your own video, a CC BY video, or one that only identifies the source';
+    $('#fxPath').placeholder = kind === 'file' ? 'Path to a video file on this computer' : 'YouTube link: your own video, a CC BY video, or one that only identifies the source';
   }));
   if ($('#fxRights')) $('#fxRights').onchange = (e) => $('#fxByRow').classList.toggle('hidden', e.target.value !== 'authorized');
   if ($('#fxAddSrc')) $('#fxAddSrc').onclick = () => fxCall('faceless_source_add', { source: { kind, pathOrUrl: $('#fxPath').value.trim(), rights: $('#fxRights').value, authorizedBy: $('#fxBy').value.trim(), genre: $('#fxGenre').value.trim(), title: '' } }).then(() => toast('Source added')).catch(() => {});
