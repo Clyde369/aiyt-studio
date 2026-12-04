@@ -67,6 +67,14 @@ pub struct JobState {
     pub by_hand: bool,
     /// Posted by the autopilot (not by you): a queued upload checks YouTube again before it goes up.
     pub auto_post: bool,
+    /// Clips of a long video or stream VOD: its analysis folder under _sources (empty = an ordinary clip), the 9:16
+    /// layout (crop | blur | split) and facecam corner for split (tl | tr | bl | br).
+    pub vod: String,
+    pub layout: String,
+    pub corner: String,
+    /// Why it may be clipped (own | ccby | authorized) and, if authorized, by whom and how.
+    pub rights: String,
+    pub permission: String,
 }
 
 /// Job ids come from the UI; only allow plain folder names inside the output folder.
@@ -136,7 +144,7 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     (st.made_on, st.made_with) = (crate::remote::host_name(), engines(s, &st, &job_dir(id)?));
     save_state(id, &st)?;
     let started = std::time::Instant::now();
-    let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if crate::flow::own_sound(&job_dir(id)?) { crate::flow::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else { build_clip(s, id, &st, log) };
+    let result = if crate::story::is_story(&job_dir(id)?) { crate::story::build(s, id, log) } else if crate::flow::own_sound(&job_dir(id)?) { crate::flow::build(s, id, log) } else if st.source_url.is_empty() { build_steps(s, id, &st, log) } else if !st.vod.is_empty() { crate::vod::build(s, id, log) } else { build_clip(s, id, &st, log) };
     if let Ok(now) = load_state(id) {
         st.topic = now.topic; // your own video is named after what is said in it
     }

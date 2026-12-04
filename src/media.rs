@@ -398,9 +398,14 @@ fn ass_color(hex: &str, default: &str) -> String {
 }
 
 fn house_ass(s: &Settings, hook: &str, segments: &[(f64, f64, String)], dur: f64, cta: Option<(f64, f64)>) -> String {
+    house_ass_at(s, hook, segments, dur, cta, 560)
+}
+
+/// `house_ass` with the captions `margin_v` pixels above the bottom (moved to keep clear of on-screen game text).
+fn house_ass_at(s: &Settings, hook: &str, segments: &[(f64, f64, String)], dur: f64, cta: Option<(f64, f64)>, margin_v: u32) -> String {
     let accent = ass_color(&s.style_accent, "&H0000D4FF");
     let banner = ass_color(&s.style_hook_color, "&H00552DFF");
-    let caption = "Style: Default,Arial Black,92,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,3,2,60,60,560,1";
+    let caption = format!("Style: Default,Arial Black,92,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,3,2,60,60,{margin_v},1");
     // White text on a solid brand-coloured box (BorderStyle 3), pinned to the top.
     let hook_style = format!("Style: Hook,Arial Black,74,&H00FFFFFF,&H000000FF,{banner},&H00000000,-1,0,0,0,100,100,0,0,3,22,0,8,80,80,230,1");
     let mut events = caption_events(segments, &accent);
@@ -470,6 +475,20 @@ pub fn clip_ass(s: &Settings, hook: &str, intro: &str, intro_dur: f64, speech: &
     house_ass(s, hook, &segs, dur, None)
 }
 
+/// Captions for a clip with narration lines (start, end, text in clip seconds): each line while it is spoken, the
+/// original speech in between, `margin_v` from the bottom.
+pub fn clip_ass_lines(s: &Settings, hook: &str, lines: &[(f64, f64, String)], speech: &[(f64, f64, String)], dur: f64, margin_v: u32) -> String {
+    let mut segs: Vec<(f64, f64, String)> = lines.to_vec();
+    segs.extend(
+        speech
+            .iter()
+            .filter(|x| x.0 < dur && !crate::tools::is_cue(&x.2) && !lines.iter().any(|l| x.0 < l.1 && l.0 < x.1))
+            .map(|(a, b, t)| (*a, b.min(dur), t.clone())),
+    );
+    segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    house_ass_at(s, hook, &segs, dur, None, margin_v)
+}
+
 /// `cut.mp4` from clip_1.mp4 … clip_n.mp4: one after the other with their own sound, at an even loudness. `fill` = cut to
 /// full-screen vertical; else nothing is cut off (one video keeps its shape, several get bars). `mute`: the length of each
 /// clip that has no sound (0 = it has): it gets silence.
@@ -500,18 +519,61 @@ pub fn join_clips(s: &Settings, dir: &Path, n: usize, fill: bool, mute: &[f64]) 
 /// `short.mp4` from `cut.mp4`: blurred full-screen backdrop, original framed in the middle, captions on top,
 /// and the AI intro (`voice.wav`, if any) over the start with the original audio ducked underneath.
 pub fn render_clip(s: &Settings, dir: &Path, intro_dur: f64, dur: f64) -> Result<()> {
-    let mut args: Vec<String> = vec!["-i".into(), "cut.mp4".into()];
-    let mut filter = format!(
-        "[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,eq=brightness=-0.12[bg];\
-         [b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={FPS},ass=captions.ass[v]"
-    );
+    render_clip_framed(s, dir, intro_dur, dur, &frame("blur", ""))
+}
+
+/// The 9:16 picture (`[f]`) from a landscape video (`[0:v]`). crop (or center): cropped to the middle. split: the gameplay on top
+/// and the facecam corner (tl | tr | bl | br, about a third of the width and height) below it. Anything else: the whole
+/// frame over a blurred copy of itself.
+pub fn frame(layout: &str, corner: &str) -> String {
+    const TOP: u32 = H * 3 / 5;
+    match layout {
+        "crop" | "center" => format!("[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[f]"),
+        "split" => {
+            let at = match corner { "tl" => "0:0", "tr" => "iw-ow:0", "bl" => "0:ih-oh", _ => "iw-ow:ih-oh" };
+            format!(
+                "[0:v]split[g][c];[g]scale={W}:{TOP}:force_original_aspect_ratio=increase,crop={W}:{TOP}[top];\
+                 [c]crop=trunc(iw*0.15)*2:trunc(ih*0.15)*2:{at},scale={W}:{b}:force_original_aspect_ratio=increase,crop={W}:{b}[cam];[top][cam]vstack[f]",
+                b = H - TOP
+            )
+        }
+        _ => format!(
+            "[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,eq=brightness=-0.12[bg];\
+             [b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[f]"
+        ),
+    }
+}
+
+/// `render_clip` with the picture laid out by `frame` (a filter from `[0:v]` to `[f]`).
+pub fn render_clip_framed(s: &Settings, dir: &Path, intro_dur: f64, dur: f64, frame: &str) -> Result<()> {
+    let intro: Vec<(f64, f64, String)> = if intro_dur > 0.0 && dir.join("voice.wav").exists() { vec![(0.0, intro_dur, "voice.wav".into())] } else { vec![] };
+    render_narrated(s, dir, dur, frame, &intro)
+}
+
+/// The audio filter for `voices` (start, length, file; inputs 1..n): the source sound ducked to 22% while each speaks.
+pub fn narration_mix(voices: &[(f64, f64, String)]) -> String {
     let st = "aformat=sample_rates=48000:channel_layouts=stereo";
-    let audio = if intro_dur > 0.0 && dir.join("voice.wav").exists() {
-        args.extend(["-i".into(), "voice.wav".into()]);
-        filter += &format!(";[0:a]volume='if(lt(t,{intro_dur:.2}),0.22,1)':eval=frame,{st}[o];[1:a]{st}[i];[o][i]amix=inputs=2:duration=first:normalize=0[a]");
-        "[a]".to_string()
-    } else {
+    let duck = voices.iter().map(|(a, l, _)| format!("between(t,{a:.2},{:.2})", a + l)).collect::<Vec<_>>().join("+");
+    let mut f = format!(";[0:a]volume='if({duck},0.22,1)':eval=frame,{st}[o]");
+    for (k, (a, _, _)) in voices.iter().enumerate() {
+        f += &format!(";[{}:a]adelay={}:all=1,{st}[n{k}]", k + 1, (a * 1000.0).round() as u64);
+    }
+    f + &format!(";[o]{}amix=inputs={}:duration=first:normalize=0[a]", (0..voices.len()).map(|k| format!("[n{k}]")).collect::<String>(), voices.len() + 1)
+}
+
+/// `short.mp4` from `cut.mp4`: the picture laid out by `frame`, captions on top, and each narration voice over the
+/// source sound, which is ducked underneath it.
+pub fn render_narrated(s: &Settings, dir: &Path, dur: f64, frame: &str, voices: &[(f64, f64, String)]) -> Result<()> {
+    let mut args: Vec<String> = vec!["-i".into(), "cut.mp4".into()];
+    let mut filter = format!("{frame};[f]setsar=1,fps={FPS},ass=captions.ass[v]");
+    let audio = if voices.is_empty() {
         "0:a?".to_string()
+    } else {
+        for (_, _, f) in voices {
+            args.extend(["-i".into(), f.clone()]);
+        }
+        filter += &narration_mix(voices);
+        "[a]".to_string()
     };
     args.extend(["-filter_complex".into(), filter, "-map".into(), "[v]".into(), "-map".into(), audio, "-t".into(), format!("{dur:.2}")]);
     encode(s, dir, args, &["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "short.mp4"])
@@ -647,6 +709,35 @@ mod tests {
         assert!(lines[0].ends_with("OCTOPUSES HAVE"));
         assert!(!ass.contains("{TWO}") && ass.contains("TWO PUMP"));
         assert_eq!(ts(3725.5), "1:02:05.50");
+    }
+
+    #[test]
+    fn layouts_make_a_9_16_picture() {
+        assert_eq!(frame("center", "tl"), "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[f]");
+        let split = |c: &str| frame("split", c);
+        for (c, at) in [("tl", ":0:0,"), ("tr", ":iw-ow:0,"), ("bl", ":0:ih-oh,"), ("br", ":iw-ow:ih-oh,")] {
+            let f = split(c);
+            assert!(f.contains(&format!("crop=trunc(iw*0.15)*2:trunc(ih*0.15)*2{at}")), "{f}");
+            assert!(f.contains("crop=1080:1152[top]") && f.contains("crop=1080:768[cam]") && f.ends_with("[top][cam]vstack[f]"), "{f}");
+        }
+        assert_eq!(split("??"), split("br"));
+        // Blurred fill: the picture the clips always had, and the default for anything unknown.
+        let blur = frame("blur", "");
+        assert!(blur.contains("boxblur=24:2") && blur.ends_with("overlay=(W-w)/2:(H-h)/2[f]"));
+        assert_eq!(frame("", ""), blur);
+        assert!([frame("center", ""), split("tl"), blur].iter().all(|f| f.starts_with("[0:v]") && f.matches("[f]").count() == 1));
+        assert_eq!(frame("crop", ""), frame("center", ""));
+    }
+
+    #[test]
+    fn narration_ducks_the_source_sound() {
+        let v = vec![(0.0, 2.5, "nar-0/voice.wav".to_string()), (10.0, 3.0, "nar-1/voice.wav".to_string())];
+        let mix = narration_mix(&v);
+        assert!(mix.starts_with(";[0:a]volume='if(between(t,0.00,2.50)+between(t,10.00,13.00),0.22,1)':eval=frame"), "{mix}");
+        assert!(mix.contains("[1:a]adelay=0:all=1") && mix.contains("[2:a]adelay=10000:all=1"), "{mix}");
+        assert!(mix.ends_with("[o][n0][n1]amix=inputs=3:duration=first:normalize=0[a]"), "{mix}");
+        let ass = clip_ass_lines(&Settings::default(), "Hook", &[(2.0, 4.0, "Narrated line".into())], &[(1.0, 3.0, "overlaps".into()), (5.0, 6.0, "after".into())], 8.0, 420);
+        assert!(ass.contains(",60,60,420,1") && ass.contains("NARRATED") && ass.contains("AFTER") && !ass.contains("OVERLAPS"), "{ass}");
     }
 }
 

@@ -22,7 +22,7 @@ function endSession() {
 }
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
 // Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
-const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
+const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
 // The PC's automation settings stay its own: while it is off nobody changes them here (this Mac runs its copied plan).
 const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
 const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
@@ -174,7 +174,7 @@ function toast(msg, isErr) {
 
 // Making/uploading shorts uses the CPU, GPU and your upload quota, so those wait their turn in the app's queue
 // (one at a time, for any channel). Everything else (research, trends, analytics, previews…) runs alongside.
-const HEAVY = new Set(['generate', 'autopilot', 'upload', 'make_clips', 'retry_job', 'auto_run_now', 'story_make', 'quick_batch', 'formula_make', 'flow_make']);
+const HEAVY = new Set(['generate', 'autopilot', 'upload', 'make_clips', 'vod_analyze', 'vod_make', 'retry_job', 'auto_run_now', 'story_make', 'quick_batch', 'formula_make', 'flow_make']);
 let heavyRunning = 0;
 async function call(cmd, args = {}, { quiet } = {}) {
   const heavy = HEAVY.has(cmd);
@@ -577,6 +577,7 @@ function saveSoon() {
 }
 async function flushSave() {
   clearTimeout(saveTimer);
+  if (REMOTE && fallback) return; // settings live on the PC: while it is off, work here goes ahead without saving them
   await call('save_settings', { settings });
 }
 
@@ -1030,11 +1031,12 @@ $('#btnPostAll').onclick = async () => {
 };
 
 /* ---------- clips ---------- */
-let clipSrc = 'youtube', clipList = [], clipPicked = new Set();
+let clipSrc = 'youtube', clipList = [], clipPicked = new Set(), vod = null;
 const CLIP_NOTES = {
   youtube: 'Only videos marked Creative Commons (CC BY) are shown. They may be reused, even commercially, with credit, which is added to the description automatically. YouTube still expects real changes before reused footage can earn: every clip gets a new hook, AI intro, subtitles and framing. Review each one before posting.',
   twitch: 'Twitch clips belong to the streamer. Only use them with permission (many streamers welcome clippers) or from your own channel. Needs a free Twitch app in Settings.',
   link: 'Paste Twitch or Kick clip links (or YouTube videos you have rights to), one per line. Only use clips you have permission to use.',
+  vod: 'Streams and videos of up to about 10 hours. Find clips reads the sound, chat replay, captions, scene changes and on-screen HUD text to rank moments by fit, without AI, and never downloads a whole video. Clip only your own footage, Creative Commons (CC BY) from YouTube, or a file the creator gave you: the reason is checked, kept with each clip and credited in its description.',
 };
 const linkItems = () => $('#clipLinks').value.split('\n').map((s) => s.trim()).filter(Boolean).map((url) => ({ url, title: '', channel: '' }));
 function updateClipSel() {
@@ -1046,9 +1048,13 @@ function setClipSrc(src) {
   $('#srcYoutube').classList.toggle('hidden', src !== 'youtube');
   $('#srcTwitch').classList.toggle('hidden', src !== 'twitch');
   $('#srcLink').classList.toggle('hidden', src !== 'link');
-  $('#permRow').classList.toggle('hidden', src === 'youtube');
-  $('#clipResults').classList.toggle('hidden', src === 'link');
-  $('#clipFilters').classList.toggle('hidden', src === 'link');
+  $('#srcVod').classList.toggle('hidden', src !== 'vod');
+  if (src === 'vod') vodForm();
+  $('#vodBox').classList.toggle('hidden', src !== 'vod' || !vod);
+  $('#clipBar').classList.toggle('hidden', src === 'vod');
+  $('#permRow').classList.toggle('hidden', src === 'youtube' || src === 'vod');
+  $('#clipResults').classList.toggle('hidden', src === 'link' || src === 'vod');
+  $('#clipFilters').classList.toggle('hidden', src === 'link' || src === 'vod');
   $('#fLen').disabled = src !== 'youtube';
   clipNext = '';
   $('#clipNote').textContent = CLIP_NOTES[src];
@@ -1156,6 +1162,131 @@ $('#btnMakeClips').onclick = () => {
   task(`Making ${items.length} clip short(s)…`, async () => {
     const n = await call('make_clips', { items, tags: splitTags($('#clipTags').value), per: +$('#clipPer').value });
     toast(`${n}/${items.length} clips ready. Review them in the Library before posting.`);
+  });
+};
+
+/* Long video / stream VOD: rights first, then Find clips ranks the moments (no AI), you nudge and hear them, then
+   Make selected cuts only those. The clips are for the channel picked in the sidebar. */
+const clock = (t) => ((t = Math.round(t)) >= 3600 ? `${Math.floor(t / 3600)}:${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}` : mmss(t));
+const vodRight = () => ($('input[name="vodRight"]:checked') || {}).value || '';
+const GOOD_EVIDENCE = new Set(['clear hook', 'payoff', 'strong reaction', 'HUD confirmed', 'chat spike', 'fits your niche', 'room for narration']);
+const PLAY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>', STOP_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7z"/></svg>';
+let vodKind = 'file', vodAudio = null;
+function vodForm() {
+  $$('#vodKind button').forEach((b) => b.classList.toggle('active', b.dataset.kind === vodKind));
+  $('#vodDrop').classList.toggle('hidden', vodKind !== 'file');
+  $('#vodUrl').classList.toggle('hidden', vodKind !== 'url');
+  $('#vodWho').classList.toggle('hidden', vodRight() !== 'authorized');
+  $('#vodCornerBox').classList.toggle('hidden', $('#vodLayout').value !== 'split');
+  const long = $('#vodLong').checked;
+  $('#vodLength option[value="60-90"]').disabled = !long;
+  if (!long && $('#vodLength').value === '60-90') $('#vodLength').value = '30-45';
+  const ch = $('#chanSel') && [...$('#chanSel').options].find((o) => o.value === settings.active_channel);
+  $('#vodFor').textContent = ch ? `Clips for ${ch.textContent}` : 'Clips for the channel picked in the sidebar';
+}
+$$('#vodKind button').forEach((b) => (b.onclick = () => ((vodKind = b.dataset.kind), vodForm())));
+$$('input[name="vodRight"]').forEach((r) => (r.onchange = vodForm));
+['#vodLayout', '#vodLong'].forEach((s) => $(s).addEventListener('change', vodForm));
+const vodOpts = () => ({ count: +$('#vodCount').value, length: $('#vodLength').value, layout: $('#vodLayout').value, facecam: $('#vodLayout').value === 'split' ? $('#vodCorner').value : null, profile: null });
+// A file dropped on the window while the long-video form is open: its path (the computer doing the work must have it).
+tauriListen('tauri://drag-drop', (e) => {
+  const p = arr(e.payload && e.payload.paths)[0];
+  if (!p || clipSrc !== 'vod') return;
+  vodKind = 'file';
+  $('#vodPath').value = p;
+  vodForm();
+});
+tauriListen('tauri://drag-enter', () => clipSrc === 'vod' && $('#vodDrop').classList.add('over'));
+['tauri://drag-leave', 'tauri://drag-drop'].forEach((n) => tauriListen(n, () => $('#vodDrop').classList.remove('over')));
+function stopVodAudio() {
+  if (vodAudio) vodAudio.pause();
+  vodAudio = null;
+  $$('[data-vplay]').forEach((b) => (b.innerHTML = `${PLAY_ICON}<span>Play 10 s</span>`));
+}
+const nudges = (i, edge) => `<span class="seg small" role="group" aria-label="Move the ${edge}">${[-5, -1, 1, 5].map((d) => `<button data-nudge="${i}:${edge}:${d}" aria-label="${edge === 'start' ? 'Start' : 'End'} ${Math.abs(d)} s ${d < 0 ? 'earlier' : 'later'}">${d < 0 ? '−' : '+'}${Math.abs(d)}</button>`).join('')}</span>`;
+function renderVod() {
+  $('#vodBox').classList.toggle('hidden', clipSrc !== 'vod' || !vod);
+  if (!vod) return;
+  const list = arr(vod.candidates), src = vod.source || {};
+  $('#vodTitle').textContent = (src.pathOrUrl || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || 'Long video';
+  $('#vodInfo').textContent = `${clock(vod.duration || 0)} · ${src.kind === 'url' ? 'YouTube link' : 'video file'} · ${({ own: 'your own', ccby: 'Creative Commons (CC BY)', authorized: `authorized by ${src.authorizedBy || 'the creator'}` })[src.rights] || ''}`;
+  $('#vodNotes').innerHTML = arr(vod.notes).map((n) => `<li>${esc(n)}</li>`).join('');
+  $('#vodSel').textContent = `${vod.picked.size} selected`;
+  $('#btnVodMake').disabled = !vod.picked.size;
+  $('#vodList').innerHTML = list.length
+    ? list.map((c, i) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
+        <input type="checkbox" data-vpick="${i}" ${vod.picked.has(i) ? 'checked' : ''} ${c.blocked ? 'disabled' : ''} aria-label="Make a clip from ${clock(c.start)}">
+        <div class="vc-fit" title="Fit score: how well this works as a short for this channel, not a prediction of views"><b>${Math.round(c.fitScore || 0)}</b><small>fit</small></div>
+        <div class="vc-body">
+          <div class="vc-times"><span class="vc-t"><small>Start</small><time>${clock(c.start)}</time>${c.blocked ? '' : nudges(i, 'start')}</span>
+            <span class="vc-t"><small>End</small><time>${clock(c.end)}</time>${c.blocked ? '' : nudges(i, 'end')}</span><span class="vc-len">${Math.round(c.end - c.start)} s</span></div>
+          <div class="vc-tags">${c.blocked ? '<span class="vc-tag bad">blocked</span>' : ''}${arr(c.evidence).map((e) => `<span class="vc-tag${GOOD_EVIDENCE.has(e) ? ' good' : ''}">${esc(e)}</span>`).join('')}${arr(c.flags).map((f) => `<span class="vc-tag ${/already used/.test(f) ? 'bad' : 'warn'}">${esc(f)}</span>`).join('')}</div>
+          ${arr(c.reasons).length ? `<p class="vc-why">${arr(c.reasons).map(esc).join(' · ')}</p>` : ''}
+          <p class="vc-plan">${esc(c.cutPlan)}${arr(c.commentaryPlan).length ? ` · ${arr(c.commentaryPlan).length} narration spot${arr(c.commentaryPlan).length > 1 ? 's' : ''}` : ''}</p>
+        </div>
+        <button class="vc-play" data-vplay="${i}">${PLAY_ICON}<span>Play 10 s</span></button></li>`).join('')
+    : '<li class="empty">No clips worth making in this video. The notes above say why.</li>';
+}
+$('#vodList').onclick = async (e) => {
+  const box = e.target.closest('[data-vpick]'), play = e.target.closest('[data-vplay]'), nudge = e.target.closest('[data-nudge]');
+  if (box) {
+    box.checked ? vod.picked.add(+box.dataset.vpick) : vod.picked.delete(+box.dataset.vpick);
+    $('#vodSel').textContent = `${vod.picked.size} selected`;
+    $('#btnVodMake').disabled = !vod.picked.size;
+  }
+  if (nudge) {
+    const [i, edge, d] = nudge.dataset.nudge.split(':'), c = vod.candidates[+i];
+    const start = c.start + (edge === 'start' ? +d : 0), end = c.end + (edge === 'end' ? +d : 0);
+    try {
+      vod.candidates[+i] = await call('vod_trim', { reportId: vod.id, index: +i, start, end }, { quiet: true });
+      renderVod();
+    } catch (err) {
+      toast(`Can't move it: ${err}`, true);
+    }
+  }
+  if (!play) return;
+  const c = arr(vod.candidates)[+play.dataset.vplay], again = vodAudio && vodAudio.dataset.i === play.dataset.vplay;
+  stopVodAudio();
+  if (again || !c) return;
+  try {
+    const path = await call('vod_preview', { reportId: vod.id, at: c.start }, { quiet: true });
+    vodAudio = new Audio(convertFileSrc(path));
+    vodAudio.dataset.i = play.dataset.vplay;
+    vodAudio.onended = stopVodAudio;
+    play.innerHTML = `${STOP_ICON}<span>Stop</span>`;
+    // A webview that blocks playback after the wait shows a player to press instead.
+    await vodAudio.play().catch(() => {
+      vodAudio.controls = true;
+      play.closest('.vc-row').querySelector('.vc-body').append(vodAudio);
+    });
+  } catch (err) {
+    stopVodAudio();
+    toast(`Can't play this moment: ${err}`, true);
+  }
+};
+$('#btnVod').onclick = () => {
+  const rights = vodRight(), path = (vodKind === 'file' ? $('#vodPath') : $('#vodUrl')).value.trim(), who = $('#vodWho').value.trim();
+  if (!path) return toast(vodKind === 'file' ? 'Drop the video file or paste its path' : 'Paste the YouTube link', true);
+  if (!rights) return toast('Choose why you may clip this video', true);
+  if (rights === 'authorized' && vodKind !== 'file') return toast("A link can't authorize downloading someone else's video: add the file the creator gave you", true);
+  if (rights === 'ccby' && vodKind !== 'url') return toast('Creative Commons needs the YouTube link, so the licence can be checked and credited', true);
+  if (rights === 'authorized' && who.length < 3) return toast('Say who authorized it and how', true);
+  if (!settings.active_channel) return toast('Link a YouTube channel first: the clips are made for it', true);
+  const source = { kind: vodKind, pathOrUrl: path, rights, authorizedBy: rights === 'authorized' ? who : null, channelId: settings.active_channel };
+  stopVodAudio();
+  task('Finding clips in the long video…', async () => {
+    const r = await call('vod_analyze', { source, opts: vodOpts() });
+    vod = { ...r, picked: new Set(arr(r.candidates).map((c, i) => (c.blocked ? -1 : i)).filter((i) => i >= 0)) };
+    renderVod();
+  });
+};
+$('#btnVodMake').onclick = () => {
+  if (!vod || !vod.picked.size) return toast('Tick at least one moment', true);
+  const picks = [...vod.picked].sort((a, b) => a - b);
+  stopVodAudio();
+  task(`Making ${picks.length} clip(s) from the long video…`, async () => {
+    const n = await call('vod_make', { reportId: vod.id, picks, opts: vodOpts() });
+    toast(`${n}/${picks.length} clips ready. Review them in the Library before posting.`);
   });
 };
 
@@ -1715,7 +1846,7 @@ document.addEventListener('click', async (e) => {
   }
 });
 // A panel above every button that makes shorts, so you always see (and can change) the voice before you start.
-for (const sel of ['#btnGenerate', '#drMake', '#btnFlow', '#btnAutoNow', '#btnAutopilot', '#btnMakeClips', '#btnFormula', '#qGo', '#stIdea']) {
+for (const sel of ['#btnGenerate', '#drMake', '#btnFlow', '#btnAutoNow', '#btnAutopilot', '#btnMakeClips', '#btnVodMake', '#btnFormula', '#qGo', '#stIdea']) {
   const el = $(sel);
   if (!el) continue;
   const slot = document.createElement('div');
