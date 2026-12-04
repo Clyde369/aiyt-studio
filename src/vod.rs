@@ -1,0 +1,1863 @@
+//! Long videos and stream VODs (2-10 hours) into shorts. The best moments are found across the WHOLE video without an
+//! AI, from timestamped signals (loudness, chat replay, captions or Whisper on a few windows, scene changes, HUD text read
+//! by the OS's own OCR), then ranked by how well each would work as a short (the fit score). Only the chosen parts are
+//! ever cut or downloaded. Every step is saved in the source's folder under _sources, so a stopped run picks up again.
+//! Runs the same on a Mac (whisper-cli, VideoToolbox, Vision) and on Windows (FFmpeg's Whisper, NVENC, Windows OCR).
+//!
+//! Sources and rights are hard gates: a local file is the main source (your own recording, an official export of your
+//! upload, or a file from a creator who authorized you); a link is downloaded only when it is on one of your linked
+//! channels or YouTube marks it Creative Commons. A link never authorizes downloading someone else's video.
+
+use crate::llm::{command, run};
+use crate::pipeline::{self, stage, JobState};
+use crate::settings::{out_dir, Settings};
+use crate::{ledger, llm, media, tools};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const HOP: usize = 5;
+/// At most this many clips from one Make; Auto offers up to AUTO_MAX.
+pub const MAX_CLIPS: usize = 20;
+const AUTO_MAX: usize = 10;
+/// The fit score (out of 100) a moment needs to be offered. Nothing below it is padded in to reach the count.
+pub const VIABLE: u8 = 45;
+/// Chat reacts a few seconds after the moment it reacts to.
+const CHAT_LAG: usize = 6;
+/// Extra seconds fetched around each chosen part of a link, so the cut can start and end exactly.
+const PAD: f64 = 3.0;
+/// A pause in speech at least this long can take a narration line.
+const GAP: f64 = 2.0;
+/// The same format the normal clip download uses (up to 1080p).
+const FORMAT: &str = "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4][height<=1080]/bv*[height<=1080]+ba/b";
+const VIDEO_EXT: [&str; 10] = ["mp4", "mkv", "mov", "webm", "flv", "ts", "m4v", "avi", "mts", "m2ts"];
+/// The 60-90 s preset is never chosen by the app, only when asked for.
+pub const LONG_CAVEAT: &str = "longer clips get extra YouTube copyright checks";
+
+// ---------- the contract ----------
+
+/// Where the video comes from and why it may be clipped. kind: "file" | "url"; rights: "own" | "ccby" | "authorized"
+/// (a file from the creator; `authorized_by` says who and how). `channel_id`: the linked channel the clips are for.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VodSource {
+    pub kind: String,
+    pub path_or_url: String,
+    pub rights: String,
+    pub authorized_by: Option<String>,
+    pub channel_id: String,
+}
+
+/// count: 3 | 5 | 8 | 10, 0 = Auto (every viable moment, up to 10). length: "15-30" | "30-45" | "45-60" | "60-90".
+/// layout: "crop" | "blur" | "split" (gameplay over the facecam corner: tl | tr | bl | br). profile: the format profile
+/// {genre, format, notes, style: {hook_secs, pace, caption_density, payoff_secs, layouts}}.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VodOpts {
+    pub count: u32,
+    pub length: String,
+    pub layout: String,
+    pub facecam: Option<String>,
+    pub profile: Option<Value>,
+}
+
+/// One moment worth a short. start/end: the planned cut, in seconds of the source. commentary_plan: [{at, line}]
+/// narration spots (at = seconds of the source; line "" until the writer fills it in). blocked: may not be made,
+/// whatever it scores.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Candidate {
+    pub start: f64,
+    pub end: f64,
+    pub fit_score: u8,
+    pub evidence: Vec<String>,
+    pub reasons: Vec<String>,
+    pub cut_plan: String,
+    pub commentary_plan: Vec<Value>,
+    pub flags: Vec<String>,
+    pub blocked: bool,
+}
+
+/// The analysis of one source, saved as report.json in its folder; `id` is that folder.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VodReport {
+    pub id: String,
+    pub source: VodSource,
+    pub duration: f64,
+    pub candidates: Vec<Candidate>,
+    pub notes: Vec<String>,
+}
+
+// ---------- what the analysis saw ----------
+
+/// HUD text read in a frame. kind: "success" | "fail" | "kill" | "objective".
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Hud {
+    pub t: f64,
+    pub kind: String,
+    pub text: String,
+}
+
+/// A candidate's window and what was found in it (windows.json, in the order of report.candidates).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Window {
+    pub from: f64,
+    pub to: f64,
+    pub said: Vec<(f64, f64, String)>,
+    pub hud: Vec<Hud>,
+    /// Where text sits on screen (x, y, w, h of the source, 0-1 from the top left): captions keep clear of it.
+    pub boxes: Vec<[f64; 4]>,
+    /// You set start/end yourself: the writer keeps them.
+    pub edited: bool,
+}
+
+/// A made batch, fixed at Make (picks-<batch>.json): everything its parts need.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Batch {
+    source: VodSource,
+    title: String,
+    channel: String,
+    duration: f64,
+    length: (f64, f64),
+    picks: Vec<(Candidate, Window)>,
+}
+
+/// vod.json: the source's details and which download steps are done.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Meta {
+    title: String,
+    channel: String,
+    duration: f64,
+    done: Vec<String>,
+}
+
+/// Everything the ranking looks at for one window. Per-second lists start at `from`.
+#[derive(Clone, Debug, Default)]
+pub struct Feat {
+    pub from: f64,
+    pub to: f64,
+    pub peak: f64,
+    pub excite: Vec<f64>,
+    pub loud: Vec<f64>,
+    pub chat: Vec<f64>,
+    /// Transcript (seconds of the source); `heard` = there is a transcript for this window at all.
+    pub said: Vec<(f64, f64, String)>,
+    pub heard: bool,
+    pub scenes: Vec<f64>,
+    pub hud: Vec<Hud>,
+    /// Mean OCR confidence of the text on screen; None = no frames were read.
+    pub ocr_conf: Option<f64>,
+    /// Scene changes were measured (the picture was looked at, not only the sound).
+    pub video: bool,
+    pub used: bool,
+    /// Seconds to the nearest part of this source already made into a short.
+    pub near_used: f64,
+}
+
+// ---------- small helpers ----------
+
+/// "1:02:03" (or "2:03" under an hour).
+pub fn hms(t: f64) -> String {
+    let t = t.max(0.0).round() as u64;
+    if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
+}
+
+/// Report ids come from the UI: only plain folder names inside _sources.
+fn folder(id: &str) -> Result<PathBuf> {
+    if !id.starts_with("vod-") || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("invalid report id");
+    }
+    Ok(out_dir().join("_sources").join(id))
+}
+
+fn read_json<T: for<'a> Deserialize<'a>>(p: &Path) -> Option<T> {
+    fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
+    Ok(fs::write(p, serde_json::to_string_pretty(v)?)?)
+}
+
+/// Seconds a clip may last for this preset; anything unknown is the default 30-45.
+pub fn length_bounds(preset: &str) -> (f64, f64) {
+    match preset {
+        "15-30" => (15.0, 30.0),
+        "45-60" => (45.0, 60.0),
+        "60-90" => (60.0, 90.0),
+        _ => (30.0, 45.0),
+    }
+}
+
+fn first_words(t: &str, n: usize) -> String {
+    t.split_whitespace().take(n).collect::<Vec<_>>().join(" ")
+}
+
+/// One plain line, at most 200 characters: it goes into descriptions.
+fn clean_note(note: &str) -> String {
+    note.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>().trim_end_matches('.').to_string()
+}
+
+fn add(list: &mut Vec<String>, s: &str) {
+    if !list.iter().any(|x| x == s) {
+        list.push(s.to_string());
+    }
+}
+
+// ---------- rights ----------
+
+/// The hard gates that need nothing downloaded. `linked`: the ids of your linked channels.
+pub fn check_source(src: &VodSource, linked: &[String]) -> Result<()> {
+    if src.channel_id.is_empty() || !linked.contains(&src.channel_id) {
+        bail!("choose which of your linked channels these clips are for");
+    }
+    let who = src.authorized_by.as_deref().map(clean_note).unwrap_or_default();
+    match (src.kind.as_str(), src.rights.as_str()) {
+        (_, r) if !["own", "ccby", "authorized"].contains(&r) => bail!("choose why you may clip this video: your own, Creative Commons (CC BY), or a file the creator authorized"),
+        ("file", "authorized") if who.chars().count() < 3 => bail!("say who authorized you and how (e.g. \"StreamerName, Discord message 3 May\")"),
+        ("file", "ccby") => bail!("Creative Commons needs the YouTube link, so the licence can be checked and credited"),
+        ("file", _) => Ok(()),
+        ("url", "authorized") => bail!("a link only identifies someone else's video, it never authorizes downloading it: ask the creator for the file and add that"),
+        ("url", r) => {
+            let site = tools::check_clip_url(&src.path_or_url)?;
+            if site != "youtube" {
+                bail!("a {} link can't be checked as {}: download the VOD there and add the file instead", if site == "twitch" { "Twitch" } else { "Kick" }, if r == "own" { "yours" } else { "Creative Commons" });
+            }
+            Ok(())
+        }
+        _ => bail!("the source must be a video file or a YouTube link"),
+    }
+}
+
+/// The link's own details must back the claim: own = on one of your linked channels; ccby = YouTube says Creative Commons.
+fn verify_link(s: &Settings, src: &VodSource, info: &Value, linked: &[String]) -> Result<()> {
+    let channel = info["channel"].as_str().or(info["uploader"].as_str()).unwrap_or("another channel");
+    if src.rights == "own" {
+        let id = info["channel_id"].as_str().unwrap_or("");
+        if id.is_empty() || !linked.iter().any(|c| c == id) {
+            bail!("this video is on {channel}, which is not one of your linked channels, so it can't be downloaded as yours");
+        }
+        return Ok(());
+    }
+    let id = info["id"].as_str().unwrap_or("");
+    let api = if crate::youtube::is_connected() { crate::youtube::video_license(s, id).ok() } else { None };
+    let cc = match api {
+        Some(l) => l == "creativeCommon",
+        None => info["license"].as_str().is_some_and(|l| l.contains("Creative Commons")),
+    };
+    if !cc {
+        bail!("YouTube does not mark this video Creative Commons (CC BY), so it can't be downloaded as CC");
+    }
+    Ok(())
+}
+
+/// The description credit. The CC line is the one every CC clip already uses.
+pub fn credit(src: &VodSource, title: &str, channel: &str) -> String {
+    let url = &src.path_or_url;
+    match src.rights.as_str() {
+        "ccby" => format!("\n\nOriginal video: \"{title}\" by {channel}: {url}\nLicensed under Creative Commons Attribution (CC BY). Changes: trimmed, reframed, captioned and narrated."),
+        "own" if src.kind == "url" => format!("\n\nFrom my own video \"{title}\": {url}"),
+        "own" => format!("\n\nFrom my own stream \"{title}\"."),
+        _ => format!("\n\nFootage used with the creator's permission ({}).", clean_note(src.authorized_by.as_deref().unwrap_or(""))),
+    }
+}
+
+// ---------- signals ----------
+
+/// ffmpeg astats lines (one frame per second) -> (RMS dB, peak dB) per second; silence and gaps are -90.
+pub fn parse_loudness(text: &str, secs: usize) -> Vec<(f64, f64)> {
+    let mut out = vec![(-90.0, -90.0); secs];
+    let mut at: Option<usize> = None;
+    let db = |v: &str| v.trim().parse::<f64>().ok().map(|x| if x.is_finite() { x.clamp(-90.0, 0.0) } else { -90.0 });
+    for line in text.lines() {
+        if let Some(t) = line.split("pts_time:").nth(1) {
+            at = t.split_whitespace().next().and_then(|x| x.parse::<f64>().ok()).map(|x| x.max(0.0) as usize).filter(|i| *i < secs);
+        } else if let (Some(i), Some((k, v))) = (at, line.split_once('=')) {
+            match (k.ends_with("RMS_level"), k.ends_with("Peak_level"), db(v)) {
+                (true, _, Some(x)) => out[i].0 = x,
+                (_, true, Some(x)) => out[i].1 = x,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// ffmpeg's scene-change frames (select + metadata=print) -> their times, `offset` added.
+pub fn parse_scenes(text: &str, offset: f64) -> Vec<f64> {
+    text.lines().filter_map(|l| l.split("pts_time:").nth(1).and_then(|t| t.split_whitespace().next()).and_then(|x| x.parse::<f64>().ok())).map(|t| offset + t).collect()
+}
+
+/// Words viewers type when something just happened.
+const HYPE: [&str; 18] = ["lol", "lmao", "haha", "kekw", "lul", "omegalul", "pog", "clip", "wtf", "omg", "no way", "lets go", "let's go", "insane", "holy", "😂", "🤣", "💀"];
+
+fn hype(text: &str) -> bool {
+    let t = text.to_lowercase();
+    HYPE.iter().any(|w| t.contains(w)) || t.contains(":face-with-tears-of-joy:") || t.contains(":rolling_on_the_floor_laughing:")
+}
+
+/// yt-dlp's live_chat.json (one JSON object per line) -> chat activity per second of the video, moved back by the time
+/// chat takes to react. A message counts 1, a hype message 2, a paid one 3.
+pub fn chat_rate(jsonl: &str, secs: usize) -> Vec<f64> {
+    let mut out = vec![0.0; secs];
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let replay = &v["replayChatItemAction"];
+        let ms = replay["videoOffsetTimeMsec"].as_str().and_then(|x| x.parse::<i64>().ok()).or(replay["videoOffsetTimeMsec"].as_i64());
+        let Some(ms) = ms.filter(|m| *m >= 0) else { continue };
+        let at = (ms as usize / 1000).saturating_sub(CHAT_LAG);
+        if at >= secs {
+            continue;
+        }
+        for a in replay["actions"].as_array().into_iter().flatten() {
+            let item = &a["addChatItemAction"]["item"];
+            let (msg, paid) = match (&item["liveChatTextMessageRenderer"], &item["liveChatPaidMessageRenderer"]) {
+                (m, _) if m.is_object() => (m, false),
+                (_, m) if m.is_object() => (m, true),
+                _ => continue,
+            };
+            let text: String = msg["message"]["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| r["text"].as_str().map(String::from).unwrap_or_else(|| r["emoji"]["shortcuts"][0].as_str().unwrap_or("").to_string()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            out[at] += if paid { 3.0 } else if hype(&text) { 2.0 } else { 1.0 };
+        }
+    }
+    out
+}
+
+/// Laughter or cheering in a transcript line: a reaction, not just noise.
+fn reaction(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["[laughter]", "[laughs]", "(laughs)", "(laughter)", "haha", "[applause]", "[cheering]", "[cheers]"].iter().any(|w| t.contains(w))
+}
+
+/// Laughter, cheering, shouting and hype words in the captions, per second.
+pub fn text_cues(segs: &[(f64, f64, String)], secs: usize) -> Vec<f64> {
+    let mut out = vec![0.0; secs];
+    for (a, b, text) in segs {
+        let t = text.to_lowercase();
+        let mut cue = if reaction(text) { 2.0 } else { 0.0 };
+        cue += ["oh my god", "no way", "what the", "let's go", "lets go", "holy", "insane", "clip that", "clip it", "oh no", "are you kidding"].iter().filter(|w| t.contains(*w)).count().min(3) as f64;
+        if text.contains('!') {
+            cue += 0.5;
+        }
+        let shouted = text.split_whitespace().filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !w.chars().any(|c| c.is_lowercase())).count();
+        if shouted >= 2 {
+            cue += 1.0;
+        }
+        if cue > 0.0 {
+            let (from, to) = (a.max(0.0) as usize, (b.ceil().max(*a) as usize + 1).min(secs));
+            out.iter_mut().take(to).skip(from).for_each(|x| *x += cue);
+        }
+    }
+    out
+}
+
+/// How far each value stands above what is typical for this video (robust: median and MAD), 0 to 4.
+fn norm(xs: &[f64]) -> Vec<f64> {
+    let n = xs.len();
+    if n == 0 {
+        return vec![];
+    }
+    let mid = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let med = mid(&mut xs.to_vec());
+    let mad = mid(&mut xs.iter().map(|x| (x - med).abs()).collect());
+    let mean = xs.iter().sum::<f64>() / n as f64;
+    let std = (xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+    let scale = (1.4826 * mad).max(0.25 * std);
+    if scale < 1e-9 {
+        return vec![0.0; n];
+    }
+    xs.iter().map(|x| ((x - med) / scale).clamp(0.0, 4.0)).collect()
+}
+
+/// Per-second excitement from every signal there is (loudness, chat, captions), plus each signal on its own. A missing
+/// signal (no chat replay, no captions) leaves the others to decide. Only a first sift: the fit score decides.
+pub fn combine(loud: &[(f64, f64)], chat: &[f64], text: &[f64]) -> (Vec<f64>, [Vec<f64>; 3]) {
+    let secs = loud.len().max(chat.len()).max(text.len());
+    let pad = |v: Vec<f64>| -> Vec<f64> {
+        let mut v = v;
+        v.resize(secs, 0.0);
+        v
+    };
+    let rms = norm(&loud.iter().map(|x| x.0).collect::<Vec<_>>());
+    let peak = norm(&loud.iter().map(|x| x.1).collect::<Vec<_>>());
+    let l = pad(rms.iter().zip(&peak).map(|(r, p)| r.max(0.75 * p)).collect());
+    // Chat is smoothed over 5 seconds: single messages are noise, a burst is a reaction.
+    let smooth: Vec<f64> = (0..chat.len()).map(|i| chat[i.saturating_sub(2)..(i + 3).min(chat.len())].iter().sum::<f64>() / 5.0).collect();
+    let c = pad(norm(&smooth));
+    let t = pad(norm(text));
+    let has = |raw: bool, v: &[f64]| raw && v.iter().any(|x| *x > 0.0);
+    let w = [
+        if has(loud.iter().any(|x| x.0 > -90.0), &l) { 0.45 } else { 0.0 },
+        if has(chat.iter().any(|x| *x > 0.0), &c) { 0.35 } else { 0.0 },
+        if has(text.iter().any(|x| *x > 0.0), &t) { 0.20 } else { 0.0 },
+    ];
+    let sum: f64 = w.iter().sum();
+    let comb = (0..secs).map(|i| if sum > 0.0 { (w[0] * l[i] + w[1] * c[i] + w[2] * t[i]) / sum } else { 0.0 }).collect();
+    (comb, [l, c, t])
+}
+
+/// Mean of the strongest third: a short burst inside a window counts, a long dull stretch does not dilute it to nothing.
+fn top_third(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| b.total_cmp(a));
+    let k = s.len().div_ceil(3);
+    s[..k].iter().sum::<f64>() / k as f64
+}
+
+/// A window of the first sift: where, its strongest second and how exciting it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Win {
+    pub from: f64,
+    pub to: f64,
+    pub peak: f64,
+    pub score: f64,
+}
+
+/// Every window of the video, `win` seconds long, one every `hop` seconds.
+pub fn windows(comb: &[f64], win: usize, hop: usize) -> Vec<Win> {
+    let secs = comb.len();
+    if secs == 0 {
+        return vec![];
+    }
+    let win = win.min(secs);
+    let mut out = vec![];
+    let mut s = 0;
+    loop {
+        let r = s..(s + win).min(secs);
+        let slice = &comb[r.clone()];
+        let peak = s + slice.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|x| x.0).unwrap_or(0);
+        out.push(Win { from: s as f64, to: r.end as f64, peak: peak as f64, score: top_third(slice) });
+        if r.end >= secs {
+            break;
+        }
+        s += hop;
+    }
+    out
+}
+
+/// The best `n` windows, never overlapping each other and spread across the video (at most 3 from any one stretch while
+/// others still have some). Best first.
+pub fn select(cands: &[Win], n: usize, total: f64) -> Vec<Win> {
+    let mut sorted: Vec<&Win> = cands.iter().collect();
+    sorted.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.from.total_cmp(&b.from)));
+    let buckets = n.max(1);
+    let span = (total / buckets as f64).max(1.0);
+    let mut picked: Vec<Win> = vec![];
+    let mut per = vec![0usize; buckets];
+    for capped in [true, false] {
+        for c in &sorted {
+            if picked.len() >= n {
+                break;
+            }
+            let b = ((c.peak / span) as usize).min(buckets - 1);
+            if picked.iter().any(|p| c.from < p.to && p.from < c.to) || (capped && per[b] >= 3) {
+                continue;
+            }
+            per[b] += 1;
+            picked.push((*c).clone());
+        }
+    }
+    picked
+}
+
+fn excerpt(segs: &[(f64, f64, String)], a: f64, b: f64, max: usize) -> String {
+    let text = segs.iter().filter(|s| s.1 > a && s.0 < b && !tools::is_cue(&s.2)).map(|s| s.2.as_str()).collect::<Vec<_>>().join(" ");
+    text.chars().take(max).collect()
+}
+
+// ---------- HUD text (the OS's own OCR) ----------
+
+/// One line of text the OCR read: where it is (0-1, from the top left) and how sure it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OcrLine {
+    pub text: String,
+    pub conf: f64,
+    pub bbox: [f64; 4],
+}
+
+/// The OCR's output (one JSON object per image: {file, lines: [{text, conf, x, y, w, h}]}) -> lines per image. Windows
+/// PowerShell writes a single line as an object instead of a list; both are read.
+pub fn parse_ocr(out: &str) -> Vec<(String, Vec<OcrLine>)> {
+    let mut res = vec![];
+    for line in out.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let Some(file) = v["file"].as_str() else { continue };
+        let list: Vec<Value> = match &v["lines"] {
+            Value::Array(a) => a.clone(),
+            o @ Value::Object(_) => vec![o.clone()],
+            _ => vec![],
+        };
+        let lines = list
+            .iter()
+            .filter_map(|l| {
+                let text = l["text"].as_str()?.trim().to_string();
+                let f = |k: &str| l[k].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
+                (!text.is_empty()).then(|| OcrLine { text, conf: l["conf"].as_f64().unwrap_or(1.0), bbox: [f("x"), f("y"), f("w"), f("h")] })
+            })
+            .collect();
+        res.push((file.to_string(), lines));
+    }
+    res
+}
+
+/// What a HUD line means: a mission result, a death, a kill or an objective. Letters only, so "W A S T E D" or
+/// "MISSION  PASSED!" still match.
+pub fn hud_kind(text: &str) -> Option<&'static str> {
+    let t = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let squeezed: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let has = |w: &str| t.contains(w) || squeezed.contains(&w.replace(' ', ""));
+    const KINDS: [(&str, &[&str]); 4] = [
+        ("fail", &["mission failed", "wasted", "busted", "you died", "game over", "defeat", "you were eliminated"]),
+        ("success", &["mission passed", "mission complete", "victory", "you win", "winner", "level complete", "objective complete", "heist complete", "achievement unlocked", "new record"]),
+        ("kill", &["headshot", "double kill", "triple kill", "multi kill", "killstreak", "eliminated", "killed"]),
+        ("objective", &["objective", "lose the cops", "lose your wanted level", "go to the", "get to the", "deliver the"]),
+    ];
+    KINDS.iter().find(|(_, words)| words.iter().any(|w| has(w))).map(|(k, _)| *k)
+}
+
+/// HUD events from read frames (time, lines): sure lines only, one per kind and text within 6 seconds.
+pub fn hud_events(frames: &[(f64, Vec<OcrLine>)]) -> Vec<Hud> {
+    let mut out: Vec<Hud> = vec![];
+    for (t, lines) in frames {
+        for l in lines.iter().filter(|l| l.conf >= 0.4) {
+            let Some(kind) = hud_kind(&l.text) else { continue };
+            let text: String = l.text.chars().take(60).collect();
+            if !out.iter().any(|h| h.kind == kind && h.text.eq_ignore_ascii_case(&text) && (h.t - t).abs() < 6.0) {
+                out.push(Hud { t: *t, kind: kind.into(), text });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    out
+}
+
+/// macOS: Vision's text recognizer through JavaScript for Automation (built in, nothing to install).
+const OCR_JXA: &str = r#"ObjC.import('Foundation'); ObjC.import('Vision');
+function run(argv) {
+  var out = [];
+  for (var i = 0; i < argv.length; i++) {
+    var lines = [];
+    try {
+      var req = $.VNRecognizeTextRequest.alloc.init;
+      req.recognitionLevel = 0;
+      req.usesLanguageCorrection = false;
+      var h = $.VNImageRequestHandler.alloc.initWithURLOptions($.NSURL.fileURLWithPath(argv[i]), $({}));
+      if (h.performRequestsError($([req]), null)) {
+        var res = req.results;
+        for (var k = 0; k < res.count; k++) {
+          var o = res.objectAtIndex(k), c = o.topCandidates(1).objectAtIndex(0), l = { text: c.string.js, conf: c.confidence };
+          try { var b = o.boundingBox; l.x = b.origin.x; l.y = 1 - b.origin.y - b.size.height; l.w = b.size.width; l.h = b.size.height; } catch (e) {}
+          lines.push(l);
+        }
+      }
+    } catch (e) {}
+    out.push(JSON.stringify({ file: argv[i], lines: lines }));
+  }
+  return out.join('\n');
+}"#;
+
+/// Windows: Windows.Media.Ocr through Windows PowerShell (built in, nothing to install).
+const OCR_PS1: &str = r#"Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, [Type]$t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; $task.Result }
+[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime] | Out-Null
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+foreach ($p in $args) {
+  $lines = @()
+  try {
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    $W = [double]$dec.PixelWidth; $H = [double]$dec.PixelHeight
+    foreach ($l in $res.Lines) {
+      $r = $l.Words | % { $_.BoundingRect }
+      $x = ($r | % { $_.X } | Measure-Object -Minimum).Minimum; $y = ($r | % { $_.Y } | Measure-Object -Minimum).Minimum
+      $x2 = ($r | % { $_.X + $_.Width } | Measure-Object -Maximum).Maximum; $y2 = ($r | % { $_.Y + $_.Height } | Measure-Object -Maximum).Maximum
+      $lines += @{ text = $l.Text; conf = 1; x = $x / $W; y = $y / $H; w = ($x2 - $x) / $W; h = ($y2 - $y) / $H }
+    }
+  } catch {}
+  ConvertTo-Json -Compress -Depth 4 @{ file = $p; lines = @($lines) }
+}"#;
+
+/// Reads the text in these images with the OS's own OCR. Err = no built-in OCR here (the caller ranks without it).
+fn ocr(files: &[PathBuf]) -> Result<String> {
+    if files.is_empty() {
+        return Ok(String::new());
+    }
+    let out = if cfg!(target_os = "macos") {
+        run(command("osascript").args(["-l", "JavaScript", "-e", OCR_JXA]).args(files), "macOS text recognition")?
+    } else if cfg!(windows) {
+        let script = out_dir().join(".aiyt-tools").join("ocr.ps1");
+        fs::create_dir_all(script.parent().context("no tools folder")?)?;
+        fs::write(&script, OCR_PS1)?;
+        run(command("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).args(files), "Windows text recognition")?
+    } else {
+        bail!("this system has no built-in text recognition");
+    };
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Caption height (MarginV of the house style) that keeps clear of on-screen text in this layout. Captions sit in a band
+/// about 220 px tall above that margin in the 1080x1920 short; the source is taken to be 16:9.
+pub fn caption_margin(layout: &str, boxes: &[[f64; 4]]) -> u32 {
+    let band = |margin: u32| -> Option<[f64; 4]> {
+        let (y1, y0) = (1920.0 - margin as f64, 1920.0 - margin as f64 - 220.0);
+        match layout {
+            // Gameplay fills the top 1152 px (the middle 53% of its width); below it is the facecam.
+            "split" => {
+                let b = y1.min(1152.0);
+                (y0 < b).then(|| [0.24, y0 / 1152.0, 0.76, b / 1152.0])
+            }
+            // Center crop: the middle 32% of the width, the full height.
+            "crop" | "center" => Some([0.36, y0 / 1920.0, 0.64, y1 / 1920.0]),
+            // Full frame: the 16:9 picture is 608 px tall in the middle (656-1264); around it is its blurred copy.
+            _ => {
+                let (a, b) = (y0.max(656.0), y1.min(1264.0));
+                (a < b).then(|| [0.05, (a - 656.0) / 608.0, 0.95, (b - 656.0) / 608.0])
+            }
+        }
+    };
+    let clear = |m: u32| band(m).is_none_or(|b| !boxes.iter().any(|x| x[0] < b[2] && x[0] + x[2] > b[0] && x[1] < b[3] + 0.02 && x[1] + x[3] > b[1] - 0.02));
+    [560, 420, 760, 960].into_iter().find(|m| clear(*m)).unwrap_or(560)
+}
+
+// ---------- ranking ----------
+
+const STOP: [&str; 16] = ["with", "that", "this", "from", "your", "have", "about", "clips", "clip", "videos", "video", "channel", "shorts", "short", "into", "they"];
+
+/// Words of the format profile (genre, format, notes) a fitting clip would show or say.
+pub fn niche_words(profile: Option<&Value>) -> Vec<String> {
+    let Some(p) = profile else { return vec![] };
+    let text = ["genre", "format", "notes"].iter().filter_map(|k| p[*k].as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
+    let mut out: Vec<String> = vec![];
+    for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4 && !STOP.contains(w)) {
+        if out.len() < 20 {
+            add(&mut out, w);
+        }
+    }
+    out
+}
+
+/// The cut inside a window: from a clean opening to just after the payoff (the last HUD result, or the peak), within
+/// the length preset, not ending mid-sentence when that can be helped.
+pub fn plan_cut(f: &Feat, len: (f64, f64), tail: f64) -> (f64, f64) {
+    let event = f.hud.iter().filter(|h| h.kind != "objective" && h.t >= f.from && h.t <= f.to).map(|h| h.t).reduce(f64::max).unwrap_or(f.peak);
+    let room = f.to - f.from;
+    let target = ((len.0 + len.1) / 2.0).min(room);
+    let mut end = (event + tail).min(f.to).max(f.from + target);
+    let mut start = (end - target).max(f.from);
+    if let Some(t) = f.said.iter().map(|s| s.0).chain(f.scenes.iter().copied()).filter(|t| *t >= start && *t <= start + 3.0 && end - t >= len.0.min(room)).reduce(f64::min) {
+        start = t;
+    }
+    if let Some(seg) = f.said.iter().find(|s| s.0 < end && s.1 > end) {
+        if seg.1 - start <= len.1 && seg.1 <= f.to {
+            end = seg.1;
+        }
+    }
+    (start.max(end - len.1), end)
+}
+
+/// Ranks one window: its cut, fit score, evidence, reasons and flags. Loud alone never wins: shouting without speech,
+/// HUD or chat to explain it costs points.
+pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
+    let (start, end) = plan_cut(f, len, tail);
+    let dur = (end - start).max(1.0);
+    let idx = |t: f64| ((t - f.from).max(0.0) as usize).min(f.excite.len());
+    let part = |v: &[f64]| -> Vec<f64> { v.get(idx(start)..idx(end).max(idx(start))).map(|x| x.to_vec()).unwrap_or_default() };
+    let (exc, loud, chat) = (top_third(&part(&f.excite)), top_third(&part(&f.loud)), top_third(&part(&f.chat)));
+    let said: Vec<&(f64, f64, String)> = f.said.iter().filter(|s| s.1 > start && s.0 < end).collect();
+    let words: usize = said.iter().filter(|s| !tools::is_cue(&s.2)).map(|s| s.2.split_whitespace().count()).sum();
+    let hud: Vec<&Hud> = f.hud.iter().filter(|h| h.t >= start - 0.5 && h.t <= end).collect();
+    let (mut ev, mut why, mut flags) = (vec![], vec![], vec![]);
+
+    // A clear first 2 seconds.
+    let speaks = said.iter().any(|s| s.0 >= start - 0.2 && s.0 <= start + 2.0 && !tools::is_cue(&s.2));
+    let hud_open = hud.iter().any(|h| h.t <= start + 2.0);
+    let cut_open = f.scenes.iter().any(|t| *t >= start && *t <= start + 2.0);
+    let jumps = part(&f.loud).iter().take(2).any(|x| *x >= 1.5);
+    let hook = if speaks || hud_open { 1.0 } else if cut_open || jumps { 0.7 } else { 0.0 };
+    if hook >= 1.0 {
+        add(&mut ev, "clear hook");
+        why.push(if speaks { "Speech starts in the first 2 seconds".into() } else { "HUD text is on screen from the start".into() });
+    }
+    // A payoff the clip itself shows.
+    let mut payoff: f64 = if let Some(h) = hud.iter().rev().find(|h| h.kind != "objective" && h.t >= start + 0.35 * dur) {
+        why.push(format!("Pays off on screen: \"{}\" at {}", h.text, hms(h.t)));
+        1.0
+    } else if let Some(s) = said.iter().find(|s| s.0 >= start + 0.4 * dur && reaction(&s.2)) {
+        why.push(format!("Ends on a reaction at {}", hms(s.0)));
+        0.8
+    } else {
+        let e = part(&f.excite);
+        let k = e.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|x| x.0).unwrap_or(0);
+        let after: Vec<f64> = e.iter().skip(k + 1).take(3).copied().collect();
+        let calm = !after.is_empty() && after.iter().sum::<f64>() / (after.len() as f64) < 0.6 * e.get(k).copied().unwrap_or(0.0);
+        if k as f64 >= 0.4 * dur && calm { 0.5 } else { 0.0 }
+    };
+    if f.said.iter().any(|s| s.0 < end - 0.3 && s.1 > end + 0.3 && !tools::is_cue(&s.2)) {
+        payoff = (payoff - 0.3).max(0.0);
+        add(&mut flags, "ends mid-sentence");
+    }
+    if payoff >= 0.8 {
+        add(&mut ev, "payoff");
+    }
+    let hud_ok = !hud.is_empty();
+    if hud_ok {
+        add(&mut ev, "HUD confirmed");
+    }
+    if chat >= 1.5 {
+        add(&mut ev, "chat spike");
+        why.push("Chat reacted well above its usual rate".into());
+    }
+    if said.iter().any(|s| reaction(&s.2)) || chat >= 2.5 {
+        add(&mut ev, "strong reaction");
+    }
+    // Room for original narration: pauses in speech.
+    let mut slots: Vec<Value> = vec![];
+    let room = if f.heard {
+        let (mut gaps, mut t) = (0.0, start);
+        let mut spoken: Vec<(f64, f64)> = said.iter().filter(|s| !tools::is_cue(&s.2)).map(|s| (s.0.max(start), s.1.min(end))).collect();
+        spoken.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spoken.push((end, end));
+        for (a, b) in spoken {
+            if a - t >= GAP {
+                gaps += a - t;
+                if slots.len() < 3 {
+                    slots.push(json!({"at": ((t + 0.3) * 10.0).round() / 10.0, "line": ""}));
+                }
+            }
+            t = t.max(b);
+        }
+        (gaps / 6.0).min(1.0)
+    } else {
+        slots.push(json!({"at": ((start + 0.3) * 10.0).round() / 10.0, "line": ""}));
+        0.5
+    };
+    if room >= 0.6 {
+        add(&mut ev, "room for narration");
+    }
+    // Niche fit from the format profile.
+    let seen = format!("{} {}", said.iter().map(|s| s.2.as_str()).collect::<Vec<_>>().join(" "), hud.iter().map(|h| h.text.as_str()).collect::<Vec<_>>().join(" ")).to_lowercase();
+    let hits = niche.iter().filter(|w| seen.contains(w.as_str())).count();
+    let fit_niche = if niche.is_empty() { 0.5 } else { (hits as f64 / 2.0).min(1.0) };
+    if hits > 0 {
+        add(&mut ev, "fits your niche");
+    }
+    // A legible picture: not a blur of cuts, readable text.
+    let cuts = f.scenes.iter().filter(|t| **t >= start && **t <= end).count() as f64 / dur * 10.0;
+    let mut legible = if !f.video { 0.5 } else if cuts <= 1.5 { 1.0 } else if cuts <= 3.0 { 0.6 } else { 0.2 };
+    if let Some(c) = f.ocr_conf {
+        legible = (legible + c.clamp(0.0, 1.0)) / 2.0;
+    }
+    if f.video && cuts > 3.0 {
+        add(&mut flags, "fast cuts");
+    }
+    // Different from what was already made.
+    let fresh = if f.used {
+        add(&mut flags, "already used in another short");
+        0.0
+    } else if f.near_used < 120.0 {
+        add(&mut flags, "close to a clip already made");
+        0.4
+    } else {
+        1.0
+    };
+    let mut penalty = 0.0;
+    if loud >= 2.0 && words < 8 && !hud_ok && chat < 1.5 {
+        penalty += 0.25;
+        add(&mut flags, "loud without context");
+    }
+    if len.1 > 60.0 {
+        add(&mut flags, LONG_CAVEAT);
+    }
+    if !f.heard {
+        add(&mut flags, "no transcript");
+    }
+    let sum = 0.15 * (exc / 4.0).min(1.0) + 0.15 * hook + 0.20 * payoff + 0.15 * if hud_ok { 1.0 } else { 0.0 } + 0.10 * room + 0.10 * fit_niche + 0.08 * legible + 0.07 * fresh;
+    let fit_score = ((sum - penalty) * 100.0).round().clamp(0.0, 100.0) as u8;
+    let opens = if speaks { "opens on speech" } else if hud_open || cut_open { "opens on a cut or HUD text" } else { "opens mid-action" };
+    let lands = hud.iter().rev().find(|h| h.kind != "objective").map(|h| format!("lands on \"{}\" at {}", h.text, hms(h.t))).unwrap_or_else(|| format!("builds to the peak at {}", hms(f.peak)));
+    Candidate {
+        start,
+        end,
+        fit_score,
+        evidence: ev,
+        reasons: why,
+        cut_plan: format!("{} – {} ({:.0} s): {opens}, {lands}. Window {} – {}", hms(start), hms(end), end - start, hms(f.from), hms(f.to)),
+        commentary_plan: slots,
+        blocked: f.used,
+        flags,
+    }
+}
+
+/// The ranked list: the viable moments (fit score >= VIABLE, not blocked), best first, as many as asked for and never
+/// padded; then up to 3 blocked strong ones, so you can see why they are not offered. Returns the kept indexes and notes.
+pub fn finalize(cands: &[Candidate], count: u32, looked_at: usize) -> (Vec<usize>, Vec<String>) {
+    let want = if count == 0 { AUTO_MAX } else { (count as usize).min(MAX_CLIPS) };
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by(|a, b| cands[*b].fit_score.cmp(&cands[*a].fit_score).then(cands[*a].start.total_cmp(&cands[*b].start)));
+    let viable: Vec<usize> = order.iter().copied().filter(|i| !cands[*i].blocked && cands[*i].fit_score >= VIABLE).take(want).collect();
+    let blocked: Vec<usize> = order.iter().copied().filter(|i| cands[*i].blocked && cands[*i].fit_score >= VIABLE).take(3).collect();
+    let mut notes = vec![];
+    if viable.is_empty() {
+        let best = order.first().map(|i| cands[*i].fit_score).unwrap_or(0);
+        notes.push(if looked_at == 0 {
+            "No viable clips: the video is too short or silent to find any moment in.".to_string()
+        } else {
+            format!("No viable clips: none of the {looked_at} moments looked at reached a fit score of {VIABLE} (best {best}). Loud parts without a clear hook or payoff are not offered as filler.")
+        });
+    } else if viable.len() < want && count != 0 {
+        notes.push(format!("Only {} moment{} cleared a fit score of {VIABLE}, so {} offered instead of {want}: no filler.", viable.len(), if viable.len() == 1 { "" } else { "s" }, if viable.len() == 1 { "one is" } else { "they are" }));
+    }
+    if let Some(b) = blocked.first() {
+        notes.push(format!("{} strong moment{} blocked: {}.", blocked.len(), if blocked.len() == 1 { " is" } else { "s are" }, cands[*b].flags.iter().find(|f| f.contains("already used")).cloned().unwrap_or_else(|| "see its flags".into())));
+    }
+    (viable.into_iter().chain(blocked).collect(), notes)
+}
+
+// ---------- the writer ----------
+
+/// The writer's range for a pick, if it lies inside the pick's deterministic window: clamped to the window and the length
+/// preset. A range outside the window is rejected (None) and the planned cut stays.
+pub fn accept_range(start: Option<f64>, end: Option<f64>, from: f64, to: f64, len: (f64, f64)) -> Option<(f64, f64)> {
+    let (s, e) = (start?, end?);
+    if !(s.is_finite() && e.is_finite()) || e <= s || e <= from || s >= to {
+        return None;
+    }
+    let s = s.max(from);
+    let e = e.min(to).min(s + len.1);
+    if e - s < len.0.min(to - from) - 0.5 {
+        return None;
+    }
+    Some((s, e))
+}
+
+/// Narration lines the writer gave for this cut: inside it, short, at most 3.
+fn accept_lines(lines: &Value, start: f64, end: f64) -> Vec<Value> {
+    lines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let (at, line) = (l["at"].as_f64()?, l["line"].as_str()?.trim());
+            (at >= start && at <= end - 1.5 && !line.is_empty() && line.split_whitespace().count() <= 18).then(|| json!({"at": at, "line": line}))
+        })
+        .take(3)
+        .collect()
+}
+
+/// A plain short from a pick without any AI: the planned cut, titled from the HUD or what was said, no narration.
+pub fn fallback_moment(c: &Candidate, w: &Window, src_title: &str) -> Value {
+    let said = w.said.iter().filter(|s| s.1 > c.start && s.0 < c.end && !tools::is_cue(&s.2)).map(|s| s.2.clone()).collect::<Vec<_>>().join(" ");
+    let sentence = said.split(['.', '?', '!']).map(str::trim).find(|x| x.split_whitespace().count() >= 3).unwrap_or("").to_string();
+    let hud = w.hud.iter().rev().find(|h| h.t >= c.start && h.t <= c.end && h.kind != "objective").map(|h| h.text.to_uppercase());
+    let title: String = match (&hud, sentence.is_empty()) {
+        (Some(h), _) => format!("{h} in {src_title}"),
+        (None, false) => sentence.clone(),
+        (None, true) => format!("{src_title} at {}", hms(c.start)),
+    }
+    .chars()
+    .take(70)
+    .collect();
+    let hook = hud.unwrap_or_else(|| if sentence.is_empty() { "Watch this".into() } else { first_words(&sentence, 6) });
+    json!({
+        "start": c.start, "end": c.end, "hook": hook, "intro": "", "title": title,
+        "description": format!("A moment from \"{src_title}\" at {}.\n#shorts #gaming #clips", hms(c.start)),
+        "tags": ["shorts", "gaming", "clips"], "thumbnail_text": first_words(&title, 3).to_uppercase(),
+        "comment": "Which moment should be next?", "commentary": [], "fallback": true,
+    })
+}
+
+/// One short per pick. The writer may only trim inside each pick's window (a range outside it is rejected and the planned
+/// cut stays; a range you set yourself is kept) and write the words; a pick it skipped, or a failed writer, gets a plain short.
+pub fn merge_moments(raw: &[Value], picks: &[(Candidate, Window)], len: (f64, f64), src_title: &str) -> Vec<Value> {
+    picks
+        .iter()
+        .enumerate()
+        .map(|(i, (c, w))| {
+            let found = raw.iter().find(|m| m["candidate"].as_u64() == Some(i as u64) && m["title"].as_str().is_some_and(|t| !t.trim().is_empty()));
+            let Some(m) = found else { return fallback_moment(c, w, src_title) };
+            let (start, end) = if w.edited { (c.start, c.end) } else { accept_range(m["start"].as_f64(), m["end"].as_f64(), w.from, w.to, len).unwrap_or((c.start, c.end)) };
+            let mut m = m.clone();
+            let title: String = m["title"].as_str().unwrap_or("").chars().take(100).collect();
+            (m["start"], m["end"], m["title"]) = (start.into(), end.into(), title.clone().into());
+            m["commentary"] = accept_lines(&m["commentary"], start, end).into();
+            if m["hook"].as_str().unwrap_or("").trim().is_empty() {
+                m["hook"] = first_words(&title, 6).into();
+            }
+            if !m["tags"].is_array() {
+                m["tags"] = json!([]);
+            }
+            for k in ["description", "thumbnail_text", "comment"] {
+                if !m[k].is_string() {
+                    m[k] = "".into();
+                }
+            }
+            m["intro"] = "".into(); // narration comes from the commentary lines
+            m
+        })
+        .collect()
+}
+
+fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
+    let list: String = b
+        .picks
+        .iter()
+        .enumerate()
+        .map(|(i, (c, w))| {
+            let said = excerpt(&w.said, w.from, w.to, 500);
+            let hud = w.hud.iter().map(|h| format!("\"{}\" at {:.0}s", h.text, h.t)).collect::<Vec<_>>().join(", ");
+            let spots = c.commentary_plan.iter().filter_map(|x| x["at"].as_f64()).map(|t| format!("{t:.0}s")).collect::<Vec<_>>().join(", ");
+            format!(
+                "#{i}: window {:.0}-{:.0}s, planned cut {:.0}-{:.0}s, fit {} ({}). HUD: {}. Pauses for narration at: {}. Said: {}\n",
+                w.from,
+                w.to,
+                c.start,
+                c.end,
+                c.fit_score,
+                c.evidence.join(", "),
+                if hud.is_empty() { "none read" } else { &hud },
+                if spots.is_empty() { "none" } else { &spots },
+                if said.is_empty() { "(no transcript)" } else { &said }
+            )
+        })
+        .collect();
+    let formula = if formula.trim().is_empty() { String::new() } else { format!("This channel's proven formula. Write titles, hooks and thumbnail text in its patterns:\n{}\n", formula.trim()) };
+    let profile = if profile.is_empty() { String::new() } else { format!("Channel format profile: {profile}\n") };
+    format!(
+        "You turn long gameplay streams and videos into YouTube Shorts with original commentary, so each short is transformative and not a re-upload. \
+         The channel is faceless: narration is a voice over the footage.\nSource: \"{}\" by {} ({:.0} seconds long).\n{profile}{formula}\
+         These moments were found from the video's sound, chat, captions, scene changes and on-screen HUD text. Seconds are from the start of the video:\n{list}\
+         Make one short from EACH moment. You may only trim INSIDE its window: start and end must stay within it, {:.0}-{:.0} seconds long, opening on something clear in the first 2 seconds and ending just after the payoff. \
+         Write up to 3 narration lines per short (max 15 words each), placed in the pauses, adding context or a take, never describing what is plainly visible. \
+         Return ONLY JSON: {{\"moments\": [{{\"candidate\": the moment's # number, \"start\": seconds, \"end\": seconds, \"hook\": on-screen headline, max 7 words, \
+         \"commentary\": [{{\"at\": seconds from the start of the video, \"line\": text}}], \"title\": max 70 characters, \"description\": 2 sentences then 3-5 hashtags including #shorts, \
+         \"tags\": [10-15 tags], \"thumbnail_text\": 2-4 words in ALL CAPS, \"comment\": a first comment that sparks replies, max 150 characters}}]}}",
+        b.title, b.channel, b.duration, b.length.0, b.length.1
+    )
+}
+
+// ---------- downloads and files ----------
+
+fn ytdlp(dir: &Path, args: &[&str], log: &dyn Fn(&str)) -> Result<()> {
+    let prog = tools::yt_dlp(log)?;
+    run(command(&prog).current_dir(dir).args(args), "yt-dlp").map(|_| ())
+}
+
+/// yt-dlp arguments for just [start, end] of the video (seconds), up to 1080p, as section.mp4.
+pub fn section_args(url: &str, start: f64, end: f64) -> Vec<String> {
+    ["--no-playlist", "-f", FORMAT, "--merge-output-format", "mp4", "--download-sections", &format!("*{start:.2}-{end:.2}"), "-o", "section.%(ext)s", "--", url].map(String::from).to_vec()
+}
+
+/// yt-dlp arguments for small copies (480p at most, no sound) of a few windows, to look at their scene changes and HUD.
+pub fn probe_args(url: &str, wins: &[(f64, f64)]) -> Vec<String> {
+    let mut a: Vec<String> = ["--no-playlist", "-f", "bv*[height<=480]/b[height<=480]", "-o", "probe-%(section_start)d.%(ext)s"].map(String::from).to_vec();
+    for (s, e) in wins {
+        a.extend(["--download-sections".to_string(), format!("*{:.0}-{:.0}", s.floor(), e.ceil())]);
+    }
+    a.extend(["--".to_string(), url.to_string()]);
+    a
+}
+
+/// Where `start` is inside a section asked for from `a` to `b`: a section cut without re-encoding may begin at the
+/// keyframe before `a`, which makes it longer by that much.
+pub fn section_offset(start: f64, a: f64, b: f64, got: f64) -> f64 {
+    (start - a).max(0.0) + (got - (b - a)).clamp(0.0, 10.0)
+}
+
+fn find(dir: &Path, prefix: &str) -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    names.into_iter().find(|n| n.starts_with(prefix) && !n.ends_with(".part") && !n.ends_with(".ytdl") && !n.contains(".temp") && !n.ends_with(".json"))
+}
+
+fn captions(dir: &Path) -> Vec<(f64, f64, String)> {
+    let mut srts: Vec<String> = fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("source.") && n.ends_with(".srt")).collect();
+    srts.sort_by_key(|n| (n != "source.en.srt", n.clone()));
+    srts.first().map(|n| tools::parse_srt(&fs::read_to_string(dir.join(n)).unwrap_or_default())).unwrap_or_default()
+}
+
+/// The folder for a source: the link's video, or the file (its path, size and date: another recording is another source).
+fn report_id(src: &VodSource) -> Result<String> {
+    if src.kind == "url" {
+        let key: String = ledger::source_key(&src.path_or_url).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(80).collect();
+        return Ok(format!("vod-{key}"));
+    }
+    use sha2::{Digest, Sha256};
+    let m = fs::metadata(&src.path_or_url)?;
+    let stamp = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    let h = Sha256::digest(format!("{}|{}|{stamp}", src.path_or_url, m.len()));
+    Ok(format!("vod-file-{}", h.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+/// The local file to read: an existing video file.
+fn local_file(src: &VodSource) -> Result<PathBuf> {
+    let p = PathBuf::from(src.path_or_url.trim());
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !VIDEO_EXT.contains(&ext.as_str()) {
+        bail!("choose a video file ({})", VIDEO_EXT.join(", "));
+    }
+    if !p.is_file() {
+        bail!("the video file was not found on this computer: {}", p.display());
+    }
+    Ok(fs::canonicalize(p)?)
+}
+
+fn linked() -> Vec<String> {
+    crate::settings::channels().into_iter().map(|c| c.id).collect()
+}
+
+fn mark(dir: &Path, meta: &mut Meta, step: &str) -> Result<()> {
+    add(&mut meta.done, step);
+    write_json(&dir.join("vod.json"), meta)
+}
+
+/// What Whisper heard in [a, b] of `input` (the file or the downloaded audio). Cached per window; None when it can't run.
+fn hear(s: &Settings, dir: &Path, input: &str, a: f64, b: f64, log: &dyn Fn(&str)) -> Option<Vec<(f64, f64, String)>> {
+    let base = format!("win-{a:.0}");
+    let srt = format!("{base}.srt");
+    if !dir.join(&srt).exists() {
+        let wav = format!("{base}.wav");
+        media::ffmpeg(dir, &["-ss", &format!("{a:.2}"), "-i", input, "-t", &format!("{:.2}", b - a), "-vn", "-ar", "16000", "-ac", "1", &wav]).ok()?;
+        // Run two folders deep (_sources/<source>), so the model sits two levels up.
+        let r = tools::transcribe_with(dir, &wav, &srt, "../../.aiyt-tools/ggml-base.bin", &s.caption_language, log);
+        let _ = fs::remove_file(dir.join(&wav));
+        if let Err(e) = r {
+            log(&format!("  Whisper skipped {} ({e:#})", hms(a)));
+            return None;
+        }
+    }
+    Some(tools::parse_srt(&fs::read_to_string(dir.join(&srt)).unwrap_or_default()).into_iter().map(|(x, y, t)| (x + a, y + a, t)).collect())
+}
+
+/// Scene changes in [a, b] of `input` (keyframes only: quick even on hours of 1080p).
+fn scenes(dir: &Path, input: &str, a: f64, b: f64, offset: f64) -> Vec<f64> {
+    let name = format!("scene-{:.0}.txt", a + offset);
+    if !dir.join(&name).exists() {
+        let vf = format!("scale=320:-2,select='gt(scene\\,0.3)',metadata=print:file={name}");
+        if media::ffmpeg(dir, &["-skip_frame", "nokey", "-ss", &format!("{a:.2}"), "-t", &format!("{:.2}", b - a), "-i", input, "-vf", &vf, "-an", "-f", "null", "-"]).is_err() {
+            return vec![];
+        }
+    }
+    parse_scenes(&fs::read_to_string(dir.join(&name)).unwrap_or_default(), a + offset)
+}
+
+// ---------- analyze ----------
+
+/// Find clips: rights -> details -> (link: captions, chat, audio only) -> loudness -> the strongest windows -> transcript,
+/// scene changes and HUD text in those windows -> fit scores. No AI is used.
+pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -> Result<VodReport> {
+    let mine = linked();
+    check_source(src, &mine)?;
+    let file = if src.kind == "file" { Some(local_file(src)?) } else { None };
+    let mut src = src.clone();
+    if let Some(f) = &file {
+        src.path_or_url = f.to_string_lossy().into();
+    }
+    let id = report_id(&src)?;
+    let dir = folder(&id)?;
+    fs::create_dir_all(&dir)?;
+    let mut meta: Meta = read_json(&dir.join("vod.json")).unwrap_or_default();
+    let mut notes: Vec<String> = vec![];
+    let len = length_bounds(&o.length);
+    let url = src.path_or_url.clone();
+
+    // Details; for a link, the rights check comes before anything else is fetched.
+    let input: String = if let Some(f) = &file {
+        meta.title = f.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Stream".into());
+        meta.channel = crate::settings::channels().into_iter().find(|c| c.id == src.channel_id).map(|c| c.title).unwrap_or_default();
+        meta.duration = media::duration(f)?;
+        url.clone()
+    } else {
+        if !dir.join("source.info.json").exists() {
+            log("Reading the video's details…");
+            ytdlp(&dir, &["--no-playlist", "--skip-download", "--write-info-json", "-o", "source.%(ext)s", "--", &url], log)?;
+        }
+        let info: Value = read_json(&dir.join("source.info.json")).context("yt-dlp saved no details for this video")?;
+        if info["is_live"] == true || ["is_live", "is_upcoming", "post_live"].contains(&info["live_status"].as_str().unwrap_or("")) {
+            bail!("this stream is still live or processing: find clips once YouTube has finished the VOD");
+        }
+        verify_link(s, &src, &info, &mine)?;
+        meta.title = info["title"].as_str().unwrap_or("Stream").into();
+        meta.channel = info["channel"].as_str().or(info["uploader"].as_str()).unwrap_or("").into();
+        meta.duration = info["duration"].as_f64().filter(|d| *d > 0.0).context("could not read how long this video is")?;
+        write_json(&dir.join("vod.json"), &meta)?;
+        if !meta.done.iter().any(|d| d == "captions") {
+            llm::check_cancel()?;
+            log("Fetching captions…");
+            if let Err(e) = ytdlp(&dir, &["--no-playlist", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "en.*,en", "--convert-subs", "srt", "-o", "source.%(ext)s", "--", &url], log) {
+                llm::check_cancel()?;
+                log(&format!("  no captions ({e:#})"));
+            }
+            mark(&dir, &mut meta, "captions")?;
+        }
+        if (info["was_live"] == true || info["live_status"] == "was_live") && !meta.done.iter().any(|d| d == "chat") {
+            llm::check_cancel()?;
+            log("Fetching the live chat replay (a few minutes for a long stream)…");
+            if let Err(e) = ytdlp(&dir, &["--no-playlist", "--skip-download", "--write-subs", "--sub-langs", "live_chat", "-o", "source.%(ext)s", "--", &url], log) {
+                llm::check_cancel()?;
+                log(&format!("  no chat replay ({e:#})"));
+            }
+            mark(&dir, &mut meta, "chat")?;
+        }
+        if find(&dir, "audio.").is_none() {
+            llm::check_cancel()?;
+            log(&format!("Downloading the audio only (about {:.0} MB)…", meta.duration / 3600.0 * 22.0 + 1.0));
+            ytdlp(&dir, &["--no-playlist", "-f", "ba[ext=m4a][abr<=72]/ba[ext=m4a]/ba", "-o", "audio.%(ext)s", "--", &url], log)?;
+        }
+        find(&dir, "audio.").context("yt-dlp found no audio-only version of this video")?
+    };
+    write_json(&dir.join("vod.json"), &meta)?;
+    let total = meta.duration;
+    log(&format!("“{}” ({}): {}", meta.title, hms(total), match src.rights.as_str() { "own" => "your own", "ccby" => "Creative Commons (CC BY)", _ => "authorized by the creator" }));
+
+    if !dir.join("loud.txt").exists() {
+        llm::check_cancel()?;
+        log("Measuring loudness across the whole video…");
+        let af = "aformat=channel_layouts=mono,aresample=8000,asetnsamples=n=8000:p=0,\
+                  astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level+Peak_level,ametadata=mode=print:file=loud.tmp";
+        media::ffmpeg(&dir, &["-i", &input, "-vn", "-af", af, "-f", "null", "-"])?;
+        fs::rename(dir.join("loud.tmp"), dir.join("loud.txt"))?;
+    }
+    let secs = total.ceil() as usize;
+    let loud = parse_loudness(&fs::read_to_string(dir.join("loud.txt"))?, secs);
+    let chat = chat_rate(&fs::read_to_string(dir.join("source.live_chat.json")).unwrap_or_default(), secs);
+    let caps = captions(&dir);
+    let (comb, parts) = combine(&loud, &chat, &text_cues(&caps, secs));
+    let want = if o.count == 0 { AUTO_MAX } else { (o.count as usize).min(MAX_CLIPS) };
+    let short = select(&windows(&comb, (len.1 + 15.0) as usize, HOP), (want * 4).clamp(12, 40), total);
+    let used = ledger::used_ranges(&ledger::source_key(&url));
+    let mut signals = vec!["loudness"];
+    if chat.iter().any(|x| *x > 0.0) {
+        signals.push("chat replay");
+    }
+    signals.push(if caps.is_empty() { "Whisper on the moments" } else { "captions" });
+
+    // Pictures: the file itself, or small copies of the strongest windows of a link.
+    if file.is_none() {
+        let probes: Vec<(f64, f64)> = short.iter().take(16).map(|w| (w.from, w.to)).collect();
+        if !probes.iter().all(|(a, _)| find(&dir, &format!("probe-{a:.0}.")).is_some()) {
+            llm::check_cancel()?;
+            log(&format!("Downloading small copies of the {} strongest moments to look at…", probes.len()));
+            let args = probe_args(&url, &probes);
+            if let Err(e) = ytdlp(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), log) {
+                llm::check_cancel()?;
+                notes.push(format!("Scene and HUD checks skipped: the small copies could not be downloaded ({e:#})."));
+            }
+        }
+    }
+    let picture = |w: &Win| -> Option<(String, f64)> {
+        if file.is_some() {
+            return Some((input.clone(), 0.0));
+        }
+        find(&dir, &format!("probe-{:.0}.", w.from)).map(|p| (p, w.from))
+    };
+
+    log(&format!("Looking closely at {} moments…", short.len()));
+    let mut feats: Vec<Feat> = vec![];
+    let mut frames: Vec<(usize, f64, PathBuf)> = vec![];
+    for (k, w) in short.iter().enumerate() {
+        llm::check_cancel()?;
+        let r = (w.from as usize).min(secs)..(w.to as usize).min(secs);
+        let (said, heard) = if !caps.is_empty() {
+            (caps.iter().filter(|c| c.1 > w.from && c.0 < w.to).cloned().collect(), true)
+        } else {
+            match hear(s, &dir, &input, w.from, w.to, log) {
+                Some(v) => (v, true),
+                None => (vec![], false),
+            }
+        };
+        let mut f = Feat { from: w.from, to: w.to, peak: w.peak, excite: comb[r.clone()].to_vec(), loud: parts[0][r.clone()].to_vec(), chat: parts[1][r].to_vec(), said, heard, ..Default::default() };
+        if let Some((pic, off)) = picture(w) {
+            let (a, b) = if off > 0.0 { (0.0, w.to - w.from) } else { (w.from, w.to) };
+            f.scenes = scenes(&dir, &pic, a, b, off);
+            f.video = true;
+            let mut t = w.from + 1.0;
+            while t < w.to && frames.iter().filter(|x| x.0 == k).count() < 15 {
+                let name = format!("frame-{:.0}.png", t * 10.0);
+                if dir.join(&name).exists() || media::ffmpeg(&dir, &["-ss", &format!("{:.2}", t - off), "-i", &pic, "-frames:v", "1", "-vf", "scale=1280:-2", &name]).is_ok() {
+                    frames.push((k, t, dir.join(name)));
+                }
+                t += 3.0;
+            }
+        }
+        f.used = ledger::overlaps_used(&used, (w.from, w.to));
+        f.near_used = used.iter().map(|u| if u.1 < w.from { w.from - u.1 } else if u.0 > w.to { u.0 - w.to } else { 0.0 }).fold(f64::INFINITY, f64::min);
+        feats.push(f);
+    }
+    let mut boxes: Vec<Vec<[f64; 4]>> = vec![vec![]; feats.len()];
+    if !frames.is_empty() {
+        signals.push("scene changes");
+        llm::check_cancel()?;
+        log(&format!("Reading HUD text in {} frames…", frames.len()));
+        match ocr(&frames.iter().map(|f| f.2.clone()).collect::<Vec<_>>()) {
+            Ok(out) => {
+                let read = parse_ocr(&out);
+                for (k, f) in feats.iter_mut().enumerate() {
+                    let seen: Vec<(f64, Vec<OcrLine>)> = frames.iter().filter(|x| x.0 == k).filter_map(|x| read.iter().find(|r| Path::new(&r.0) == x.2).map(|r| (x.1, r.1.clone()))).collect();
+                    let all: Vec<&OcrLine> = seen.iter().flat_map(|m| m.1.iter()).collect();
+                    f.ocr_conf = (!seen.is_empty()).then(|| if all.is_empty() { 0.5 } else { all.iter().map(|l| l.conf).sum::<f64>() / all.len() as f64 });
+                    f.hud = hud_events(&seen);
+                    boxes[k] = all.iter().filter(|l| l.conf >= 0.4).map(|l| l.bbox).collect();
+                }
+                signals.push("HUD text");
+            }
+            Err(e) => notes.push(format!("HUD text check unavailable on this computer ({e:#}); ranked without it.")),
+        }
+    }
+
+    let niche = niche_words(o.profile.as_ref());
+    let tail = o.profile.as_ref().and_then(|p| p["style"]["payoff_secs"].as_f64()).unwrap_or(3.0).clamp(1.0, 8.0);
+    let ranked: Vec<Candidate> = feats.iter().map(|f| rank(f, len, &niche, tail)).collect();
+    let (keep, more) = finalize(&ranked, o.count, ranked.len());
+    let wins: Vec<Window> = keep.iter().map(|k| Window { from: feats[*k].from, to: feats[*k].to, said: feats[*k].said.clone(), hud: feats[*k].hud.clone(), boxes: boxes[*k].clone(), edited: false }).collect();
+    notes.insert(0, format!("Signals: {}. {} moments looked at. The fit score says how well a moment works as a short for this channel, not how many views it will get.", signals.join(", "), ranked.len()));
+    notes.extend(more);
+    let report = VodReport { id, source: src, duration: total, candidates: keep.iter().map(|k| ranked[*k].clone()).collect(), notes };
+    write_json(&dir.join("report.json"), &report)?;
+    write_json(&dir.join("windows.json"), &wins)?;
+    for e in fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with("frame-") || n.starts_with("probe-") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    let n = report.candidates.iter().filter(|c| !c.blocked).count();
+    log(&format!("{n} clip{} worth making", if n == 1 { "" } else { "s" }));
+    Ok(report)
+}
+
+/// A saved report.
+pub fn load_report(id: &str) -> Result<VodReport> {
+    read_json(&folder(id)?.join("report.json")).context("that analysis is gone: press Find clips again")
+}
+
+/// Ten seconds of the source's sound from `at`, to hear a moment before choosing it. Returns the file's path.
+pub fn preview(id: &str, at: f64) -> Result<String> {
+    let dir = folder(id)?;
+    let r = load_report(id)?;
+    let input = if r.source.kind == "file" { local_file(&r.source)?.to_string_lossy().to_string() } else { find(&dir, "audio.").context("this video's audio is gone: press Find clips again")? };
+    let at = at.max(0.0).floor();
+    let name = format!("preview-{at:.0}.m4a");
+    if !dir.join(&name).exists() {
+        media::ffmpeg(&dir, &["-ss", &format!("{at:.0}"), "-i", &input, "-t", "10", "-vn", "-c:a", "aac", "-b:a", "64k", &name])?;
+    }
+    Ok(dir.join(name).to_string_lossy().into())
+}
+
+/// You moved a pick's start or end: kept within 15 s of its window and 5-90 s long, saved in the report.
+pub fn trim(id: &str, index: usize, start: f64, end: f64) -> Result<Candidate> {
+    let dir = folder(id)?;
+    let mut r = load_report(id)?;
+    let mut wins: Vec<Window> = read_json(&dir.join("windows.json")).unwrap_or_default();
+    let (Some(c), Some(w)) = (r.candidates.get_mut(index), wins.get_mut(index)) else { bail!("that moment is not in the analysis") };
+    let (s, e) = clamp_edit(start, end, w.from, w.to, r.duration);
+    (c.start, c.end, w.edited) = (s, e, true);
+    c.cut_plan = format!("{} – {} ({:.0} s), set by you. Window {} – {}", hms(s), hms(e), e - s, hms(w.from), hms(w.to));
+    let out = c.clone();
+    write_json(&dir.join("report.json"), &r)?;
+    write_json(&dir.join("windows.json"), &wins)?;
+    Ok(out)
+}
+
+/// An edited range: within 15 s of the window, inside the video, 5-90 s long.
+pub fn clamp_edit(start: f64, end: f64, from: f64, to: f64, total: f64) -> (f64, f64) {
+    let lo = (from - 15.0).max(0.0);
+    let hi = (to + 15.0).min(if total > 0.0 { total } else { f64::MAX });
+    let s = start.clamp(lo, (hi - 5.0).max(lo));
+    let e = end.clamp(s + 5.0, (s + 90.0).min(hi).max(s + 5.0));
+    (s, e)
+}
+
+// ---------- make ----------
+
+/// One clip job per pick (indexes into the report), pinned to the source's channel. The writer runs when the first is made.
+pub fn make(s: &Settings, report: &VodReport, picks: &[usize], o: &VodOpts, log: &dyn Fn(&str)) -> Result<Vec<String>> {
+    let saved = load_report(&report.id)?;
+    let src = &saved.source;
+    check_source(src, &linked())?;
+    if src.kind == "file" {
+        local_file(src)?;
+    }
+    let dir = folder(&saved.id)?;
+    let wins: Vec<Window> = read_json(&dir.join("windows.json")).unwrap_or_default();
+    let meta: Meta = read_json(&dir.join("vod.json")).unwrap_or_default();
+    let len = length_bounds(&o.length);
+    let used = ledger::used_ranges(&ledger::source_key(&src.path_or_url));
+    let mut chosen: Vec<(Candidate, Window)> = vec![];
+    for i in picks {
+        let (Some(c), Some(w)) = (saved.candidates.get(*i), wins.get(*i)) else { continue };
+        if c.blocked || ledger::overlaps_used(&used, (c.start, c.end)) || chosen.iter().any(|p| p.0.start == c.start) {
+            log(&format!("  skipped {}: blocked or already used", hms(c.start)));
+            continue;
+        }
+        let mut c = c.clone();
+        if !w.edited {
+            c.end = c.end.min(c.start + len.1);
+        }
+        chosen.push((c, w.clone()));
+    }
+    chosen.truncate(MAX_CLIPS);
+    if chosen.is_empty() {
+        bail!("pick at least one moment that is not blocked");
+    }
+    let _pin = crate::settings::pin_channel(&src.channel_id);
+    let formula = crate::formula::load().map(|f| crate::formula::brief(&f)).unwrap_or_default();
+    let layout = if ["crop", "blur", "split"].contains(&o.layout.as_str()) { o.layout.clone() } else { "blur".into() };
+    let corner = o.facecam.clone().filter(|c| ["tl", "tr", "bl", "br"].contains(&c.as_str())).unwrap_or_else(|| "br".into());
+    let key = ledger::source_key(&src.path_or_url);
+    let parts = chosen.len() as u32;
+    let mut ids: Vec<String> = vec![];
+    for (k, (c, _)) in chosen.iter().enumerate() {
+        let label = format!("{} at {}", meta.title, hms(c.start));
+        let id = pipeline::create_job_with(&label, &[], &formula, 0)?;
+        let mut st = pipeline::load_state(&id)?;
+        (st.source_url, st.source_title, st.source_channel) = (src.path_or_url.clone(), meta.title.clone(), meta.channel.clone());
+        (st.group, st.part, st.parts) = (ids.first().cloned().unwrap_or_else(|| id.clone()), k as u32 + 1, parts);
+        (st.vod, st.layout, st.corner, st.rights, st.permission) = (saved.id.clone(), layout.clone(), corner.clone(), src.rights.clone(), src.authorized_by.clone().unwrap_or_default());
+        st.channel_id = src.channel_id.clone();
+        pipeline::save_state(&id, &st)?;
+        ledger::reserve(&key, c.start, c.end, &id, &label)?;
+        ids.push(id);
+    }
+    let profile: String = o.profile.as_ref().map(|p| p.to_string().chars().take(800).collect()).unwrap_or_default();
+    let batch = Batch { source: src.clone(), title: meta.title.clone(), channel: meta.channel.clone(), duration: saved.duration, length: len, picks: chosen };
+    write_json(&dir.join(format!("picks-{}.json", ids[0])), &batch)?;
+    fs::write(dir.join(format!("profile-{}.txt", ids[0])), profile)?;
+    log(&format!("{} clip{} queued; the writer is {}", ids.len(), if ids.len() == 1 { "" } else { "s" }, s.pick("clips").0));
+    Ok(ids)
+}
+
+/// The batch's shorts, written once for all its parts by the writer (only trimming inside each pick's window), or plainly
+/// if the writer fails. Saved as moments-<batch>.json.
+fn moments(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<Vec<Value>> {
+    let dir = folder(&st.vod)?;
+    let batch_id = if st.group.is_empty() { id.to_string() } else { st.group.clone() };
+    let path = dir.join(format!("moments-{batch_id}.json"));
+    if let Some(m) = read_json(&path) {
+        return Ok(m);
+    }
+    let b: Batch = read_json(&dir.join(format!("picks-{batch_id}.json"))).context("this batch's moments are missing: press Find clips again and make them anew")?;
+    let profile = fs::read_to_string(dir.join(format!("profile-{batch_id}.txt"))).unwrap_or_default();
+    stage(id, 2, 7, &format!("AI is trimming and writing {} short(s)…", b.picks.len()), log);
+    let raw = match llm::generate_json(s, "clips", &writer_prompt(&b, &profile, &st.formula)) {
+        Ok(v) => v["moments"].as_array().cloned().unwrap_or_default(),
+        Err(e) => {
+            llm::check_cancel()?;
+            log(&format!("  the writer failed ({e:#}): plain titles, no narration"));
+            vec![]
+        }
+    };
+    let credit = credit(&b.source, &b.title, &b.channel);
+    let mut out = merge_moments(&raw, &b.picks, b.length, &b.title);
+    let key = ledger::source_key(&b.source.path_or_url);
+    for (k, m) in out.iter_mut().enumerate() {
+        m["description"] = format!("{}{credit}", m["description"].as_str().unwrap_or("")).into();
+        m["hud_boxes"] = json!(b.picks[k].1.boxes);
+        let part = pipeline::list_jobs_all().into_iter().find(|j| (j["group"] == batch_id.as_str() || j["id"] == batch_id.as_str()) && j["part"].as_u64().unwrap_or(1) == k as u64 + 1);
+        if let Some(job) = part.as_ref().and_then(|j| j["id"].as_str()) {
+            ledger::reserve(&key, m["start"].as_f64().unwrap_or(0.0), m["end"].as_f64().unwrap_or(0.0), job, m["title"].as_str().unwrap_or(""))?;
+        }
+    }
+    write_json(&path, &out)?;
+    Ok(out)
+}
+
+/// cut.mp4 for one clip: straight from the file, or only its part of the link (up to 1080p, a little padding).
+fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &dyn Fn(&str)) -> Result<()> {
+    let (start, end) = (script["start"].as_f64().unwrap_or(0.0), script["end"].as_f64().unwrap_or(45.0));
+    let len = format!("{:.2}", end - start);
+    if !st.source_url.starts_with("https://") {
+        let file = PathBuf::from(&st.source_url);
+        if !file.is_file() {
+            bail!("the video file is gone: {}", file.display());
+        }
+        stage(id, 3, 7, &format!("Cutting {} – {}…", hms(start), hms(end)), log);
+        let (ss, input) = (format!("{start:.2}"), file.to_string_lossy().to_string());
+        return media::encode(s, dir, ["-ss", &ss, "-i", &input, "-t", &len].map(String::from).to_vec(), &["-c:a", "aac", "cut.mp4"]);
+    }
+    let total = read_json::<Meta>(&folder(&st.vod)?.join("vod.json")).map(|m| m.duration).unwrap_or(0.0);
+    let (a, b) = ((start - PAD).max(0.0), if total > 0.0 { (end + PAD).min(total) } else { end + PAD });
+    if find(dir, "section.").is_none() {
+        stage(id, 3, 7, &format!("Downloading only {} – {} of the video…", hms(a), hms(b)), log);
+        let args = section_args(&st.source_url, a, b);
+        ytdlp(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), log)?;
+    }
+    let sec = find(dir, "section.").context("yt-dlp did not save that part of the video")?;
+    let off = section_offset(start, a, b, media::duration(&dir.join(&sec))?);
+    stage(id, 3, 7, &format!("Cutting {} – {}…", hms(start), hms(end)), log);
+    media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &["-c:a", "aac", "cut.mp4"])?;
+    let _ = fs::remove_file(dir.join(sec));
+    Ok(())
+}
+
+/// Every clip of this source has been cut: the downloaded audio and listening files go (the analysis stays, so another
+/// Find clips only downloads the audio again).
+fn tidy(id: &str) {
+    let Ok(dir) = folder(id) else { return };
+    let pending = pipeline::list_jobs_all().iter().any(|j| j["vod"] == id && j["id"].as_str().and_then(|i| pipeline::job_dir(i).ok()).is_some_and(|d| !d.join("cut.mp4").exists()));
+    if pending {
+        return;
+    }
+    for e in fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with("audio.") || n.starts_with("preview-") || (n.starts_with("win-") && n.ends_with(".wav")) || n == "source.live_chat.json" {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Builds one VOD clip: its words (the writer, once per batch), the cut, Whisper subtitles of the clip, the narration lines
+/// in the channel's voice over the ducked source sound, the layout, captions clear of the HUD, and a thumbnail.
+pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
+    let st = pipeline::load_state(id)?;
+    let dir = pipeline::job_dir(id)?;
+    let script_path = dir.join("script.json");
+    if !script_path.exists() {
+        let all = moments(s, id, &st, log)?;
+        let m = all.get(st.part.max(1) as usize - 1).context("this part has no moment; delete it")?;
+        write_json(&script_path, m)?;
+    }
+    let script: Value = read_json(&script_path).context("script.json is unreadable")?;
+    log(&format!("Moment: “{}”", script["title"].as_str().unwrap_or("")));
+    if !dir.join("cut.mp4").exists() {
+        cut(s, id, &dir, &script, &st, log)?;
+        tidy(&st.vod);
+    }
+    let dur = media::duration(&dir.join("cut.mp4"))?;
+    if !dir.join("cut.srt").exists() {
+        stage(id, 4, 7, "Writing subtitles (Whisper, this clip only)…", log);
+        if let Err(e) = tools::transcribe(&dir, "cut.mp4", "cut.srt", &s.caption_language, log) {
+            log(&format!("  subtitles skipped: {e:#}"));
+        }
+    }
+    let speech = tools::parse_srt(&fs::read_to_string(dir.join("cut.srt")).unwrap_or_default());
+    let start = script["start"].as_f64().unwrap_or(0.0);
+    let (mut voices, mut said): (Vec<(f64, f64, String)>, Vec<(f64, f64, String)>) = (vec![], vec![]);
+    let lines = script["commentary"].as_array().cloned().unwrap_or_default();
+    if !lines.is_empty() {
+        stage(id, 5, 7, &format!("Recording {} narration line(s)…", lines.len()), log);
+    }
+    for (k, l) in lines.iter().enumerate() {
+        let (Some(at), Some(text)) = (l["at"].as_f64(), l["line"].as_str()) else { continue };
+        let rel = at - start;
+        if rel < 0.0 || rel > dur - 1.0 {
+            continue;
+        }
+        let sub = dir.join(format!("nar-{k}"));
+        let wav = sub.join("voice.wav");
+        if !wav.exists() {
+            fs::create_dir_all(&sub)?;
+            fs::write(sub.join("narration.txt"), text)?;
+            if let Err(e) = media::voice(s, &sub, log) {
+                llm::check_cancel()?;
+                log(&format!("  narration line skipped: {e:#}"));
+                continue;
+            }
+        }
+        let d = media::duration(&wav).unwrap_or(0.0).min(dur - rel);
+        if d > 0.0 {
+            voices.push((rel, d, format!("nar-{k}/voice.wav")));
+            said.push((rel, rel + d, text.to_string()));
+        }
+    }
+    let boxes: Vec<[f64; 4]> = serde_json::from_value(script["hud_boxes"].clone()).unwrap_or_default();
+    let margin = caption_margin(&st.layout, &boxes);
+    fs::write(dir.join("captions.ass"), media::clip_ass_lines(s, script["hook"].as_str().unwrap_or(""), &said, &speech, dur, margin))?;
+    stage(id, 6, 7, "Rendering the short…", log);
+    media::render_narrated(s, &dir, dur, &media::frame(&st.layout, &st.corner), &voices)?;
+    stage(id, 7, 7, "Making thumbnail…", log);
+    media::thumbnail(&dir, script["thumbnail_text"].as_str().unwrap_or(""))?;
+    log("Clip ready ✔");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quiet_hud_clip() -> Feat {
+        Feat {
+            from: 0.0,
+            to: 60.0,
+            peak: 30.0,
+            excite: vec![0.2; 60],
+            loud: vec![0.3; 60],
+            chat: vec![0.0; 60],
+            said: vec![(6.0, 9.0, "okay we need to lose the police first".into()), (20.0, 23.0, "go go go".into()), (44.0, 46.0, "yes".into())],
+            heard: true,
+            scenes: vec![4.5],
+            hud: vec![Hud { t: 40.0, kind: "success".into(), text: "MISSION PASSED".into() }],
+            ocr_conf: Some(0.9),
+            video: true,
+            near_used: f64::INFINITY,
+            ..Default::default()
+        }
+    }
+
+    fn loud_filler() -> Feat {
+        Feat { from: 0.0, to: 60.0, peak: 30.0, excite: vec![3.5; 60], loud: vec![3.5; 60], chat: vec![0.0; 60], said: vec![(10.0, 11.0, "AAAH".into())], heard: true, video: true, near_used: f64::INFINITY, ..Default::default() }
+    }
+
+    #[test]
+    fn a_quiet_hud_confirmed_payoff_outranks_loud_filler() {
+        let len = length_bounds("30-45");
+        let quiet = rank(&quiet_hud_clip(), len, &[], 3.0);
+        let loud = rank(&loud_filler(), len, &[], 3.0);
+        assert!(quiet.fit_score > loud.fit_score, "{quiet:?}\n{loud:?}");
+        assert!(quiet.fit_score >= VIABLE && loud.fit_score < VIABLE, "{} {}", quiet.fit_score, loud.fit_score);
+        assert_eq!((quiet.start, quiet.end), (6.0, 43.0)); // opens on speech, ends 3 s after MISSION PASSED
+        for e in ["clear hook", "payoff", "HUD confirmed", "room for narration"] {
+            assert!(quiet.evidence.contains(&e.to_string()), "{e}: {quiet:?}");
+        }
+        assert!(quiet.reasons.iter().any(|r| r.contains("MISSION PASSED")) && quiet.cut_plan.contains("MISSION PASSED"));
+        assert!(!quiet.blocked && quiet.flags.is_empty(), "{quiet:?}");
+        assert!(quiet.commentary_plan.iter().all(|c| c["at"].as_f64().unwrap() >= quiet.start && c["line"] == ""));
+        assert!(loud.flags.contains(&"loud without context".to_string()) && !loud.evidence.contains(&"payoff".to_string()));
+        // Already made: blocked whatever it scores, and never offered.
+        let used = rank(&Feat { used: true, near_used: 0.0, ..quiet_hud_clip() }, len, &[], 3.0);
+        assert!(used.blocked && used.flags.contains(&"already used in another short".to_string()));
+        let (keep, notes) = finalize(&[used.clone(), loud.clone()], 3, 2);
+        assert_eq!(keep, vec![0]); // shown, but only as blocked
+        assert!(notes[0].starts_with("No viable clips") && notes[1].contains("already used"), "{notes:?}");
+        // Long clips carry the copyright caveat.
+        assert!(rank(&quiet_hud_clip(), length_bounds("60-90"), &[], 3.0).flags.contains(&LONG_CAVEAT.to_string()));
+    }
+
+    #[test]
+    fn cuts_open_clean_and_never_end_mid_sentence() {
+        let mut f = quiet_hud_clip();
+        f.said.push((40.0, 44.5, "and that is how it is done".into()));
+        let (s, e) = plan_cut(&f, (30.0, 45.0), 3.0);
+        assert_eq!((s, e), (6.0, 44.5));
+        // No HUD: the cut ends after the loudest second; never longer than the preset.
+        let g = Feat { hud: vec![], said: vec![], scenes: vec![], peak: 50.0, ..quiet_hud_clip() };
+        let (s, e) = plan_cut(&g, (15.0, 30.0), 3.0);
+        assert!((e - 53.0).abs() < 1e-9 && (e - s - 22.5).abs() < 1e-9, "{s} {e}");
+        // A window shorter than the preset gives the whole window.
+        let tiny = Feat { to: 12.0, peak: 5.0, hud: vec![], said: vec![], scenes: vec![], ..quiet_hud_clip() };
+        assert_eq!(plan_cut(&tiny, (30.0, 45.0), 3.0), (0.0, 12.0));
+    }
+
+    #[test]
+    fn no_viable_clips_gives_an_empty_explained_report() {
+        let low = |fit: u8, start: f64| Candidate { fit_score: fit, start, end: start + 30.0, ..Default::default() };
+        let (keep, notes) = finalize(&[low(30, 0.0), low(44, 100.0), low(12, 200.0)], 5, 3);
+        assert!(keep.is_empty());
+        assert_eq!(notes, vec!["No viable clips: none of the 3 moments looked at reached a fit score of 45 (best 44). Loud parts without a clear hook or payoff are not offered as filler.".to_string()]);
+        let (keep, notes) = finalize(&[], 3, 0);
+        assert!(keep.is_empty() && notes[0].contains("too short or silent"));
+        // Only one clears the bar: one is offered, and the notes say so (no filler).
+        let (keep, notes) = finalize(&[low(30, 0.0), low(81, 100.0), low(20, 200.0)], 3, 3);
+        assert_eq!(keep, vec![1]);
+        assert!(notes[0].starts_with("Only 1 moment cleared") && notes[0].contains("one is offered instead of 3"), "{notes:?}");
+        // Auto takes every viable one (up to 10), best first, and adds no note.
+        let many: Vec<Candidate> = (0..14).map(|i| low(50 + i as u8, i as f64 * 100.0)).collect();
+        let (keep, notes) = finalize(&many, 0, 14);
+        assert_eq!(keep.len(), 10);
+        assert_eq!(keep[0], 13);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn the_writer_may_only_trim_inside_a_window() {
+        let len = (30.0, 45.0);
+        assert_eq!(accept_range(Some(500.0), Some(540.0), 100.0, 160.0, len), None); // invented: rejected
+        assert_eq!(accept_range(Some(90.0), Some(200.0), 100.0, 160.0, len), Some((100.0, 145.0))); // clamped
+        assert_eq!(accept_range(Some(110.0), Some(115.0), 100.0, 160.0, len), None); // too short
+        assert_eq!(accept_range(Some(150.0), Some(140.0), 100.0, 160.0, len), None);
+        assert_eq!(accept_range(None, Some(140.0), 100.0, 160.0, len), None);
+        let c = Candidate { start: 106.0, end: 143.0, fit_score: 80, ..Default::default() };
+        let w = Window { from: 100.0, to: 160.0, ..Default::default() };
+        let raw = vec![json!({"candidate": 0, "start": 500.0, "end": 540.0, "title": "Invented", "hook": "x",
+            "commentary": [{"at": 110.0, "line": "Watch the left lane."}, {"at": 520.0, "line": "outside"}, {"at": 120.0, "line": ""}]})];
+        let out = merge_moments(&raw, &[(c.clone(), w.clone())], len, "GTA 6 stream");
+        assert_eq!((out[0]["start"].as_f64(), out[0]["end"].as_f64(), out[0]["title"].as_str()), (Some(106.0), Some(143.0), Some("Invented")));
+        assert_eq!(out[0]["commentary"], json!([{"at": 110.0, "line": "Watch the left lane."}]));
+        assert_eq!(out[0]["intro"], "");
+        // Inside the window: trimmed as the writer said. Edited by you: kept as you set it.
+        let ok = vec![json!({"candidate": 0, "start": 112.0, "end": 150.0, "title": "Fits"})];
+        assert_eq!(merge_moments(&ok, &[(c.clone(), w.clone())], len, "T")[0]["start"].as_f64(), Some(112.0));
+        let mine = Window { edited: true, ..w.clone() };
+        assert_eq!(merge_moments(&ok, &[(c.clone(), mine)], len, "T")[0]["start"].as_f64(), Some(106.0));
+    }
+
+    #[test]
+    fn a_failed_writer_still_gives_one_short_per_pick() {
+        let len = (30.0, 45.0);
+        let picks = vec![
+            (Candidate { start: 600.0, end: 640.0, ..Default::default() }, Window { from: 590.0, to: 660.0, said: vec![(601.0, 604.0, "NO WAY he just did that. Clip it!".into())], hud: vec![], ..Default::default() }),
+            (Candidate { start: 7000.0, end: 7040.0, ..Default::default() }, Window { from: 6990.0, to: 7050.0, hud: vec![Hud { t: 7030.0, kind: "fail".into(), text: "Wasted".into() }], ..Default::default() }),
+            (Candidate { start: 3.0, end: 40.0, ..Default::default() }, Window::default()),
+        ];
+        let out = merge_moments(&[], &picks, len, "GTA 6 stream");
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0]["title"].as_str(), out[0]["hook"].as_str()), (Some("NO WAY he just did that"), Some("NO WAY he just did that")));
+        assert_eq!((out[1]["title"].as_str(), out[1]["hook"].as_str()), (Some("WASTED in GTA 6 stream"), Some("WASTED")));
+        assert_eq!(out[2]["title"], "GTA 6 stream at 0:03");
+        for (m, (c, _)) in out.iter().zip(&picks) {
+            assert_eq!((m["start"].as_f64(), m["end"].as_f64()), (Some(c.start), Some(c.end)));
+            assert!(m["fallback"] == true && m["commentary"] == json!([]) && m["tags"].is_array());
+        }
+        // A writer answer without a title counts as no answer.
+        assert_eq!(merge_moments(&[json!({"candidate": 0, "start": 600.0, "end": 640.0})], &picks[..1], len, "T")[0]["fallback"], true);
+    }
+
+    #[test]
+    fn hud_text_is_read_from_both_oses_and_scored() {
+        let out = r#"{"file":"/tmp/s/frame-1000.png","lines":[{"text":"MISSION PASSED","conf":0.98,"x":0.3,"y":0.4,"w":0.4,"h":0.08},{"text":"$1,250","conf":0.5,"x":0.8,"y":0.05,"w":0.1,"h":0.04}]}
+osascript: some warning
+{"lines":{"h":0.05,"text":"W A S T E D","w":0.3,"y":0.45,"x":0.35,"conf":1},"file":"C:\\aiyt\\frame-1030.png"}
+{"file":"/tmp/s/frame-1060.png","lines":[]}
+{"file":"/tmp/s/frame-1090.png","lines":[{"text":"MISSION FAILED","conf":0.2},{"text":"  "}]}"#;
+        let r = parse_ocr(out);
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0].1[0], OcrLine { text: "MISSION PASSED".into(), conf: 0.98, bbox: [0.3, 0.4, 0.4, 0.08] });
+        assert_eq!((r[1].0.as_str(), r[1].1[0].text.as_str(), r[1].1[0].conf), ("C:\\aiyt\\frame-1030.png", "W A S T E D", 1.0));
+        assert!(r[2].1.is_empty() && r[3].1.len() == 1);
+        for (t, k) in [("MISSION PASSED", Some("success")), ("W A S T E D", Some("fail")), ("BUSTED!", Some("fail")), ("PlayerX killed PlayerY", Some("kill")), ("Lose the cops.", Some("objective")), ("$1,250", None), ("Respect +", None)] {
+            assert_eq!(hud_kind(t), k, "{t}");
+        }
+        let frames: Vec<(f64, Vec<OcrLine>)> = vec![(100.0, r[0].1.clone()), (103.0, r[0].1.clone()), (103.0, r[1].1.clone()), (109.0, r[3].1.clone())];
+        let ev = hud_events(&frames);
+        assert_eq!(ev, vec![Hud { t: 100.0, kind: "success".into(), text: "MISSION PASSED".into() }, Hud { t: 103.0, kind: "fail".into(), text: "W A S T E D".into() }]);
+    }
+
+    #[test]
+    fn captions_keep_clear_of_hud_text() {
+        assert_eq!(caption_margin("blur", &[]), 560);
+        let bottom_centre = [0.3, 0.85, 0.4, 0.1]; // mission text at the bottom of the game picture
+        assert_eq!(caption_margin("blur", &[bottom_centre]), 420); // below the picture instead
+        assert_eq!(caption_margin("crop", &[[0.4, 0.6, 0.2, 0.1]]), 960);
+        assert_eq!(caption_margin("crop", &[[0.02, 0.6, 0.2, 0.1]]), 560); // a corner HUD is outside the crop
+        assert_eq!(caption_margin("split", &[[0.4, 0.9, 0.2, 0.08]]), 420);
+    }
+
+    #[test]
+    fn rights_are_hard_gates() {
+        let linked = vec!["UC1".to_string()];
+        let src = |kind: &str, p: &str, rights: &str, who: Option<&str>, ch: &str| VodSource { kind: kind.into(), path_or_url: p.into(), rights: rights.into(), authorized_by: who.map(String::from), channel_id: ch.into() };
+        let err = |s: VodSource| format!("{:#}", check_source(&s, &linked).unwrap_err());
+        assert!(check_source(&src("file", "/v/a.mp4", "own", None, "UC1"), &linked).is_ok());
+        assert!(check_source(&src("file", "/v/a.mp4", "authorized", Some("StreamerX, Discord 3 May"), "UC1"), &linked).is_ok());
+        assert!(check_source(&src("url", "https://www.youtube.com/watch?v=x", "own", None, "UC1"), &linked).is_ok());
+        assert!(check_source(&src("url", "https://youtu.be/x", "ccby", None, "UC1"), &linked).is_ok());
+        assert!(err(src("file", "/v/a.mp4", "own", None, "")).contains("linked channels"));
+        assert!(err(src("file", "/v/a.mp4", "own", None, "UC9")).contains("linked channels"));
+        assert!(err(src("file", "/v/a.mp4", "authorized", Some(" "), "UC1")).contains("who authorized"));
+        assert!(err(src("file", "/v/a.mp4", "authorized", None, "UC1")).contains("who authorized"));
+        assert!(err(src("file", "/v/a.mp4", "ccby", None, "UC1")).contains("needs the YouTube link"));
+        assert!(err(src("url", "https://www.youtube.com/watch?v=x", "authorized", Some("Them"), "UC1")).contains("never authorizes"));
+        assert!(err(src("url", "https://www.twitch.tv/videos/1", "own", None, "UC1")).contains("add the file"));
+        assert!(err(src("url", "https://kick.com/x", "ccby", None, "UC1")).contains("add the file"));
+        assert!(check_source(&src("url", "http://youtube.com/watch?v=x", "own", None, "UC1"), &linked).is_err());
+        assert!(err(src("file", "/v/a.mp4", "", None, "UC1")).contains("choose why"));
+        assert!(credit(&src("url", "https://youtu.be/x", "ccby", None, "UC1"), "T", "C").contains("Licensed under Creative Commons Attribution (CC BY)"));
+        assert_eq!(credit(&src("file", "/v/a.mp4", "authorized", Some("StreamerX,\n Discord."), "UC1"), "T", "C"), "\n\nFootage used with the creator's permission (StreamerX, Discord).");
+        assert_eq!(credit(&src("file", "/v/a.mp4", "own", None, "UC1"), "My stream", ""), "\n\nFrom my own stream \"My stream\".");
+        let _ = crate::settings::OUT_DIR.set(std::env::temp_dir());
+        assert!(folder("vod-file-ab12").is_ok() && folder("../x").is_err() && folder("vod-../x").is_err() && folder("abc").is_err());
+        let file = src("file", "/nope/a.txt", "own", None, "UC1");
+        assert!(format!("{:#}", local_file(&file).unwrap_err()).contains("choose a video file"));
+        assert!(format!("{:#}", local_file(&VodSource { path_or_url: "/nope/a.mp4".into(), ..file }).unwrap_err()).contains("not found"));
+    }
+
+    #[test]
+    fn the_contract_speaks_camel_case() {
+        let s: VodSource = serde_json::from_value(json!({"kind": "file", "pathOrUrl": "/v/a.mp4", "rights": "authorized", "authorizedBy": "X", "channelId": "UC1"})).unwrap();
+        assert_eq!((s.path_or_url.as_str(), s.authorized_by.as_deref(), s.channel_id.as_str()), ("/v/a.mp4", Some("X"), "UC1"));
+        let o: VodOpts = serde_json::from_value(json!({"count": 0, "length": "60-90", "layout": "split", "facecam": "tr", "profile": {"genre": "GTA"}})).unwrap();
+        assert_eq!((o.count, o.facecam.as_deref(), o.profile.unwrap()["genre"].as_str()), (0, Some("tr"), Some("GTA")));
+        let c = serde_json::to_value(Candidate::default()).unwrap();
+        let mut keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["blocked", "commentaryPlan", "cutPlan", "end", "evidence", "fitScore", "flags", "reasons", "start"]);
+        let r = serde_json::to_value(VodReport::default()).unwrap();
+        assert!(["id", "source", "duration", "candidates", "notes"].iter().all(|k| r.get(*k).is_some()));
+        assert_eq!(length_bounds("15-30"), (15.0, 30.0));
+        assert_eq!(length_bounds("anything"), (30.0, 45.0));
+    }
+
+    #[test]
+    fn loudness_and_scenes_lines_become_times() {
+        let txt = "frame:0    pts:0       pts_time:0\nlavfi.astats.Overall.Peak_level=-37.3\nlavfi.astats.Overall.RMS_level=-41.0\n\
+                   frame:1    pts:8000    pts_time:1\nlavfi.astats.Overall.Peak_level=-inf\nlavfi.astats.Overall.RMS_level=-inf\n\
+                   frame:2    pts:16000   pts_time:2\nlavfi.astats.Overall.Peak_level=-3.3\nlavfi.astats.Overall.RMS_level=-15.0\n\
+                   frame:9    pts:72000   pts_time:9\nlavfi.astats.Overall.RMS_level=-1.0\n";
+        assert_eq!(parse_loudness(txt, 4), vec![(-41.0, -37.3), (-90.0, -90.0), (-15.0, -3.3), (-90.0, -90.0)]);
+        let sc = "frame:0    pts:1001    pts_time:2.002\nlavfi.scene_score=0.51\nframe:1    pts:9009    pts_time:18.018\nlavfi.scene_score=0.9\n";
+        assert_eq!(parse_scenes(sc, 100.0), vec![102.002, 118.018]);
+    }
+
+    #[test]
+    fn windows_score_loud_and_chat_moments_and_spread_out() {
+        let secs = 1200;
+        let mut loud: Vec<(f64, f64)> = (0..secs).map(|i| (-30.0 + (i % 7) as f64 * 0.3, -18.0 + (i % 5) as f64 * 0.2)).collect();
+        loud.iter_mut().take(215).skip(200).for_each(|x| *x = (-8.0, 0.0));
+        let mut chat: Vec<f64> = (0..secs).map(|i| if i % 3 == 0 { 1.0 } else { 0.0 }).collect();
+        chat.iter_mut().take(820).skip(800).for_each(|x| *x = 12.0);
+        let (comb, parts) = combine(&loud, &chat, &[]);
+        assert_eq!((comb.len(), parts[1].len()), (secs, secs));
+        let w = windows(&comb, 45, HOP);
+        assert_eq!((w[0].from, w[0].to, w.last().unwrap().to), (0.0, 45.0, secs as f64));
+        let top = select(&w, 2, secs as f64);
+        assert!(top.iter().any(|c| c.peak >= 200.0 && c.peak < 215.0) && top.iter().any(|c| c.peak >= 800.0 && c.peak < 820.0), "{top:?}");
+        assert!(w.iter().find(|c| c.from == 500.0).unwrap().score < top[1].score);
+        // Captions alone also find a moment.
+        let text = text_cues(&[(1000.0, 1004.0, "[Laughter] NO WAY that just happened!".into())], secs);
+        let flat: Vec<(f64, f64)> = (0..secs).map(|i| (-30.0 + (i % 7) as f64 * 0.3, -18.0)).collect();
+        let (comb, _) = combine(&flat, &[], &text);
+        let best = select(&windows(&comb, 45, HOP), 1, secs as f64);
+        assert!(best[0].from <= 1000.0 && best[0].to >= 1004.0, "{best:?}");
+        // Bunched strong windows: never overlapping, at most 3 from one stretch while others have some.
+        let mut c: Vec<Win> = (0..24).map(|k| Win { from: k as f64 * 5.0, to: k as f64 * 5.0 + 45.0, peak: k as f64 * 5.0 + 20.0, score: 9.0 - k as f64 * 0.01 }).collect();
+        c.extend((0..10).map(|k| Win { from: 600.0 + k as f64 * 300.0, to: 645.0 + k as f64 * 300.0, peak: 610.0 + k as f64 * 300.0, score: 2.0 + k as f64 * 0.1 }));
+        let p = select(&c, 6, 3600.0);
+        assert_eq!(p.len(), 6);
+        assert!(p.iter().enumerate().all(|(i, a)| p[i + 1..].iter().all(|b| a.to <= b.from || b.to <= a.from)));
+        assert!(p.iter().filter(|x| x.peak < 600.0).count() <= 3);
+        let few: Vec<Win> = (0..6).map(|k| Win { from: k as f64 * 50.0, to: k as f64 * 50.0 + 45.0, peak: k as f64 * 50.0, score: 5.0 }).collect();
+        assert_eq!(select(&few, 4, 3600.0).len(), 4); // the spread cap gives way rather than returning fewer
+    }
+
+    #[test]
+    fn live_chat_lines_become_a_rate_per_second() {
+        let msg = |ms: &str, text: &str| format!(r#"{{"replayChatItemAction":{{"actions":[{{"addChatItemAction":{{"item":{{"liveChatTextMessageRenderer":{{"message":{{"runs":[{{"text":"{text}"}}]}},"timestampUsec":"1"}}}}}}}}],"videoOffsetTimeMsec":"{ms}"}},"isLive":true}}"#);
+        let emoji = r#"{"replayChatItemAction":{"actions":[{"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"message":{"runs":[{"emoji":{"emojiId":"x","shortcuts":[":face-with-tears-of-joy:"]}}]}}}}}],"videoOffsetTimeMsec":"16500"}}"#;
+        let paid = r#"{"replayChatItemAction":{"actions":[{"addChatItemAction":{"item":{"liveChatPaidMessageRenderer":{"message":{"runs":[{"text":"gg"}]}}}}}],"videoOffsetTimeMsec":"20000"}}"#;
+        let ticker = r#"{"replayChatItemAction":{"actions":[{"addLiveChatTickerItemAction":{"item":{}}}],"videoOffsetTimeMsec":"16000"}}"#;
+        let lines = [msg("16100", "hello"), msg("16900", "LMAO"), emoji.into(), paid.into(), ticker.into(), msg("-5000", "early"), "not json".into(), msg("99000", "after the end")];
+        let rate = chat_rate(&lines.join("\n"), 30);
+        assert_eq!(rate[16 - CHAT_LAG], 5.0); // a plain message, a hype one and a laughing emoji
+        assert_eq!(rate[20 - CHAT_LAG], 3.0); // paid
+        assert_eq!(rate.iter().sum::<f64>(), 8.0);
+    }
+
+    #[test]
+    fn only_the_chosen_parts_are_downloaded() {
+        let u = "https://www.youtube.com/watch?v=abc";
+        assert_eq!(section_args(u, 3723.456, 3780.0), ["--no-playlist", "-f", FORMAT, "--merge-output-format", "mp4", "--download-sections", "*3723.46-3780.00", "-o", "section.%(ext)s", "--", u]);
+        let p = probe_args(u, &[(100.0, 160.0), (900.5, 960.2)]);
+        assert_eq!(p[..5], ["--no-playlist", "-f", "bv*[height<=480]/b[height<=480]", "-o", "probe-%(section_start)d.%(ext)s"]);
+        assert_eq!(p[5..], ["--download-sections", "*100-160", "--download-sections", "*900-961", "--", u]);
+        assert_eq!(section_offset(100.0, 97.0, 150.0, 53.0), 3.0);
+        assert_eq!(section_offset(100.0, 97.0, 150.0, 55.5), 5.5); // began 2.5 s early, at a keyframe
+    }
+
+    #[test]
+    fn profile_words_mark_niche_fit_and_edits_stay_near_their_window() {
+        let p = json!({"genre": "GTA 6 heists", "format": "funny fails", "notes": "police chases, with clips"});
+        assert_eq!(niche_words(Some(&p)), ["heists", "funny", "fails", "police", "chases"]);
+        assert!(niche_words(None).is_empty());
+        let c = rank(&quiet_hud_clip(), (30.0, 45.0), &niche_words(Some(&p)), 3.0);
+        assert!(c.evidence.contains(&"fits your niche".to_string()));
+        assert_eq!(clamp_edit(50.0, 300.0, 100.0, 160.0, 170.0), (85.0, 170.0));
+        assert_eq!(clamp_edit(120.0, 121.0, 100.0, 160.0, 170.0), (120.0, 125.0));
+        assert_eq!((hms(59.4), hms(3725.0)), ("0:59".to_string(), "1:02:05".to_string()));
+    }
+}
+
+/// The steps after the cut on made-up video (ffmpeg only, nothing fetched, no AI): a local file is cut at the right second,
+/// a narration line is mixed over the ducked sound, and every layout renders 1080x1920. `cargo test vod_cut_render -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn vod_cut_render() {
+    let tmp = std::env::temp_dir().join("aiyt-vod-render");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let _ = crate::settings::OUT_DIR.set(tmp.clone());
+    let s = Settings::default();
+    let src = tmp.join("stream.mp4");
+    media::ffmpeg(&tmp, &["-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=60", "-f", "lavfi", "-i", "sine=frequency=440:duration=60", "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "stream.mp4"]).unwrap();
+    for layout in ["crop", "blur", "split"] {
+        let id = format!("render-{layout}");
+        let dir = pipeline::job_dir(&id).unwrap();
+        fs::create_dir_all(dir.join("nar-0")).unwrap();
+        let st = JobState { vod: "vod-test".into(), source_url: src.to_string_lossy().into(), layout: layout.into(), corner: "tr".into(), ..Default::default() };
+        cut(&s, &id, &dir, &json!({"start": 10.0, "end": 40.0}), &st, &|m| println!("{m}")).unwrap();
+        let dur = media::duration(&dir.join("cut.mp4")).unwrap();
+        assert!((dur - 30.0).abs() < 0.5, "{dur}");
+        media::ffmpeg(&dir, &["-f", "lavfi", "-i", "sine=frequency=880:duration=2", "nar-0/voice.wav"]).unwrap();
+        let voices = vec![(5.0, 2.0, "nar-0/voice.wav".to_string())];
+        let margin = caption_margin(layout, &[[0.3, 0.85, 0.4, 0.1]]);
+        fs::write(dir.join("captions.ass"), media::clip_ass_lines(&s, "Hook here", &[(5.0, 7.0, "Watch the left lane".into())], &[(1.0, 3.0, "hello there".into())], dur, margin)).unwrap();
+        media::render_narrated(&s, &dir, dur, &media::frame(layout, "tr"), &voices).unwrap();
+        let probe = |what: &str| String::from_utf8_lossy(&run(command("ffprobe").args(["-v", "error", "-select_streams", what, "-show_entries", "stream=width,height,codec_type", "-of", "csv=p=0"]).arg(dir.join("short.mp4")), "ffprobe").unwrap()).trim().to_string();
+        assert_eq!(probe("v:0"), "video,1080,1920", "{layout}");
+        assert_eq!(probe("a:0"), "audio", "{layout}");
+        let d = media::duration(&dir.join("short.mp4")).unwrap();
+        assert!(d < 60.0 && (d - 30.0).abs() < 0.5, "{layout}: {d}");
+        media::ffmpeg(&dir, &["-ss", "5.5", "-i", "short.mp4", "-frames:v", "1", &format!("../{layout}.jpg")]).unwrap();
+    }
+}
+
+/// The OS's own OCR on a made-up HUD frame: `cargo test vod_ocr_live -- --ignored --nocapture` (runs Vision on a Mac,
+/// Windows.Media.Ocr on Windows).
+#[cfg(test)]
+#[test]
+#[ignore]
+fn vod_ocr_live() {
+    let tmp = std::env::temp_dir().join("aiyt-vod-ocr");
+    fs::create_dir_all(&tmp).unwrap();
+    let _ = crate::settings::OUT_DIR.set(tmp.clone());
+    media::ffmpeg(&tmp, &["-f", "lavfi", "-i", "color=c=0x202020:s=1280x720:d=1", "-vf", "drawtext=text='MISSION PASSED':fontsize=96:fontcolor=yellow:x=(w-tw)/2:y=(h-th)/2", "-frames:v", "1", "hud.png"]).unwrap();
+    let out = ocr(&[tmp.join("hud.png")]).unwrap();
+    println!("{out}");
+    let read = parse_ocr(&out);
+    assert!(read[0].1.iter().any(|l| hud_kind(&l.text) == Some("success")), "{read:?}");
+}
+
+/// The whole flow on a short real CC BY video: `cargo test vod_live -- --ignored --nocapture`. Downloads from YouTube,
+/// runs Whisper, OCR and the writer: only when that is wanted.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn vod_live() {
+    let tmp = std::env::temp_dir().join("aiyt-vod-live");
+    let _ = crate::settings::OUT_DIR.set(tmp.join("out"));
+    let _ = crate::settings::CONFIG_DIR.set(tmp.join("cfg"));
+    fs::create_dir_all(out_dir()).unwrap();
+    fs::create_dir_all(tmp.join("cfg")).unwrap();
+    crate::settings::save_channels(&[crate::settings::ChannelEntry { id: "UCtest".into(), title: "Test".into(), ..Default::default() }]).unwrap();
+    let s = Settings { writer: "claude".into(), voice: "local".into(), ..Default::default() };
+    let log = |m: &str| println!("{m}");
+    let src = VodSource { kind: "url".into(), path_or_url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into(), rights: "ccby".into(), authorized_by: None, channel_id: "UCtest".into() };
+    let o = VodOpts { count: 3, length: "30-45".into(), layout: "blur".into(), ..Default::default() };
+    let r = analyze(&s, &src, &o, &log).unwrap();
+    println!("{}", serde_json::to_string_pretty(&r).unwrap());
+    if r.candidates.is_empty() {
+        assert!(r.notes.iter().any(|n| n.starts_with("No viable clips")));
+        return;
+    }
+    assert!(preview(&r.id, r.candidates[0].start).is_ok());
+    let ids = make(&s, &r, &[0], &o, &log).unwrap();
+    pipeline::build_job(&s, &ids[0], &log).unwrap();
+    let dir = pipeline::job_dir(&ids[0]).unwrap();
+    let script: Value = read_json(&dir.join("script.json")).unwrap();
+    assert!(script["description"].as_str().unwrap().contains("Creative Commons"));
+    assert!(media::duration(&dir.join("short.mp4")).unwrap() < 60.0 && dir.join("thumbnail.jpg").exists());
+    assert_eq!(pipeline::load_state(&ids[0]).unwrap().channel_id, "UCtest");
+}

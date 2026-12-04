@@ -809,6 +809,12 @@ pub fn search_cc_page(s: &Settings, query: &str, o: &ClipSearch) -> Result<(Vec<
     Ok((items, next))
 }
 
+/// One video's licence as YouTube states it ("creativeCommon" or "youtube").
+pub fn video_license(s: &Settings, id: &str) -> Result<String> {
+    let v = get(s, "videos", &[("part", "status"), ("id", id)])?;
+    v["items"][0]["status"]["license"].as_str().map(String::from).context("YouTube did not return that video")
+}
+
 /// Titles of your latest uploads (to understand what your channel is about).
 pub fn my_titles(s: &Settings) -> Result<Vec<String>> {
     let ch = get(s, "channels", &[("part", "contentDetails"), ("mine", "true")])?;
