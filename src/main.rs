@@ -745,6 +745,25 @@ fn remote_pc_session(host: String, token: String) {
     remote::set_pc_session(&host, if remote::client_mode() { &token } else { "" });
 }
 
+/// This Mac's own queued uploads (every channel) and how long until each can go up, for its window while the Library
+/// shows the PC's shorts. Local files only. Never relayed.
+#[tauri::command]
+async fn remote_upload_queue() -> Res<Vec<Value>> {
+    blocking(|| {
+        let now = youtube::now_secs();
+        let quota = if quota_out() { youtube::quota_resets(now) } else { 0 };
+        let mut out = vec![];
+        each_channel(|c| {
+            let left = blocked_until().max(quota).saturating_sub(now);
+            for j in pending_uploads() {
+                out.push(json!({"id": j["id"], "title": j["title"], "channel": c.title, "left": left, "autopilot": j["auto_post"] == true}));
+            }
+        });
+        Ok(out)
+    })
+    .await
+}
+
 /// Who writes on this screen while the PC is off (Settings; kept on this computer only). Never relayed.
 #[tauri::command]
 fn remote_writer(writer: Option<String>) -> Res<String> {
@@ -1222,9 +1241,7 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
         return Ok(()); // the wait can be long: the hours may have ended or the switch gone off
     }
     let log = logger(app.clone());
-    if !remote::client_mode() {
-        upload_pending(&s, &log); // a screen never queues uploads (its PC drains the queue)
-    }
+    upload_pending(&s, &log);
     let mut todo = autopilot_todo();
     // A story part not on YouTube yet goes first (a part is never skipped); then the oldest unfinished short.
     let next = if s.story.enabled { story_unpublished() } else { None }.or_else(|| todo.first().cloned());
@@ -2241,12 +2258,29 @@ fn pending_uploads() -> Vec<Value> {
 }
 
 /// Uploads the shorts the daily upload limit held back, oldest first, until the limit is hit again. Call with a queue turn.
+/// On a Mac screen it drains its own queue too, also while connected to the PC: shorts you uploaded are this Mac's own
+/// files (the PC has no copy), so they go up once the limit clears; the Mac autopilot's go only by its checks.
 fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
+    let screen = remote::client_mode();
+    // The autopilot's plan for its own queued shorts: on a screen, the PC's copied one.
+    let plan = if screen { pilot_settings() } else { s.clone() };
     for job in pending_uploads() {
         if youtube::now_secs() < blocked_until() || llm::cancelled() {
             break; // capped again
         }
         let id = job["id"].as_str().unwrap_or_default().to_string();
+        // The Mac autopilot's: only while the PC is seen off, in the stretch it was made in. Otherwise yours to post.
+        if !queued_here(screen, job["auto_post"] == true, || automation_may_run(job["mac_stretch"].as_str().unwrap_or(""))) {
+            if let Ok(mut st) = pipeline::load_state(&id) {
+                (st.pending_upload, st.error, st.by_hand) = (false, HANDED_OFF.into(), true);
+                let _ = pipeline::save_state(&id, &st);
+            }
+            log(&format!("⏳ “{}” is not posted by this Mac's autopilot: {HANDED_OFF}", job["title"].as_str().unwrap_or("")));
+            if let Some(app) = APP.get() {
+                notify_by_hand(app, 1);
+            }
+            continue;
+        }
         let mut at = job["pending_at"].as_str().filter(|a| !a.is_empty()).map(String::from);
         // The autopilot's own: what YouTube has now decides, as on its main path (a short you queued goes up as asked).
         let topic = pipeline::load_state(&id).map(|j| j.topic).unwrap_or_default();
@@ -2254,7 +2288,7 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
             forget_schedule();
             channel_schedule(s)
         };
-        match queued_verdict(&job, read, target(s), &topic, story_part(&id).is_some(), youtube::now_secs()) {
+        match queued_verdict(&job, read, target(&plan), &topic, story_part(&id).is_some(), youtube::now_secs()) {
             Verdict::Wait(why) => {
                 log(&format!("  ⏳ queued upload “{topic}” waits: {why}"));
                 continue;
@@ -2267,7 +2301,7 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
                 log(&format!("⏳ {note}"));
                 continue;
             }
-            Verdict::Post if job["auto_post"] == true => at = Some(next_release(s)),
+            Verdict::Post if job["auto_post"] == true => at = Some(next_release(&plan)),
             Verdict::Post => {}
         }
         let item = UploadItem { id: id.clone(), privacy: job["pending_privacy"].as_str().unwrap_or("public").to_string(), publish_at: at };
@@ -2284,6 +2318,21 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
             log(&format!("✖ queued upload: {e:#}"));
         }
     }
+}
+
+/// A queued short may go up from here: always on the PC, and always yours; the Mac autopilot's only while it may
+/// automate in the stretch the short was made in (`may_run`, which asks the PC).
+fn queued_here(screen: bool, autopilot: bool, may_run: impl FnOnce() -> bool) -> bool {
+    !screen || !autopilot || may_run()
+}
+
+#[cfg(test)]
+#[test]
+fn a_mac_drains_its_own_queue() {
+    assert!(queued_here(false, true, || panic!("the PC never asks itself")));
+    assert!(queued_here(true, false, || panic!("your own upload never waits on the PC")), "yours goes up even with the PC back");
+    assert!(queued_here(true, true, || true), "the autopilot's, PC still off, same stretch");
+    assert!(!queued_here(true, true, || false), "PC back, another stretch, or relay gone: handed off");
 }
 
 /// A queued upload: the autopilot's go by what YouTube has now (`read` fresh); yours are never held (and nothing is read).
@@ -2727,10 +2776,7 @@ fn upload_one(s: &Settings, item: &UploadItem, log: &dyn Fn(&str)) -> anyhow::Re
     }
     // YouTube's daily per-channel upload cap: queue it instead of failing, and retry once the cap resets.
     let queue_it = |st: &mut pipeline::JobState, why: &str| -> anyhow::Result<()> {
-        // A screen (making shorts itself while the PC is off) never drains a queue: its upload loop is the PC's.
-        if remote::client_mode() {
-            anyhow::bail!("not uploaded: {}. It stays in this Mac's Library: upload it from here once that clears", why.trim_start_matches("Queued: "));
-        }
+        // A screen queues its own shorts as well and drains them itself (upload_pending): the PC has no copy of them.
         (st.pending_upload, st.pending_privacy, st.pending_at) = (true, item.privacy.clone(), item.publish_at.clone().unwrap_or_default());
         st.error = why.into();
         pipeline::save_state(&item.id, st)?;
@@ -3528,11 +3574,12 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(30));
-                if remote::client_mode() {
-                    continue; // a remote screen: the PC runs the automations
-                }
+                // A remote screen: the PC runs the automations; the screen only uploads its own queued shorts.
+                let screen = remote::client_mode();
                 each_channel(|_| {
-                    post_due_comments(&Settings::load(), &logger(handle.clone()));
+                    if !screen {
+                        post_due_comments(&Settings::load(), &logger(handle.clone()));
+                    }
                     retry_pending_uploads(&handle);
                 });
                 std::thread::sleep(std::time::Duration::from_secs(570));
@@ -3668,7 +3715,7 @@ fn main() {
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
             brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download,
-            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session
+            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session, remote_upload_queue
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

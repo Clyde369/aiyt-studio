@@ -10,7 +10,7 @@ if (REMOTE && 'code' in REMOTE) {
   delete REMOTE.code;
   localStorage.setItem('aiyt-remote', JSON.stringify(REMOTE));
 }
-const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula', 'remote_writer', 'remote_pc_session']);
+const LOCAL_CMDS = new Set(['downloads_scan', 'downloads_read', 'notify', 'remote_status', 'remote_enable', 'remote_reply', 'remote_client', 'remote_login', 'remote_probe', 'remote_models', 'remote_download', 'remote_fallback', 'remote_forward', 'remote_keep_formula', 'remote_writer', 'remote_pc_session', 'remote_upload_queue']);
 const remoteBase = () => `http://${REMOTE.host}:47820`;
 const SESSION_MS = 12 * 3600 * 1000;
 /** The session token while it can still work (the PC ends sessions after 12 hours, or when its app restarts). */
@@ -825,6 +825,7 @@ function jobCard(j) {
       <span class="badge ${esc(j.status)}">${esc(j.status === 'uploaded' ? 'live' : j.status === 'draft' ? 'ready' : j.status === 'flow' ? 'needs clips' : j.status)}</span></div>
     <div class="meta"><div class="title">${esc(j.title)}</div>
       ${j.status === 'generating' && j.steps ? `<div class="prog"><div class="meter"><i style="width:${Math.round((100 * j.step) / j.steps)}%"></i></div>Step ${j.step}/${j.steps} · ${esc(j.stage)}</div>` : `<div class="sub">${esc(subline(j))}</div>`}
+      ${j.pending_upload && !j.video_id ? `<div class="sub up-cd" data-upcd="${esc(j.channel_id || '')}"></div>` : ''}
       ${ytLine(j)}
       ${j.status !== 'flow' && j.status !== 'queued' ? madeLine(j) : ''}
       ${j.issues && j.issues.length && !j.video_id ? `<details class="card-issues"><summary><span class="badge ${arr(j.issues).some((i) => (i.severity || i.level) === 'blocker') ? 'bad' : 'mid'}">${arr(j.issues).length} pre-flight note(s)</span></summary>${issueList(j.issues)}</details>` : ''}
@@ -840,6 +841,23 @@ function renderJobs() {
   const pub = jobs.filter((j) => PUBLISHED.includes(j.status) && (pubFilter === 'all' || j.status === pubFilter));
   $('#jobs').innerHTML = lib.length ? lib.map(jobCard).join('') : `<div class="empty">${jobs.length ? 'Nothing here. Published shorts are on the Published page.' : 'No shorts yet. Make one on the Create page or start Autopilot.'}</div>`;
   $('#pubJobs').innerHTML = pub.length ? pub.map(jobCard).join('') : '<div class="empty">Nothing published yet. Upload or schedule shorts from the Library.</div>';
+  tickTimers();
+  loadMacQueue();
+}
+/** While the Library shows the PC's shorts, what this Mac still has queued for YouTube's daily limit (it uploads them
+    itself once the limit clears: the PC has no copy). */
+let macQueue = [], macQueueAt = 0;
+async function loadMacQueue() {
+  const box = $('#macQueue');
+  if (!REMOTE || fallback) return box.classList.add('hidden');
+  if (Date.now() - macQueueAt > 30000) {
+    macQueueAt = Date.now();
+    macQueue = arr(await tauriInvoke('remote_upload_queue').catch(() => []));
+    macQueue.forEach((q) => (q.at = Date.now() + q.left * 1000));
+  }
+  box.classList.toggle('hidden', !macQueue.length || fallback);
+  box.innerHTML = macQueue.length ? `<b>On this Mac: ${macQueue.length} short${macQueue.length > 1 ? 's' : ''} waiting for YouTube's daily upload limit</b>${macQueue.map((q) => `<div class="sub">${esc(q.title || q.id)} <span class="muted">· ${esc(q.channel || '')}${q.autopilot ? " · the Mac's autopilot: posts only while the PC is off, else it waits for you" : ''}</span> · <span data-macat="${q.at}"></span></div>`).join('')}` : '';
+  tickTimers();
 }
 $$('#pubFilter button').forEach((b) => (b.onclick = () => {
   pubFilter = b.dataset.f;
@@ -2066,7 +2084,13 @@ async function loadStrip() {
 // Upload countdown per channel: asked for once a minute (local, no YouTube calls), counted down here every second.
 const upTimers = new Map(); // channel id -> {at: this device's clock when it can upload again, quota}
 const hms = (s) => `${s >= 3600 ? `${Math.floor(s / 3600)}h ` : ''}${s >= 60 ? `${String(Math.floor(s / 60) % 60).padStart(2, '0')}m ` : ''}${String(s % 60).padStart(2, '0')}s`;
+const uploadsIn = (left) => (left > 0 ? `Uploads by itself in ${hms(left)}` : 'Uploads by itself at the next check (within 10 minutes)');
 function tickTimers() {
+  $$('[data-upcd]').forEach((el) => {
+    const t = upTimers.get(el.dataset.upcd);
+    el.textContent = uploadsIn(t ? Math.ceil((t.at - Date.now()) / 1000) : 0);
+  });
+  $$('[data-macat]').forEach((el) => (el.textContent = uploadsIn(Math.ceil((+el.dataset.macat - Date.now()) / 1000))));
   $$('#chanStrip [data-cd]').forEach((el) => {
     const t = upTimers.get(el.dataset.cd);
     if (!t) return;
