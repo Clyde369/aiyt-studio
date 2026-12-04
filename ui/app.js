@@ -400,7 +400,7 @@ function renderWhere() {
     : fallback ? 'PC is off · making on this Mac (ChatGPT/Claude/local text, Kokoro, Whisper, stock/ChatGPT pictures)'
     : w.state === 'mac' ? `Running on this Mac${w.engines ? ` · ${w.engines}` : ''}`
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
-  el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
+  el.className = `where ${w.state === 'pc' || (w.state === 'mac' && !fallback) ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
     : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; ${AUTOMATES.has(w.state) ? "the autopilot runs here by the PC's plan for the channels the PC automates" : w.state === 'closed' ? "automation waits, since it can't confirm the PC's app is off" : "automation waits, since the PC can't be seen and may still be running"}, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
     : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
@@ -2816,7 +2816,7 @@ function renderBrain() {
   const exps = arr(b.experiments);
   $('#brainPanel').innerHTML = `
     <div class="ap-top">
-      <div><div class="row"><h2>${esc(r.title)}</h2><label class="row ap-on"><label class="switch"><input type="checkbox" id="brainOn" ${r.on ? 'checked' : ''} aria-label="Automate this channel" /><span></span></label><b>${r.on ? 'Automated' : 'Automate this channel'}</b></label></div><p class="ap-status">${esc(status)}${r.story ? ' · story channel: makes the next part' : ''}</p></div>
+      <div><div class="row"><h2>${esc(r.title)}</h2><label class="row ap-on"><label class="switch"><input type="checkbox" id="brainOn" ${r.on ? 'checked' : ''} aria-label="Automate this channel" /><span></span></label><b>${r.on ? 'Automated' : 'Automate this channel'}</b></label></div><p class="ap-status">${esc(status)}${r.story ? ' · story channel: makes the next part' : ''}</p>${r.elsewhere > 0 ? `<p class="ap-elsewhere" title="${num(r.elsewhere)} recent upload${r.elsewhere > 1 ? 's' : ''} on this channel's YouTube were not made on this computer">Also automated elsewhere? Both computers share YouTube's count, but it's safest to automate each channel on one computer.</p>` : ''}</div>
       <div class="ap-cap" title="${esc(arr(cap.parts).map((p) => `${p.what}: ${p.n}`).join(' · '))}">
         <span class="ap-big">${num(cap.can || 0)}</span><span>more it can make today<br><span class="muted small">limited by ${esc(cap.limited_by || '–')}${cap.minutes_each ? ` · about ${cap.minutes_each} min each` : ''}</span></span>
       </div>

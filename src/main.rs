@@ -992,6 +992,18 @@ fn same_topic(items: &[(u64, String)], topic: &str, now: u64) -> Option<String> 
     items.iter().filter(|(t, _)| *t >= now.saturating_sub(HISTORY)).find(|(_, title)| similar_title(topic, title)).map(|(_, title)| title.clone())
 }
 
+/// How many of the channel's recent uploads on YouTube this computer did not make (`mine`: its shorts' video ids).
+fn made_elsewhere(youtube_ids: &[String], mine: &std::collections::HashSet<String>) -> usize {
+    youtube_ids.iter().filter(|v| !v.is_empty() && !mine.contains(*v)).count()
+}
+
+/// The next posting time after the latest one (`times`: everything scheduled or live, from YouTube and this computer)
+/// in the next few days: `target` a day, spread over the posting hours.
+fn release_time(times: impl Iterator<Item = u64>, now: u64, target: u32, tz_offset_min: i64, post_hours: &str) -> u64 {
+    let last = times.filter(|t| *t <= now + AHEAD).max();
+    auto::next_post(target, last.unwrap_or(0).max(now + 1800), tz_offset_min, post_hours)
+}
+
 /// What the autopilot does with a made short, by what YouTube has on the channel right now (read fresh).
 #[derive(Debug, PartialEq)]
 enum Verdict {
@@ -1002,7 +1014,9 @@ enum Verdict {
     Keep(String),
 }
 
-fn upload_verdict(youtube: Option<&youtube::Schedule>, target: u32, topic: &str, story_part: bool, now: u64) -> Verdict {
+/// `topic` and `title` (the short's own title, "" if none): either one close to a recent title on the channel counts as
+/// the same thing (two computers can title one topic differently).
+fn upload_verdict(youtube: Option<&youtube::Schedule>, target: u32, topic: &str, title: &str, story_part: bool, now: u64) -> Verdict {
     let Some(y) = youtube.filter(|y| y.complete) else {
         return Verdict::Wait("can't read all of this channel's uploads from YouTube right now; it tries again next turn".into());
     };
@@ -1012,7 +1026,7 @@ fn upload_verdict(youtube: Option<&youtube::Schedule>, target: u32, topic: &str,
         // A story part is never skipped: it waits for its slot.
         return if story_part { Verdict::Wait(why) } else { Verdict::Keep(format!("Not posted: {why}. Post it by hand if you still want it")) };
     }
-    match same_topic(&y.items, topic, now).filter(|_| !story_part) {
+    match same_topic(&y.items, topic, now).or_else(|| (!title.trim().is_empty()).then(|| same_topic(&y.items, title, now)).flatten()).filter(|_| !story_part) {
         Some(t) => Verdict::Keep(format!("Not posted: “{t}” went on the channel meanwhile (live or scheduled in the last 14 days). Post it by hand if you still want it")),
         None => Verdict::Post,
     }
@@ -1034,34 +1048,130 @@ fn automation_may_run(stretch: &str) -> bool {
 fn one_count_from_youtube_and_no_guessing_on_a_mac() {
     let now = 1_800_000_000;
     let items = vec![(now - 3600, "live an hour ago".to_string()), (now + 3600, "the Mac's, later today".into()), (now + 86400, "the PC's, tomorrow".into()), (now + 30 * 86400, "weeks out".into())];
-    let yt = youtube::Schedule { items: items.clone(), complete: true };
+    let yt = youtube::Schedule { items: items.clone(), complete: true, ..Default::default() };
     // YouTube's own list counts whatever computer posted it, plus this computer's made-but-not-posted shorts.
     assert_eq!(waiting_from(Some(&yt), 1, now), Some(3));
     assert_eq!(waiting_from(Some(&yt), 0, now), Some(2));
     // YouTube unreadable, or only part of the channel read: nothing to count by, on the PC and the Mac alike.
     assert_eq!(waiting_from(None, 0, now), None);
-    assert_eq!(waiting_from(Some(&youtube::Schedule { items, complete: false }), 0, now), None);
+    assert_eq!(waiting_from(Some(&youtube::Schedule { items, complete: false, ..Default::default() }), 0, now), None);
+}
+
+/// Two computers automating one channel on their own (a standalone PC and a standalone Mac with the same logins), same
+/// shorts a day and hours, talking only through YouTube. Each decides to make by a fresh read of the channel, skips
+/// topics already there, takes minutes to make, and reads it fresh again right before posting, at the next free slot.
+/// Both work from the same idea list in the same order (the worst case). Returns what went up and how many were kept
+/// back for a manual post.
+#[cfg(test)]
+fn two_automators(days: u64, target: u32) -> (Vec<(u64, String)>, usize) {
+    let (tz, hours) = (0, "07:00-22:00");
+    let start = 1_800_000_000 / 86400 * 86400; // a local midnight
+    let ideas = ["Why cats purr", "How bees dance to talk", "The octopus has three hearts", "Mantis shrimp punch faster than bullets",
+        "The deepest trench in the ocean", "Why the sky turns red at sunset", "How whales sing across oceans", "Why flamingos stand on one leg",
+        "The loudest animal on Earth", "How ants farm fungus", "Why owls turn their heads", "The tardigrade survives space", "How bats see with sound",
+        "Why zebras have stripes", "The fastest bird in a dive", "How chameleons change colour", "Why cats always land on their feet",
+        "How glaciers carve valleys", "The tallest waterfall on Earth", "Why volcanoes erupt"];
+    struct Computer { making: Option<(String, u64)>, next: usize, minutes: u64 }
+    let mut pcs = [Computer { making: None, next: 0, minutes: 6 }, Computer { making: None, next: 0, minutes: 9 }];
+    let (mut youtube, mut kept): (Vec<(u64, String)>, usize) = (vec![], 0);
+    let read = |yt: &Vec<(u64, String)>| youtube::Schedule { items: yt.clone(), complete: true, ..Default::default() };
+    for minute in 0..days * 1440 {
+        let now = start + minute * 60;
+        for k in if minute % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let pc = &mut pcs[k];
+            if let Some((topic, ready)) = pc.making.clone() {
+                if now < ready {
+                    continue;
+                }
+                let fresh = read(&youtube);
+                match upload_verdict(Some(&fresh), target, &topic, &topic, false, now) {
+                    Verdict::Post => {
+                        let at = release_time(fresh.items.iter().map(|(t, _)| *t), now, target, tz, hours);
+                        youtube.push((at, topic));
+                    }
+                    Verdict::Keep(_) => kept += 1,
+                    Verdict::Wait(_) => continue,
+                }
+                pc.making = None;
+                continue;
+            }
+            let fresh = read(&youtube);
+            if waiting_from(Some(&fresh), 0, now).is_none_or(|w| w >= target as usize) {
+                continue;
+            }
+            while pc.next < ideas.len() && same_topic(&fresh.items, ideas[pc.next], now).is_some() {
+                pc.next += 1;
+            }
+            if let Some(t) = ideas.get(pc.next) {
+                pc.making = Some((t.to_string(), now + pc.minutes * 60));
+                pc.next += 1;
+            }
+        }
+    }
+    (youtube, kept)
+}
+
+#[cfg(test)]
+#[test]
+fn two_automators_on_one_channel_keep_to_the_target_and_never_repeat_a_topic() {
+    let (target, days) = (3, 4);
+    let (youtube, kept) = two_automators(days, target);
+    let per_day = |yt: &[(u64, String)]| {
+        let mut m = std::collections::BTreeMap::new();
+        for (t, _) in yt {
+            *m.entry(t / 86400).or_insert(0u32) += 1;
+        }
+        m
+    };
+    let days_seen = per_day(&youtube);
+    assert!(days_seen.values().all(|n| *n <= target), "never more than {target} a day: {days_seen:?}");
+    assert!(days_seen.values().filter(|n| **n == target).count() >= 3, "and it keeps the channel full: {days_seen:?}");
+    for (i, a) in youtube.iter().enumerate() {
+        for b in &youtube[i + 1..] {
+            assert!(!similar_title(&a.1, &b.1), "the same topic twice: “{}” and “{}”", a.1, b.1);
+        }
+    }
+    assert!(kept > 0, "the slower computer made shorts the other had already filled or posted: kept for a manual post");
+    // The documented race: both computers read in the same seconds, then both post, before either sees the other's.
+    // Only then can the same topic (or one slot too many) go up twice: the window is the seconds between the fresh read
+    // and the upload.
+    let now = 1_800_000_000;
+    let (a_read, b_read) = (youtube::Schedule { complete: true, ..Default::default() }, youtube::Schedule { complete: true, ..Default::default() });
+    let both = [&a_read, &b_read].map(|r| upload_verdict(Some(r), target, "Why cats purr", "", false, now));
+    assert_eq!(both, [Verdict::Post, Verdict::Post], "inside the window neither can see the other");
+    let after = youtube::Schedule { items: vec![(now + 3600, "Why Cats Purr".into())], complete: true, ..Default::default() };
+    assert!(matches!(upload_verdict(Some(&after), target, "Why cats purr", "", false, now + 5), Verdict::Keep(_)), "seconds later, it can");
+}
+
+#[cfg(test)]
+#[test]
+fn uploads_this_computer_did_not_make_are_counted() {
+    let mine: std::collections::HashSet<String> = ["v1".to_string(), "v2".to_string()].into();
+    let ids = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(made_elsewhere(&ids(&["v1", "v2"]), &mine), 0, "all made here: no note");
+    assert_eq!(made_elsewhere(&ids(&["v1", "v9", "v8", ""]), &mine), 2, "two from another computer (or YouTube Studio)");
+    assert_eq!(made_elsewhere(&[], &mine), 0);
 }
 
 #[cfg(test)]
 #[test]
 fn right_before_an_upload_youtube_decides() {
     let now = 1_800_000_000;
-    let yt = |items: Vec<(u64, &str)>| youtube::Schedule { items: items.into_iter().map(|(t, x)| (t, x.to_string())).collect(), complete: true };
+    let yt = |items: Vec<(u64, &str)>| youtube::Schedule { items: items.into_iter().map(|(t, x)| (t, x.to_string())).collect(), complete: true, ..Default::default() };
     let one = yt(vec![(now + 3600, "Why cats purr")]);
-    assert_eq!(upload_verdict(Some(&one), 2, "How octopuses see colour", false, now), Verdict::Post);
+    assert_eq!(upload_verdict(Some(&one), 2, "How octopuses see colour", "", false, now), Verdict::Post);
     // The other computer filled the slots meanwhile: kept for you, never posted by itself (a story part waits).
     let full = yt(vec![(now + 3600, "a"), (now + 7200, "b")]);
-    assert!(matches!(upload_verdict(Some(&full), 2, "How octopuses see colour", false, now), Verdict::Keep(n) if n.starts_with("Not posted: 2 shorts")));
-    assert!(matches!(upload_verdict(Some(&full), 2, "Part 3", true, now), Verdict::Wait(_)));
+    assert!(matches!(upload_verdict(Some(&full), 2, "How octopuses see colour", "", false, now), Verdict::Keep(n) if n.starts_with("Not posted: 2 shorts")));
+    assert!(matches!(upload_verdict(Some(&full), 2, "Part 3", "", true, now), Verdict::Wait(_)));
     // The same topic went up meanwhile (a story part's title repeats its series, so it is not compared).
-    assert!(matches!(upload_verdict(Some(&one), 2, "why do cats purr", false, now), Verdict::Keep(n) if n.contains("“Why cats purr” went on the channel")));
-    assert_eq!(upload_verdict(Some(&one), 2, "why do cats purr", true, now), Verdict::Post);
+    assert!(matches!(upload_verdict(Some(&one), 2, "why do cats purr", "", false, now), Verdict::Keep(n) if n.contains("“Why cats purr” went on the channel")));
+    assert_eq!(upload_verdict(Some(&one), 2, "why do cats purr", "", true, now), Verdict::Post);
     // Can't read it all: nothing goes up this turn.
-    assert!(matches!(upload_verdict(None, 2, "x", false, now), Verdict::Wait(_)));
-    assert!(matches!(upload_verdict(Some(&youtube::Schedule { items: vec![], complete: false }), 2, "x", false, now), Verdict::Wait(_)));
+    assert!(matches!(upload_verdict(None, 2, "x", "", false, now), Verdict::Wait(_)));
+    assert!(matches!(upload_verdict(Some(&youtube::Schedule { items: vec![], complete: false, ..Default::default() }), 2, "x", "", false, now), Verdict::Wait(_)));
     // Older than 14 days does not block a topic.
-    assert_eq!(upload_verdict(Some(&yt(vec![(now - 15 * 86400, "Why cats purr")])), 2, "why do cats purr", false, now), Verdict::Post);
+    assert_eq!(upload_verdict(Some(&yt(vec![(now - 15 * 86400, "Why cats purr")])), 2, "why do cats purr", "", false, now), Verdict::Post);
 }
 
 #[cfg(test)]
@@ -1191,9 +1301,8 @@ fn next_release(s: &Settings) -> String {
     let now = youtube::now_secs();
     // What YouTube has scheduled counts too, whichever computer posted it, so the PC and its screen never double a slot.
     let theirs: Vec<u64> = channel_schedule(s).map(|y| y.items.into_iter().map(|(t, _)| t).collect()).unwrap_or_default();
-    let last = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten()
-        .filter_map(youtube::parse_rfc3339).chain(theirs).filter(|t| *t <= now + AHEAD).max();
-    youtube::to_rfc3339(auto::next_post(target(s), last.unwrap_or(0).max(now + 1800), s.autopilot.tz_offset_min, &posting_hours(s)))
+    let mine: Vec<u64> = pipeline::list_jobs().iter().flat_map(|j| [j["publish_at"].as_str(), j["pending_at"].as_str()]).flatten().filter_map(youtube::parse_rfc3339).collect();
+    youtube::to_rfc3339(release_time(mine.into_iter().chain(theirs), now, target(s), s.autopilot.tz_offset_min, &posting_hours(s)))
 }
 
 /// Why the autopilot is not making a short for the pinned channel right now (None = it can).
@@ -1334,7 +1443,7 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
         // Right before posting, YouTube decides (read fresh): the other computer may have filled the slot or posted the
         // same topic meanwhile. Then a screen asks the PC once more.
         forget_schedule();
-        match upload_verdict(channel_schedule(&s).as_ref(), target(&s), &topic, story_part, youtube::now_secs()) {
+        match upload_verdict(channel_schedule(&s).as_ref(), target(&s), &topic, &short_title(&id), story_part, youtube::now_secs()) {
             Verdict::Wait(why) => {
                 log(&format!("⏳ Autopilot · {title}: “{topic}” is made and not posted yet: {why}"));
                 Ok(false)
@@ -1367,6 +1476,12 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
     let _ = app.emit("jobs-changed", ());
     let _ = app.emit("autopilot-changed", ());
     result.map(|_| ())
+}
+
+/// A short's own title (its script's), "" before it has one.
+fn short_title(id: &str) -> String {
+    let script: Value = pipeline::job_dir(id).ok().and_then(|d| std::fs::read_to_string(d.join("script.json")).ok()).and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
+    script["title"].as_str().unwrap_or("").to_string()
 }
 
 /// Schedules a made short at the channel's next posting time after its latest one in the next few days (by the fresh
@@ -1536,7 +1651,9 @@ async fn brain_status(id: String) -> Res<Value> {
         let journal: Vec<Value> = b["journal"].as_array().into_iter().flatten().rev().take(60).cloned().collect();
         (b["experiments"], b["journal"]) = (json!(exps), json!(journal));
         let (jobs, todo) = (pipeline::list_jobs(), autopilot_todo());
-        Ok(json!({"id": id, "title": title, "story": s.story.enabled, "per_day": s.pilot_per_day, "target": target(&s), "default_per_day": s.autopilot.per_day,
+        let mine: std::collections::HashSet<String> = jobs.iter().filter_map(|j| j["video_id"].as_str().map(String::from)).collect();
+        let elsewhere = if pilot_on(&s) { channel_schedule(&s).map_or(0, |y| made_elsewhere(&y.ids, &mine)) } else { 0 };
+        Ok(json!({"id": id, "title": title, "story": s.story.enabled, "elsewhere": elsewhere, "per_day": s.pilot_per_day, "target": target(&s), "default_per_day": s.autopilot.per_day,
             "hours": s.pilot_hours, "post_hours": s.pilot_post_hours, "default_hours": s.autopilot.hours, "default_post_hours": s.autopilot.post_hours,
             "making_hours": making_hours(&s), "posting_hours": posting_hours(&s), "on": pilot_on(&s), "running": s.autopilot.enabled, "auto_publish": s.auto_publish,
             "hold": autopilot_hold(&s, &jobs, &todo), "has_formula": formula::load().is_some(), "brain": b, "capacity": capacity_now(&s), "plan": day_plan(&s)}))
@@ -2294,7 +2411,7 @@ fn upload_pending(s: &Settings, log: &dyn Fn(&str)) {
             forget_schedule();
             channel_schedule(s)
         };
-        match queued_verdict(&job, read, target(&plan), &topic, story_part(&id).is_some(), youtube::now_secs()) {
+        match queued_verdict(&job, read, target(&plan), &topic, job["title"].as_str().unwrap_or(""), story_part(&id).is_some(), youtube::now_secs()) {
             Verdict::Wait(why) => {
                 log(&format!("  ⏳ queued upload “{topic}” waits: {why}"));
                 continue;
@@ -2342,23 +2459,23 @@ fn a_mac_drains_its_own_queue() {
 }
 
 /// A queued upload: the autopilot's go by what YouTube has now (`read` fresh); yours are never held (and nothing is read).
-fn queued_verdict(job: &Value, read: impl FnOnce() -> Option<youtube::Schedule>, target: u32, topic: &str, story_part: bool, now: u64) -> Verdict {
+fn queued_verdict(job: &Value, read: impl FnOnce() -> Option<youtube::Schedule>, target: u32, topic: &str, title: &str, story_part: bool, now: u64) -> Verdict {
     if job["auto_post"] != true {
         return Verdict::Post;
     }
-    upload_verdict(read().as_ref(), target, topic, story_part, now)
+    upload_verdict(read().as_ref(), target, topic, title, story_part, now)
 }
 
 #[cfg(test)]
 #[test]
 fn the_queue_checks_youtube_before_an_autopilot_upload() {
     let now = 1_800_000_000;
-    let full = || Some(youtube::Schedule { items: vec![(now + 3600, "a".into()), (now + 7200, "b".into())], complete: true });
-    assert_eq!(queued_verdict(&json!({"auto_post": false}), || panic!("a short you queued reads nothing"), 2, "x", false, now), Verdict::Post);
-    assert!(matches!(queued_verdict(&json!({"auto_post": true}), full, 2, "x", false, now), Verdict::Keep(_)), "slots filled meanwhile: kept for you");
-    assert!(matches!(queued_verdict(&json!({"auto_post": true}), || None, 2, "x", false, now), Verdict::Wait(_)), "YouTube unreadable: stays queued");
-    let same = || Some(youtube::Schedule { items: vec![(now + 3600, "Why cats purr".into())], complete: true });
-    assert!(matches!(queued_verdict(&json!({"auto_post": true}), same, 4, "why do cats purr", false, now), Verdict::Keep(_)));
+    let full = || Some(youtube::Schedule { items: vec![(now + 3600, "a".into()), (now + 7200, "b".into())], complete: true, ..Default::default() });
+    assert_eq!(queued_verdict(&json!({"auto_post": false}), || panic!("a short you queued reads nothing"), 2, "x", "", false, now), Verdict::Post);
+    assert!(matches!(queued_verdict(&json!({"auto_post": true}), full, 2, "x", "", false, now), Verdict::Keep(_)), "slots filled meanwhile: kept for you");
+    assert!(matches!(queued_verdict(&json!({"auto_post": true}), || None, 2, "x", "", false, now), Verdict::Wait(_)), "YouTube unreadable: stays queued");
+    let same = || Some(youtube::Schedule { items: vec![(now + 3600, "Why cats purr".into())], complete: true, ..Default::default() });
+    assert!(matches!(queued_verdict(&json!({"auto_post": true}), same, 4, "why do cats purr", "", false, now), Verdict::Keep(_)));
 }
 
 /// Background loop: uploads held back by the daily limit, on their own thread so a long queue never holds up comments.

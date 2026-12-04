@@ -951,7 +951,7 @@ mod tests {
         let day = 86400;
         let now = 100 * day;
         // Page n holds 50 uploads, one every 3 hours going back from now.
-        let page = |n: usize| (0..50).map(|i| { let t = now - ((n * 50 + i) as u64) * 3 * 3600; (t, t + day, format!("short {}", n * 50 + i)) }).collect::<Vec<_>>();
+        let page = |n: usize| (0..50).map(|i| { let t = now - ((n * 50 + i) as u64) * 3 * 3600; (t, t + day, format!("short {}", n * 50 + i), format!("v{}", n * 50 + i)) }).collect::<Vec<_>>();
         let mut asked = vec![];
         let r = collect_uploads(now - 14 * day, 6, |tok| {
             let n = tok.map_or(0, |t| t.parse().unwrap());
@@ -959,7 +959,7 @@ mod tests {
             Ok((page(n), Some((n + 1).to_string())))
         }).unwrap();
         assert!(r.complete && asked == [0, 1, 2], "stops once a page reaches back 14 days (6.25 days a page)");
-        assert_eq!(r.items.len(), 150);
+        assert_eq!((r.items.len(), r.ids.len(), r.ids[149].as_str()), (150, 150, "v149"));
         // Every page still inside the 14 days and more to come: the cap makes it incomplete.
         let r = collect_uploads(0, 6, |_| Ok((page(0), Some("more".into())))).unwrap();
         assert!(!r.complete && r.items.len() == 300);
@@ -1116,10 +1116,12 @@ pub fn analytics(s: &Settings) -> Result<Value> {
 
 /// What YouTube has on a channel, whatever computer posted it: (when each goes or went live, title). `complete` = every
 /// upload since the asked day was seen; otherwise (too many pages) part of it is missing.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Schedule {
     pub items: Vec<(u64, String)>,
     pub complete: bool,
+    /// The video ids read (to tell this computer's uploads from others').
+    pub ids: Vec<String>,
 }
 
 /// Pages of 50 uploads read at most: plenty for 14 days of shorts.
@@ -1154,26 +1156,29 @@ pub fn schedule(s: &Settings, since: u64) -> Result<Schedule> {
             let v = vids["items"].as_array()?.iter().find(|v| v["id"] == id)?;
             let live = v["status"]["publishAt"].as_str().and_then(parse_rfc3339).or_else(|| v["snippet"]["publishedAt"].as_str().and_then(parse_rfc3339))?;
             let added = i["snippet"]["publishedAt"].as_str().and_then(parse_rfc3339).unwrap_or(live);
-            Some((added, live, v["snippet"]["title"].as_str().unwrap_or("").to_string()))
+            Some((added, live, v["snippet"]["title"].as_str().unwrap_or("").to_string(), id.to_string()))
         }).collect();
         Ok((rows, page["nextPageToken"].as_str().map(String::from)))
     })
 }
 
-/// Reads pages (`page(token)` = (added, live, title) rows and the next page's token) until one reaches back past
-/// `since` or there are no more; `cap` pages at most, else incomplete. A failed page fails the whole read.
-fn collect_uploads(since: u64, cap: usize, mut page: impl FnMut(Option<&str>) -> Result<(Vec<(u64, u64, String)>, Option<String>)>) -> Result<Schedule> {
-    let (mut items, mut token) = (vec![], None::<String>);
+/// Reads pages (`page(token)` = (added, live, title, video id) rows and the next page's token) until one reaches back
+/// past `since` or there are no more; `cap` pages at most, else incomplete. A failed page fails the whole read.
+fn collect_uploads(since: u64, cap: usize, mut page: impl FnMut(Option<&str>) -> Result<(Vec<(u64, u64, String, String)>, Option<String>)>) -> Result<Schedule> {
+    let (mut items, mut ids, mut token) = (vec![], vec![], None::<String>);
     for _ in 0..cap {
         let (rows, next) = page(token.as_deref())?;
         let reached = rows.iter().any(|r| r.0 < since);
-        items.extend(rows.into_iter().map(|(_, live, title)| (live, title)));
+        for (_, live, title, id) in rows {
+            items.push((live, title));
+            ids.push(id);
+        }
         match next {
             Some(n) if !reached => token = Some(n),
-            _ => return Ok(Schedule { items, complete: true }),
+            _ => return Ok(Schedule { items, complete: true, ids }),
         }
     }
-    Ok(Schedule { items, complete: false })
+    Ok(Schedule { items, complete: false, ids })
 }
 
 /// YouTube's own "trending now" chart for a country (optionally one category), Shorts-length first. 1 quota unit.
