@@ -38,6 +38,7 @@ const EVENTS: [&str; 14] = ["voice-tips", "news", "log", "queue", "queue-state",
 pub const ALLOWED: &[&str] = &[
     "get_settings", "save_settings", "app_info", "open_link", "yt_channel", "yt_connect", "yt_disconnect", "suggest_niches", "research", "generate",
     "retry_job", "list_jobs", "save_job_meta", "delete_job", "open_job_folder", "upload", "autopilot", "fetch_comments", "reply_comment", "skip_comment",
+    "brand_concepts", "brand_backup", "brand_review", "brand_apply", "brand_rollback",
     "find_clips", "channel_clips", "twitch_clips", "make_clips", "rebrand", "brand_art", "apply_brand", "cancel_task", "usage_summary", "list_models",
     "channel_ideas", "analytics", "preview_voice", "kokoro_voices", "piper_voices", "gpu_status", "setup_gpu_voice", "trends_now", "trend_picks",
     "watch_video", "studio_insights", "auto_status", "auto_run_now", "smart_picks", "dismiss_pick", "check_growth", "monetization", "published_status",
