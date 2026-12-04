@@ -634,8 +634,13 @@ fn vodq_real() {
             ((i.report_id.clone()), (0..r.candidates.len()).filter(|k| !r.candidates[*k].blocked).take(per).collect(), i.opts.clone())
         })
         .collect();
-    let (made, failed) = make_jobs(&batches, &|r, picks, o| vod::make(&s(), r, picks, o, &log));
+    let (mut made, failed) = make_jobs(&batches, &|r, picks, o| vod::make(&s(), r, picks, o, &log));
     println!("made {made:?}, failed {failed:?}");
+    // Clips of an earlier run to make again (e.g. a section download YouTube cut short): AIYT_VODQ_REBUILD=<job id>,…
+    for id in env("AIYT_VODQ_REBUILD", "").split(',').filter(|x| !x.trim().is_empty()) {
+        let _ = fs::remove_file(crate::pipeline::job_dir(id.trim()).unwrap().join("section.mp4"));
+        made.push((channel.clone(), vec![id.trim().to_string()]));
+    }
     for (ch, ids) in &made {
         let _pin = settings::pin_channel(ch);
         for id in ids {
