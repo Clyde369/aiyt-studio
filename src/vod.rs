@@ -25,8 +25,9 @@ pub const MAX_CLIPS: usize = 20;
 const AUTO_MAX: usize = 10;
 /// The fit score (out of 100) a moment needs to be offered. Nothing below it is padded in to reach the count.
 pub const VIABLE: u8 = 45;
-/// The share of the fit score that comes from the crowd and reactions: when the crowd spoke for the video (a heatmap or
-/// timestamped comments), and when it did not.
+/// The share of the fit score that comes from the crowd and reactions: with YouTube's Most replayed (the strongest crowd
+/// signal), with timestamped comments only, and with neither.
+const VIRAL_HEAT: f64 = 0.50;
 const VIRAL_CROWD: f64 = 0.40;
 const VIRAL_SOLO: f64 = 0.25;
 /// How many windows of the whole video are looked at closely, and how many of a link are downloaded small to look at.
@@ -621,7 +622,7 @@ fn viral(f: &Feat, start: f64, end: f64, said: &[&(f64, f64, String)]) -> (f64, 
     // The crowd: YouTube's Most replayed, and comments that name a time in here.
     let heat = top_third(&part(&g.heat));
     let pct = part(&g.heat_pct).iter().copied().fold(0.0, f64::max);
-    if !g.heat.is_empty() && (heat >= 0.45 || pct >= 0.9) {
+    if !g.heat.is_empty() && heat >= 0.35 {
         chips.push("most replayed");
         why.push(format!("Viewers replay this part more than {:.0}% of the video (YouTube's Most replayed)", (pct * 100.0).min(99.0)));
     }
@@ -803,7 +804,7 @@ pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate
     // The crowd weighs most when it spoke for this video; otherwise reactions and setup -> payoff still count. (Measured:
     // a softer blend that spared moments without crowd evidence offered more of them but found half as many of the
     // video's most replayed moments.)
-    let share = if crowd { VIRAL_CROWD } else { VIRAL_SOLO };
+    let share = if !f.sig.heat.is_empty() { VIRAL_HEAT } else if crowd { VIRAL_CROWD } else { VIRAL_SOLO };
     let sum = (1.0 - share) * base + share * vir;
     let mut fit_score = ((sum - penalty) * 100.0).round().clamp(0.0, 100.0) as u8;
     if menu_in_cut {
@@ -875,9 +876,12 @@ pub fn dedupe(feats: &[Feat], ranked: &mut [Candidate]) {
 const RERANK_MIN: u8 = 30;
 const RERANK_MAX: usize = 24;
 const RERANK_BATCH: usize = 8;
+/// How much of the fit score the AI's look decides. It reads words and signals, not the picture or the sound, so it
+/// underrates a scream or a visual gag (measured: alone it lowered agreement with the held-out heatmap).
+const AI_SHARE: f64 = 0.3;
 
 /// The AI's verdict on one candidate, applied: its trim only when it lies inside the window (snapped to whole sentences),
-/// its score blended into the fit score (0.6 signals, 0.4 AI), its reason in plain words.
+/// its score blended into the fit score (AI_SHARE), its reason in plain words.
 pub fn apply_verdict(c: &mut Candidate, f: &Feat, v: &sig::Verdict, len: (f64, f64)) {
     if let Some((a, b)) = accept_range(v.start, v.end, f.from, f.to, len).and_then(|(a, b)| sig::clear_of(&menus(&f.hud), a, b, f.from, f.to, len)) {
         let (a, b) = sig::snap(&f.said, a, b, f.from, f.to, len);
@@ -891,7 +895,7 @@ pub fn apply_verdict(c: &mut Candidate, f: &Feat, v: &sig::Verdict, len: (f64, f
             }
         }
     }
-    c.fit_score = (0.6 * c.fit_score as f64 + 0.4 * v.score).round().clamp(0.0, 100.0) as u8;
+    c.fit_score = ((1.0 - AI_SHARE) * c.fit_score as f64 + AI_SHARE * v.score).round().clamp(0.0, 100.0) as u8;
     let why = clean_note(&v.why);
     c.reasons.push(format!("AI review {:.0}/100 (hook {:.0}, payoff {:.0}, clear without context {:.0}, shareable {:.0}){}", v.score, v.hook, v.payoff, v.clarity, v.share, if why.is_empty() { String::new() } else { format!(": {why}") }));
 }
@@ -1937,7 +1941,7 @@ mod tests {
         let mut c = base.clone();
         apply_verdict(&mut c, &f, &verdict(500.0, 540.0, 90.0), len);
         assert_eq!((c.start, c.end), (base.start, base.end));
-        assert_eq!(c.fit_score, (0.6 * base.fit_score as f64 + 0.4 * 90.0).round() as u8);
+        assert_eq!(c.fit_score, ((1.0 - AI_SHARE) * base.fit_score as f64 + AI_SHARE * 90.0).round() as u8);
         assert!(c.reasons.last().unwrap().starts_with("AI review 90/100") && c.reasons.last().unwrap().ends_with("A clean jump that lands"));
         // Inside: kept, snapped to whole sentences, and its narration spots moved inside it.
         let mut c = base.clone();
