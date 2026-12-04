@@ -19,9 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const HOP: usize = 5;
-/// At most this many clips from one Make; Auto offers up to AUTO_MAX.
+/// At most this many clips from one video (asked for 1-20, or Auto); Auto offers every viable moment up to AUTO_MAX.
 pub const MAX_CLIPS: usize = 20;
-const AUTO_MAX: usize = 10;
+pub const AUTO_MAX: usize = MAX_CLIPS;
 /// The fit score (out of 100) a moment needs to be offered. Nothing below it is padded in to reach the count.
 pub const VIABLE: u8 = 45;
 /// Chat reacts a few seconds after the moment it reacts to.
@@ -50,7 +50,7 @@ pub struct VodSource {
     pub channel_id: String,
 }
 
-/// count: 3 | 5 | 8 | 10, 0 = Auto (every viable moment, up to 10). length: "15-30" | "30-45" | "45-60" | "60-90".
+/// count: 1-20, 0 = Auto (every viable moment, up to 20). length: "15-30" | "30-45" | "45-60" | "60-90".
 /// layout: "crop" | "blur" | "split" (gameplay over the facecam corner: tl | tr | bl | br). profile: the format profile
 /// {genre, format, notes, style: {hook_secs, pace, caption_density, payoff_secs, layouts}}.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1634,12 +1634,21 @@ mod tests {
         let (keep, notes) = finalize(&[low(30, 0.0), low(81, 100.0), low(20, 200.0)], 3, 3);
         assert_eq!(keep, vec![1]);
         assert!(notes[0].starts_with("Only 1 moment cleared") && notes[0].contains("one is offered instead of 3"), "{notes:?}");
-        // Auto takes every viable one (up to 10), best first, and adds no note.
+        // Auto takes every viable one (up to 20), best first, and adds no note.
         let many: Vec<Candidate> = (0..14).map(|i| low(50 + i as u8, i as f64 * 100.0)).collect();
         let (keep, notes) = finalize(&many, 0, 14);
-        assert_eq!(keep.len(), 10);
+        assert_eq!(keep.len(), 14);
         assert_eq!(keep[0], 13);
         assert!(notes.is_empty());
+        let lots: Vec<Candidate> = (0..30).map(|i| low(50 + i as u8, i as f64 * 100.0)).collect();
+        assert_eq!(finalize(&lots, 0, 30).0.len(), AUTO_MAX);
+        // Any count from 1 to 20 is honoured; more than 20 is 20.
+        assert_eq!(finalize(&lots, 1, 30).0, vec![29]);
+        assert_eq!(finalize(&lots, 17, 30).0.len(), 17);
+        assert_eq!(finalize(&lots, 50, 30).0.len(), MAX_CLIPS);
+        // Auto still never pads: 3 viable among 30 looked at gives 3.
+        let few: Vec<Candidate> = (0..30).map(|i| low(if i < 3 { 60 } else { 20 }, i as f64 * 100.0)).collect();
+        assert_eq!(finalize(&few, 0, 30).0.len(), 3);
     }
 
     #[test]

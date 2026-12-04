@@ -250,11 +250,16 @@
         </div>
         <div id="srcVod" class="hidden vc-form" style="margin-top:14px">
           <div class="row between wrap">
-            <div class="seg small" id="vodKind" role="group" aria-label="Where the video is"><button data-kind="file" class="active">Video file</button><button data-kind="url">YouTube link</button></div>
+            <div class="seg small" id="vodKind" role="group" aria-label="Where the video is"><button data-kind="file" class="active">Video file</button><button data-kind="url">YouTube link</button><button data-kind="many">Several videos</button></div>
             <span class="chan-chip" id="vodFor"></span>
           </div>
           <div class="vc-drop" id="vodDrop"><input id="vodPath" placeholder="Drop your recording here, or paste its full path" aria-label="Video file path" /></div>
           <input id="vodUrl" class="hidden vc-drop" placeholder="https://www.youtube.com/watch?v=… on your own channel, or Creative Commons" aria-label="YouTube link" />
+          <div id="vodMany" class="hidden vc-drop">
+            <textarea id="vodLinks" rows="3" placeholder="One per line: YouTube links, or full paths of video files. Drop several files here." aria-label="Videos, one per line" aria-describedby="vodManyHint"></textarea>
+            <p class="hint" id="vodManyHint">Each video gets the reason chosen below; change one in its row. They are looked at one after another in the background.</p>
+            <ul class="vq-stage" id="vodStage" aria-label="Videos to add"></ul>
+          </div>
           <label class="lbl">Why you may clip it <span class="hint">checked before anything is read or downloaded</span></label>
           <div class="checks vc-rights" role="radiogroup" aria-label="Why you may clip it">
             <label><input type="radio" name="vodRight" value="own" /><span>My own video or stream <span class="hint">a link must be on one of your linked channels</span></span></label>
@@ -263,7 +268,7 @@
           </div>
           <input id="vodWho" class="hidden" style="margin-top:8px" maxlength="200" placeholder="Who authorized it and how, e.g. StreamerName, Discord message 3 May" aria-label="Who authorized it and how" />
           <div class="grid3">
-            <div><label class="lbl" for="vodCount">Clips</label><select id="vodCount"><option value="3" selected>3</option><option value="5">5</option><option value="8">8</option><option value="10">10</option><option value="0">Auto: every good one</option></select></div>
+            <div><label class="lbl" for="vodCount">Clips</label><select id="vodCount"><option value="0">Auto: every good one, up to 20</option><option value="1">1</option><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option></select></div>
             <div><label class="lbl" for="vodLength">Length</label><select id="vodLength"><option value="15-30">15–30 s</option><option value="30-45" selected>30–45 s</option><option value="45-60">45–60 s</option><option value="60-90" disabled>60–90 s</option></select></div>
             <div><label class="lbl" for="vodLayout">Layout</label><select id="vodLayout"><option value="blur" selected>Full frame, keeps the HUD</option><option value="crop">Center crop</option><option value="split">Gameplay + facecam</option></select></div>
             <div id="vodCornerBox" class="hidden"><label class="lbl" for="vodCorner">Facecam corner</label><select id="vodCorner"><option value="tl">Top left</option><option value="tr">Top right</option><option value="bl">Bottom left</option><option value="br" selected>Bottom right</option></select></div>
@@ -275,6 +280,11 @@
         </div>
         <p class="note" id="clipNote"></p>
         <label class="row hidden" id="permRow" style="margin-top:12px"><input type="checkbox" id="permOk" /><span>I have the creator's permission to use these clips, or they are from my own channel.</span></label>
+      </div>
+      <div class="card hidden vc-results" id="vqBox">
+        <div class="vc-top"><div><h2>Video queue</h2><p class="vc-meta" id="vqInfo" role="status"></p></div>
+          <div class="row"><span class="muted small" id="vqSel">0 selected</span><button class="ghost" id="btnVqClear">Clear finished</button><button class="primary" id="btnVqMake">Make all selected</button></div></div>
+        <ol class="vq-list" id="vqList"></ol>
       </div>
       <div class="card hidden vc-results" id="vodBox">
         <div class="vc-top"><div><h2 id="vodTitle"></h2><p class="vc-meta" id="vodInfo"></p></div>

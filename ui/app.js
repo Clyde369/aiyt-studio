@@ -22,7 +22,7 @@ function endSession() {
 }
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
 // Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
-const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel', 'faceless_style', 'faceless_rank', 'faceless_drafts', 'faceless_pilot_start', 'faceless_approve']);
+const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'vod_queue_add', 'vod_queue_start', 'vod_make_many', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel', 'faceless_style', 'faceless_rank', 'faceless_drafts', 'faceless_pilot_start', 'faceless_approve']);
 // The PC's automation settings stay its own: while it is off nobody changes them here (this Mac runs its copied plan).
 const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
 const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
@@ -229,7 +229,7 @@ function toast(msg, isErr) {
 
 // Making/uploading shorts uses the CPU, GPU and your upload quota, so those wait their turn in the app's queue
 // (one at a time, for any channel). Everything else (research, trends, analytics, previews…) runs alongside.
-const HEAVY = new Set(['generate', 'autopilot', 'upload', 'make_clips', 'vod_analyze', 'vod_make', 'retry_job', 'auto_run_now', 'story_make', 'quick_batch', 'formula_make', 'flow_make']);
+const HEAVY = new Set(['generate', 'autopilot', 'upload', 'make_clips', 'vod_analyze', 'vod_make', 'vod_make_many', 'retry_job', 'auto_run_now', 'story_make', 'quick_batch', 'formula_make', 'flow_make']);
 let heavyRunning = 0;
 async function call(cmd, args = {}, { quiet } = {}) {
   const heavy = HEAVY.has(cmd);
@@ -1133,7 +1133,7 @@ const CLIP_NOTES = {
   youtube: 'Only videos marked Creative Commons (CC BY) are shown. They may be reused, even commercially, with credit, which is added to the description automatically. YouTube still expects real changes before reused footage can earn: every clip gets a new hook, AI intro, subtitles and framing. Review each one before posting.',
   twitch: 'Twitch clips belong to the streamer. Only use them with permission (many streamers welcome clippers) or from your own channel. Needs a free Twitch app in Settings.',
   link: 'Paste Twitch or Kick clip links (or YouTube videos you have rights to), one per line. Only use clips you have permission to use.',
-  vod: 'Streams and videos of up to about 10 hours. Find clips reads the sound, chat replay, captions, scene changes and on-screen HUD text to rank moments by fit, without AI, and never downloads a whole video. Clip only your own footage, Creative Commons (CC BY) from YouTube, or a file the creator gave you: the reason is checked, kept with each clip and credited in its description.',
+  vod: 'Streams and videos of up to about 10 hours, one at a time or several at once (Several videos: they wait in the video queue below and are looked at one after another). Find clips reads the sound, chat replay, captions, scene changes and on-screen HUD text to rank moments by fit, without AI, and never downloads a whole video. Clip only your own footage, Creative Commons (CC BY) from YouTube, or a file the creator gave you: the reason is checked, kept with each clip and credited in its description.',
 };
 const linkItems = () => $('#clipLinks').value.split('\n').map((s) => s.trim()).filter(Boolean).map((url) => ({ url, title: '', channel: '' }));
 function updateClipSel() {
@@ -1148,6 +1148,8 @@ function setClipSrc(src) {
   $('#srcVod').classList.toggle('hidden', src !== 'vod');
   if (src === 'vod') vodForm();
   $('#vodBox').classList.toggle('hidden', src !== 'vod' || !vod);
+  if (src === 'vod') vqLoadList();
+  renderVq();
   $('#clipBar').classList.toggle('hidden', src === 'vod');
   $('#permRow').classList.toggle('hidden', src === 'youtube' || src === 'vod');
   $('#clipResults').classList.toggle('hidden', src === 'link' || src === 'vod');
@@ -1273,7 +1275,11 @@ function vodForm() {
   $$('#vodKind button').forEach((b) => (b.classList.toggle('active', b.dataset.kind === vodKind), b.setAttribute('aria-pressed', b.dataset.kind === vodKind)));
   $('#vodDrop').classList.toggle('hidden', vodKind !== 'file');
   $('#vodUrl').classList.toggle('hidden', vodKind !== 'url');
-  $('#vodWho').classList.toggle('hidden', vodRight() !== 'authorized');
+  $('#vodMany').classList.toggle('hidden', vodKind !== 'many');
+  // Several videos: the reason is the default for every row; "who authorized it" is asked in each authorized row.
+  $('#vodWho').classList.toggle('hidden', vodRight() !== 'authorized' || vodKind === 'many');
+  setText($('#btnVod'), vodKind === 'many' ? 'Find clips in all' : 'Find clips');
+  if (vodKind === 'many') renderStage();
   $('#vodCornerBox').classList.toggle('hidden', $('#vodLayout').value !== 'split');
   const long = $('#vodLong').checked;
   $('#vodLength option[value="60-90"]').disabled = !long;
@@ -1289,15 +1295,23 @@ $$('input[name="vodRight"]').forEach((r) => (r.onchange = vodForm));
 ['#vodLayout', '#vodLong'].forEach((s) => $(s).addEventListener('change', vodForm));
 const vodOpts = () => ({ count: +$('#vodCount').value, length: $('#vodLength').value, layout: $('#vodLayout').value, facecam: $('#vodLayout').value === 'split' ? $('#vodCorner').value : null, profile: null });
 // A file dropped on the window while the long-video form is open: its path (the computer doing the work must have it).
+// Several files dropped at once (or any drop in Several videos) are added to the list instead.
 tauriListen('tauri://drag-drop', (e) => {
-  const p = arr(e.payload && e.payload.paths)[0];
-  if (!p || clipSrc !== 'vod') return;
-  vodKind = 'file';
-  $('#vodPath').value = p;
+  const ps = arr(e.payload && e.payload.paths).filter(Boolean);
+  if (!ps.length || clipSrc !== 'vod') return;
+  if (ps.length > 1 || vodKind === 'many') {
+    if (vodKind !== 'many' && $('#vodPath').value.trim()) ps.unshift($('#vodPath').value.trim());
+    vodKind = 'many';
+    const have = stageLines();
+    $('#vodLinks').value = [...have, ...ps.filter((p) => !have.includes(p))].join('\n');
+  } else {
+    vodKind = 'file';
+    $('#vodPath').value = ps[0];
+  }
   vodForm();
 });
-tauriListen('tauri://drag-enter', () => clipSrc === 'vod' && $('#vodDrop').classList.add('over'));
-['tauri://drag-leave', 'tauri://drag-drop'].forEach((n) => tauriListen(n, () => $('#vodDrop').classList.remove('over')));
+tauriListen('tauri://drag-enter', () => clipSrc === 'vod' && $(vodKind === 'many' ? '#vodMany' : '#vodDrop').classList.add('over'));
+['tauri://drag-leave', 'tauri://drag-drop'].forEach((n) => tauriListen(n, () => ['#vodDrop', '#vodMany'].forEach((s) => $(s).classList.remove('over'))));
 function stopVodAudio() {
   if (vodAudio) vodAudio.pause();
   vodAudio = null;
@@ -1316,8 +1330,9 @@ function renderVod() {
   // Keyed by moment: a nudge redraws only its own row; the rest keep their ticks, focus and any player.
   patchList($('#vodList'), list.map((c, i) => [`${vod.id}:${i}`, vodRow(c, i)]), '<li class="empty">No clips worth making in this video. The notes above say why.</li>');
 }
-const vodRow = (c, i) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
-        <input type="checkbox" data-vpick="${i}" ${vod.picked.has(i) ? 'checked' : ''} ${c.blocked ? 'disabled' : ''} aria-label="Make a clip from ${clock(c.start)}">
+// One moment of a report `g` (the single video, or one video of the queue: {id, candidates, picked}).
+const vodRow = (c, i, g = vod) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
+        <input type="checkbox" data-vpick="${i}" ${g.picked.has(i) ? 'checked' : ''} ${c.blocked ? 'disabled' : ''} aria-label="Make a clip from ${clock(c.start)}">
         <div class="vc-fit" title="Fit score: how well this works as a short for this channel, not a prediction of views"><b>${Math.round(c.fitScore || 0)}</b><small>fit</small></div>
         <div class="vc-body">
           <div class="vc-times"><span class="vc-t"><small>Start</small><time>${clock(c.start)}</time>${c.blocked ? '' : nudges(i, 'start')}</span>
@@ -1328,36 +1343,39 @@ const vodRow = (c, i) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
         </div>
         <button class="vc-play" data-vplay="${i}" aria-label="Play 10 s from ${clock(c.start)}">${PLAY_ICON}<span>Play 10 s</span></button></li>`;
 let vodTrims = Promise.resolve(); // nudges run one after another, each from the last saved times
-$('#vodList').onclick = async (e) => {
+/** Ticks, nudges and Play in a results list. `cur()` is that list's report now ({id, candidates, picked}); `picked()`
+    after a tick, `redraw()` after a nudge. */
+async function vcClick(e, cur, picked, redraw) {
+  const g = cur();
+  if (!g) return;
   const box = e.target.closest('[data-vpick]'), play = e.target.closest('[data-vplay]'), nudge = e.target.closest('[data-nudge]');
   if (box) {
     const i = +box.dataset.vpick;
-    box.checked ? vod.picked.add(i) : vod.picked.delete(i);
-    box.closest('li')._h = vodRow(vod.candidates[i], i); // the row now matches its markup again: no redraw needed
-    setText($('#vodSel'), `${vod.picked.size} selected`);
-    $('#btnVodMake').disabled = !vod.picked.size;
+    box.checked ? g.picked.add(i) : g.picked.delete(i);
+    box.closest('li')._h = vodRow(g.candidates[i], i, g); // the row now matches its markup again: no redraw needed
+    picked();
   }
   if (nudge) {
-    const [i, edge, d] = nudge.dataset.nudge.split(':'), id = vod.id;
+    const [i, edge, d] = nudge.dataset.nudge.split(':'), id = g.id;
     vodTrims = vodTrims.then(async () => {
-      if (!vod || vod.id !== id) return; // another video was analysed meanwhile
-      const c = vod.candidates[+i], start = c.start + (edge === 'start' ? +d : 0), end = c.end + (edge === 'end' ? +d : 0);
+      if (cur() !== g) return; // another video was analysed meanwhile
+      const c = g.candidates[+i], start = c.start + (edge === 'start' ? +d : 0), end = c.end + (edge === 'end' ? +d : 0);
       try {
         const r = await call('vod_trim', { reportId: id, index: +i, start, end }, { quiet: true });
-        if (vod && vod.id === id) (vod.candidates[+i] = r), renderVod();
+        if (cur() === g) (g.candidates[+i] = r), redraw();
       } catch (err) {
         toast(`Can't move it: ${err}`, true);
       }
     });
   }
   if (!play) return;
-  const c = arr(vod.candidates)[+play.dataset.vplay], again = vodAudio && vodAudio.dataset.i === play.dataset.vplay;
+  const key = `${g.id}:${play.dataset.vplay}`, c = arr(g.candidates)[+play.dataset.vplay], again = vodAudio && vodAudio.dataset.i === key;
   stopVodAudio();
   if (again || !c) return;
   try {
-    const path = await call('vod_preview', { reportId: vod.id, at: c.start }, { quiet: true });
+    const path = await call('vod_preview', { reportId: g.id, at: c.start }, { quiet: true });
     vodAudio = new Audio(convertFileSrc(path));
-    vodAudio.dataset.i = play.dataset.vplay;
+    vodAudio.dataset.i = key;
     vodAudio.onended = stopVodAudio;
     play.innerHTML = `${STOP_ICON}<span>Stop</span>`;
     play.setAttribute('aria-pressed', 'true');
@@ -1370,8 +1388,11 @@ $('#vodList').onclick = async (e) => {
     stopVodAudio();
     toast(`Can't play this moment: ${err}`, true);
   }
-};
+}
+$('#vodList').onclick = (e) =>
+  vcClick(e, () => vod, () => (setText($('#vodSel'), `${vod.picked.size} selected`), ($('#btnVodMake').disabled = !vod.picked.size)), renderVod);
 $('#btnVod').onclick = () => {
+  if (vodKind === 'many') return vqFindAll();
   const rights = vodRight(), path = (vodKind === 'file' ? $('#vodPath') : $('#vodUrl')).value.trim(), who = $('#vodWho').value.trim();
   if (!path) return toast(vodKind === 'file' ? 'Drop the video file or paste its path' : 'Paste the YouTube link', true);
   if (!rights) return toast('Choose why you may clip this video', true);
@@ -1395,6 +1416,168 @@ $('#btnVodMake').onclick = () => {
     toast('Each clip shows in the Library as it is made; progress is in the activity window (bottom right).');
     const n = await call('vod_make', { reportId: vod.id, picks, opts: vodOpts() });
     toast(`${n}/${picks.length} clips ready. Review them in the Library before posting.`);
+  });
+};
+
+/* Several videos: a list to add (each with its reason, changeable per row), then the video queue. Its videos are looked
+   at one after another in the background, each for the channel picked when it was added; each one's results open in its
+   own group, and Make all selected makes the ticked moments of every video. Live updates only touch what changed. */
+const RIGHTS = { own: 'My own', ccby: 'Creative Commons (CC BY)', authorized: 'Creator authorized' };
+let stageRights = {}; // a row's own reason (and who authorized it), keyed by its line
+const stageLines = () => [...new Set($('#vodLinks').value.split('\n').map((x) => x.trim()).filter(Boolean))];
+const stageKind = (line) => (/^https?:\/\//i.test(line) ? 'url' : 'file');
+const shortName = (line) => (stageKind(line) === 'url' ? line.replace(/^https?:\/\/(www\.)?/i, '') : line.split(/[\\/]/).pop());
+const stageRow = (line, i) => {
+  const r = (stageRights[line] || {}).rights || vodRight(), who = (stageRights[line] || {}).who || '', name = shortName(line);
+  return `<li class="vq-srow"><span class="vc-tag">${stageKind(line) === 'url' ? 'Link' : 'File'}</span><span class="vq-sname" title="${esc(line)}">${esc(name)}</span>
+    <select data-srights="${i}" aria-label="Why you may clip ${esc(name)}"><option value="" ${r ? '' : 'selected'} disabled>Why you may clip it…</option>${Object.entries(RIGHTS).map(([v, t]) => `<option value="${v}" ${r === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <input data-swho="${i}" class="${r === 'authorized' ? '' : 'hidden'}" maxlength="200" value="${esc(who)}" placeholder="Who authorized it and how" aria-label="Who authorized ${esc(name)} and how">
+    <button class="ghost small" data-srm="${i}" aria-label="Take ${esc(name)} off the list">✕</button></li>`;
+};
+function renderStage() {
+  const lines = stageLines();
+  patchList($('#vodStage'), lines.map((l, i) => [l, stageRow(l, i)]));
+}
+$('#vodLinks').addEventListener('input', renderStage);
+$$('input[name="vodRight"]').forEach((r) => r.addEventListener('change', () => vodKind === 'many' && renderStage()));
+$('#vodStage').addEventListener('change', (e) => {
+  const sel = e.target.closest('[data-srights]');
+  if (!sel) return;
+  const line = stageLines()[+sel.dataset.srights];
+  stageRights[line] = { ...stageRights[line], rights: sel.value };
+  renderStage();
+});
+$('#vodStage').addEventListener('input', (e) => {
+  const who = e.target.closest('[data-swho]');
+  if (!who) return;
+  const line = stageLines()[+who.dataset.swho], li = who.closest('li');
+  stageRights[line] = { ...stageRights[line], rights: (stageRights[line] || {}).rights || vodRight(), who: who.value };
+  li._h = stageRow(line, +who.dataset.swho); // typed: the row already shows it
+});
+$('#vodStage').addEventListener('click', (e) => {
+  const rm = e.target.closest('[data-srm]');
+  if (!rm) return;
+  const lines = stageLines(), i = +rm.dataset.srm;
+  delete stageRights[lines[i]];
+  $('#vodLinks').value = lines.filter((_, k) => k !== i).join('\n');
+  renderStage();
+  ($(`[data-srm="${Math.min(i, lines.length - 2)}"]`) || $('#vodLinks')).focus();
+});
+
+let vq = [], vqReports = {}, vqNotes = {};
+const chanName = (id) => ([...$('#chanSel').options].find((o) => o.value === id) || {}).textContent || 'another channel';
+const VQ_STATE = { waiting: 'Waiting', running: 'Finding clips…', refused: 'Refused', failed: 'Failed', cancelled: 'Cancelled' };
+async function vqLoadList() {
+  try {
+    vq = arr(await call('vod_queue_list', {}, { quiet: true }));
+  } catch {}
+  renderVq();
+}
+listen('vod-queue', (e) => {
+  vq = arr(e.payload);
+  renderVq();
+});
+listen('vod-queue-progress', (e) => {
+  const p = e.payload || {};
+  if (!p.id) return;
+  vqNotes[p.id] = String(p.line || '').trim();
+  setText($(`#vqList [data-vqnote="${CSS.escape(p.id)}"]`), vqNotes[p.id]);
+});
+function vqLoad(rid) {
+  if (rid in vqReports) return;
+  vqReports[rid] = null; // loading
+  call('vod_report', { reportId: rid }, { quiet: true })
+    .then((r) => ((vqReports[rid] = { ...r, picked: new Set(arr(r.candidates).map((c, i) => (c.blocked ? -1 : i)).filter((i) => i >= 0)) }), renderVq()))
+    .catch(() => delete vqReports[rid]);
+}
+const vqItem = (it) => {
+  const src = it.source || {}, o = it.opts || {}, done = it.status === 'done', open = it.status === 'waiting' || it.status === 'running';
+  const what = `${src.kind === 'url' ? 'Link' : 'File'} · ${RIGHTS[src.rights] || 'no reason'} · Clips for ${esc(chanName(src.channelId))} · ${o.count ? `${o.count} clip${o.count > 1 ? 's' : ''}` : 'Auto'}, ${esc(o.length || '30-45')} s`;
+  const state = done ? `${it.found} clip${it.found === 1 ? '' : 's'} worth making` : VQ_STATE[it.status] || it.status;
+  return `<li class="vq-item is-${esc(it.status)}" data-vqid="${esc(it.id)}">
+    <div class="vq-head"><span class="vq-dot" aria-hidden="true"></span>
+      <div class="vq-name"><b title="${esc(src.pathOrUrl)}">${esc(it.title || src.pathOrUrl)}</b><small>${what}</small></div>
+      <span class="vq-state">${esc(state)}</span>
+      ${open ? `<button class="ghost small" data-vqcancel="${esc(it.id)}" aria-label="Cancel ${esc(it.title)}">Cancel</button>` : `<button class="ghost small" data-vqrm="${esc(it.id)}" aria-label="Take ${esc(it.title)} off the queue">Remove</button>`}</div>
+    <p class="vq-note${it.status === 'refused' || it.status === 'failed' ? ' bad' : ''}" data-vqnote="${esc(it.id)}"></p>
+    ${done && it.found ? `<details class="vq-res" data-rid="${esc(it.reportId)}"><summary>Clips from this video <span class="muted" data-vqsel></span></summary><ul class="vc-notes"></ul><ol class="vc-list"></ol></details>` : ''}</li>`;
+};
+function vqPicked() {
+  const n = vq.reduce((a, it) => a + (it.status === 'done' && vqReports[it.reportId] ? vqReports[it.reportId].picked.size : 0), 0);
+  setText($('#vqSel'), `${n} selected`);
+  $('#btnVqMake').disabled = !n;
+  $$('#vqList details[data-rid]').forEach((d) => {
+    const g = vqReports[d.dataset.rid];
+    setText($('[data-vqsel]', d), g ? `· ${g.picked.size} of ${arr(g.candidates).length} ticked` : '· loading…');
+  });
+}
+function renderVq() {
+  $('#vqBox').classList.toggle('hidden', clipSrc !== 'vod' || !vq.length);
+  if (clipSrc !== 'vod' || !vq.length) return;
+  const count = (s) => vq.filter((it) => it.status === s).length, parts = [];
+  for (const [s, t] of [['running', 'running'], ['waiting', 'waiting'], ['done', 'done'], ['refused', 'refused'], ['failed', 'failed'], ['cancelled', 'cancelled']]) if (count(s)) parts.push(`${count(s)} ${t}`);
+  setText($('#vqInfo'), `${vq.length} video${vq.length === 1 ? '' : 's'}: ${parts.join(' · ')}`);
+  patchList($('#vqList'), vq.map((it) => [it.id, vqItem(it)]));
+  for (const it of vq) {
+    const note = $(`#vqList [data-vqnote="${CSS.escape(it.id)}"]`);
+    setText(note, it.status === 'running' ? vqNotes[it.id] || 'Waiting its turn in the queue…' : it.status === 'waiting' ? '' : it.error || '');
+    if (it.status !== 'done' || !it.found) continue;
+    vqLoad(it.reportId);
+    const g = vqReports[it.reportId], d = $(`#vqList details[data-rid="${CSS.escape(it.reportId)}"]`);
+    if (!g || !d) continue;
+    setHTML($('.vc-notes', d), arr(g.notes).map((n) => `<li>${esc(n)}</li>`).join(''));
+    patchList($('.vc-list', d), arr(g.candidates).map((c, i) => [`${g.id}:${i}`, vodRow(c, i, g)]), '<li class="empty">No clips worth making in this video.</li>');
+  }
+  vqPicked();
+}
+$('#vqList').onclick = (e) => {
+  const cancel = e.target.closest('[data-vqcancel]'), rm = e.target.closest('[data-vqrm]'), d = e.target.closest('details[data-rid]');
+  if (cancel) return call('vod_queue_cancel', { id: cancel.dataset.vqcancel }).then((s) => toast(s === 'running' ? 'Stopping it at its next step' : 'Cancelled'));
+  if (rm) {
+    const li = rm.closest('li'), next = li.nextElementSibling || li.previousElementSibling;
+    return call('vod_queue_remove', { id: rm.dataset.vqrm }).then(() => next && $('button', next) && $('button', next).focus());
+  }
+  if (d) vcClick(e, () => vqReports[d.dataset.rid], vqPicked, renderVq);
+};
+$('#btnVqClear').onclick = () => call('vod_queue_remove', { id: null });
+async function vqFindAll() {
+  const lines = stageLines();
+  if (!settings.active_channel) return toast('Link a YouTube channel first: the clips are made for it', true);
+  const items = [];
+  for (const line of lines) {
+    const own = stageRights[line] || {}, rights = own.rights || vodRight();
+    if (!rights) return toast(`Choose why you may clip ${shortName(line)}`, true);
+    items.push({ source: { kind: stageKind(line), pathOrUrl: line, rights, authorizedBy: rights === 'authorized' ? (own.who || '').trim() : null, channelId: settings.active_channel }, opts: vodOpts() });
+  }
+  if (!items.length && !vq.some((it) => it.status === 'waiting')) return toast('Paste the links or drop the video files, one per line', true);
+  const btn = $('#btnVod');
+  btn.disabled = true;
+  try {
+    if (items.length) {
+      const added = arr(await call('vod_queue_add', { items, start: true }));
+      const refused = added.filter((it) => it.status === 'refused').length;
+      $('#vodLinks').value = '';
+      stageRights = {};
+      renderStage();
+      toast(`${added.length - refused} video${added.length - refused === 1 ? '' : 's'} queued${refused ? `; ${refused} refused (the queue says why)` : ''}. Clips are found one video after another in the background.`, refused > 0 && refused === added.length);
+    } else await call('vod_queue_start');
+    await vqLoadList();
+  } catch {
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('#btnVqMake').onclick = () => {
+  const batches = vq.filter((it) => it.status === 'done' && vqReports[it.reportId] && vqReports[it.reportId].picked.size)
+    .map((it) => ({ reportId: it.reportId, picks: [...vqReports[it.reportId].picked].sort((a, b) => a - b), opts: it.opts }));
+  const n = batches.reduce((a, b) => a + b.picks.length, 0);
+  if (!n) return toast('Tick at least one moment', true);
+  stopVodAudio();
+  task(`Making ${n} clip(s) from ${batches.length} video(s)…`, async () => {
+    toast('Each clip shows in the Library as it is made, for the channel its video was queued for.');
+    const r = (await call('vod_make_many', { batches })) || {};
+    const bad = arr(r.failed);
+    toast(`${r.made || 0}/${r.queued || 0} clips ready. Review them in the Library before posting.${bad.length ? ` ${bad.length} video(s) could not be made: ${bad.map((b) => b.error).join('; ')}` : ''}`, bad.length > 0);
   });
 };
 

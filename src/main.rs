@@ -25,6 +25,7 @@ mod trends;
 mod twitch;
 mod usage;
 mod vod;
+mod vod_queue;
 mod voice;
 mod watch;
 mod youtube;
@@ -3217,6 +3218,140 @@ async fn vod_trim(report_id: String, index: usize, start: f64, end: f64) -> Res<
     .await
 }
 
+/// Clips → Long video → Several videos: the queue, oldest first (each video with its own rights, channel, count,
+/// length and layout).
+#[tauri::command]
+fn vod_queue_list() -> Vec<vod_queue::Item> {
+    vod_queue::Store::open().list()
+}
+
+/// Adds videos to the queue, each pinned to the channel in its source (refused ones stay, saying why); `start` also
+/// starts finding their clips in the background.
+#[tauri::command]
+async fn vod_queue_add(items: Vec<vod_queue::NewItem>, start: Option<bool>) -> Res<Vec<vod_queue::Item>> {
+    blocking(move || {
+        not_a_screen()?;
+        let added = vod_queue::add(items)?;
+        emit_vod_queue();
+        if start.unwrap_or(false) {
+            vod_queue_kick();
+        }
+        Ok(added)
+    })
+    .await
+}
+
+/// Find clips in all: works through every waiting video, one after another, in the background. Returns how many wait.
+#[tauri::command]
+async fn vod_queue_start() -> Res<usize> {
+    blocking(|| {
+        not_a_screen()?;
+        vod_queue_kick();
+        Ok(vod_queue::Store::open().list().iter().filter(|i| i.status == "waiting").count())
+    })
+    .await
+}
+
+/// Cancels one video (a waiting one at once; a running one stops at its next step). Returns its status.
+#[tauri::command]
+fn vod_queue_cancel(id: String) -> Res<String> {
+    let r = vod_queue::Store::open().cancel(&id).map_err(err);
+    emit_vod_queue();
+    r
+}
+
+/// Takes a finished video off the list (or, with no id, every finished one).
+#[tauri::command]
+fn vod_queue_remove(id: Option<String>) -> Res<()> {
+    let q = vod_queue::Store::open();
+    let r = match id {
+        Some(id) => q.remove(&id),
+        None => q.clear_finished(),
+    };
+    emit_vod_queue();
+    r.map_err(err)
+}
+
+/// One report's picks for Make all selected.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VodBatch {
+    report_id: String,
+    picks: Vec<usize>,
+    opts: vod::VodOpts,
+}
+
+/// Make all selected: the picks of several analysed videos, each made for its own report's channel (never the one
+/// picked in the app now). A video that can't be made says why and the rest carry on.
+#[tauri::command]
+async fn vod_make_many(app: AppHandle, batches: Vec<VodBatch>) -> Res<Value> {
+    blocking(move || {
+        anyhow::ensure!(batches.iter().any(|b| !b.picks.is_empty()), "tick at least one moment");
+        let first = vod::load_report(&batches[0].report_id).map(|r| r.source.channel_id).unwrap_or_default();
+        let picked: usize = batches.iter().map(|b| b.picks.len()).sum();
+        let _pin = settings::pin_channel(&first);
+        let _busy = Busy::wait(&format!("Make {picked} clip(s) from {} long videos", batches.len()))?;
+        let log = logger(app.clone());
+        let list: Vec<(String, Vec<usize>, vod::VodOpts)> = batches.into_iter().filter(|b| !b.picks.is_empty()).map(|b| (b.report_id, b.picks, b.opts)).collect();
+        let (made, failed) = vod_queue::make_jobs(&list, &|r, picks, o| vod::make(&Settings::load(), r, picks, o, &log));
+        for (rid, e) in &failed {
+            log(&format!("✖ {rid}: {e}"));
+        }
+        let _ = app.emit("jobs-changed", ());
+        let queued: usize = made.iter().map(|m| m.1.len()).sum();
+        let mut done = 0;
+        for (channel, ids) in &made {
+            let _pin = settings::pin_channel(channel);
+            done += run_queue(&app, &Settings::load(), "clips", ids, &log, |_, _| Ok(()));
+        }
+        Ok(json!({"made": done, "queued": queued, "failed": failed.iter().map(|(r, e)| json!({"reportId": r, "error": e})).collect::<Vec<_>>()}))
+    })
+    .await
+}
+
+/// The video queue's worker is running.
+static VODQ_WORKING: AtomicBool = AtomicBool::new(false);
+
+fn emit_vod_queue() {
+    if let Some(app) = APP.get() {
+        let _ = app.emit("vod-queue", vod_queue::Store::open().list());
+    }
+}
+
+/// Starts working through the video queue in the background, unless it already is. Each video takes its own turn in
+/// the app's heavy-task queue (so other tasks still run in between) and can be stopped on its own.
+fn vod_queue_kick() {
+    if VODQ_WORKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let q = vod_queue::Store::open();
+        loop {
+            vod_queue::work(
+                &q,
+                &|i| Busy::wait(&format!("Find clips: {}", i.title.chars().take(60).collect::<String>())),
+                &|i| {
+                    let id = i.id.clone();
+                    let log = move |m: &str| {
+                        if let Some(app) = APP.get() {
+                            let _ = app.emit("log", m.to_string());
+                            let _ = app.emit("vod-queue-progress", json!({"id": id, "line": m}));
+                        }
+                    };
+                    vod::analyze(&Settings::load(), &i.source, &i.opts, &log)
+                },
+                &emit_vod_queue,
+            );
+            VODQ_WORKING.store(false, Ordering::SeqCst);
+            // Added just as it finished: carry on (unless another worker took over).
+            if q.peek().is_none() || VODQ_WORKING.swap(true, Ordering::SeqCst) {
+                break;
+            }
+        }
+        emit_vod_queue();
+    });
+}
+
 /// Channel art lives per channel: VideosAIYT_brand<channel id>.
 fn brand_dir() -> std::path::PathBuf {
     let c = settings::active_channel();
@@ -3782,6 +3917,11 @@ fn main() {
             let _ = settings::OUT_DIR.set(out);
             keep_old_voices(); // needs the folders above
             news::unstick();
+            // The long-video queue picks up where it was (never on a screen: its PC does the work).
+            let _ = vod_queue::STARTER.set(vod_queue_kick);
+            if not_a_screen().is_ok() && vod_queue::Store::open().resume().unwrap_or(0) > 0 {
+                vod_queue_kick();
+            }
             remote::start(app.handle().clone());
             // Engagement comments for shorts that went live (scheduled ones go live while the PC may be off).
             let handle = app.handle().clone();
@@ -3924,7 +4064,7 @@ fn main() {
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
             brand_convert::brand_concepts, brand_convert::brand_backup, brand_convert::brand_review, brand_convert::brand_apply, brand_convert::brand_rollback,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, vod_queue_list, vod_queue_add, vod_queue_start, vod_queue_cancel, vod_queue_remove, vod_make_many, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
