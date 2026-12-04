@@ -131,6 +131,8 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     if own.mac_fallback {
         let title = crate::settings::channels().into_iter().find(|c| c.id == crate::settings::active_channel()).map(|c| c.title).unwrap_or_default();
         own.mac_friendly(&crate::voice::tip(&title), crate::on_path("codex"));
+    } else if own.mac_local {
+        own.mac_standalone(crate::on_path("codex"));
     }
     let s = &own;
     (st.made_on, st.made_with) = (crate::remote::host_name(), engines(s, &st, &job_dir(id)?));
@@ -152,6 +154,22 @@ fn build_job_inner(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     result
 }
 
+/// What a Mac by itself makes with right now (its badge), by the same policy as its shorts. Empty on a PC or a screen.
+pub fn engines_here() -> String {
+    let mut s = Settings::load();
+    if !s.mac_local {
+        return String::new();
+    }
+    s.mac_standalone(crate::on_path("codex"));
+    engines(&s, &JobState::default(), std::path::Path::new(""))
+}
+
+/// Subtitles timed by Whisper hearing the voice: on a screen whose PC is off (it sets Whisper up), and on a Mac by
+/// itself when whisper-cli (or FFmpeg's filter) and the model are already there.
+fn heard(s: &Settings) -> bool {
+    s.mac_fallback || (s.mac_local && crate::tools::whisper_ready())
+}
+
 /// "codex · Kokoro bf_emma · FLUX": the writer, voice and pictures this short is made with.
 fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
     let (w, m) = s.pick("script");
@@ -164,7 +182,7 @@ fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
     };
     let script: Value = fs::read_to_string(dir.join("script.json")).ok().and_then(|x| serde_json::from_str(&x).ok()).unwrap_or_default();
     let rest: Vec<String> = if crate::story::is_story(dir) {
-        vec!["story voices".into(), if s.mac_fallback { "ChatGPT pictures" } else if s.story.images == "gemini" { "Gemini pictures" } else { "SDXL" }.into()]
+        vec!["story voices".into(), if s.story_chatgpt() { "ChatGPT pictures" } else if s.story.images == "gemini" { "Gemini pictures" } else { "SDXL" }.into()]
     } else if script["flow"]["subs"] == true {
         vec!["your video".into(), "Whisper".into()]
     } else if script["flow"].is_object() {
@@ -182,12 +200,12 @@ fn engines(s: &Settings, st: &JobState, dir: &std::path::Path) -> String {
             v => v,
         };
         let mut v = vec![voice, pictures.to_string()];
-        if s.mac_fallback {
+        if heard(s) {
             v.push("Whisper".into());
         }
         v
     };
-    let writer = if s.mac_fallback {
+    let writer = if s.mac_engines() {
         match crate::remote::mac_writer().as_str() { "codex" => "ChatGPT".into(), "claude" => "Claude".into(), "ollama" => "local writer".into(), _ => "ChatGPT/Claude/local".into() }
     } else if m.is_empty() { w } else { format!("{w} {m}") };
     std::iter::once(writer).chain(rest).collect::<Vec<_>>().join(" · ")
@@ -277,7 +295,7 @@ fn build_steps(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Res
     // Same house look as clips: hook banner on top (older scripts without a hook use their thumbnail text).
     let hook = script["hook"].as_str().filter(|h| !h.trim().is_empty()).or(script["thumbnail_text"].as_str()).unwrap_or("");
     let cta_line = script["cta_line"].as_str().unwrap_or("");
-    let heard = if s.mac_fallback { heard_captions(s, &dir, narration, log) } else { None };
+    let heard = if heard(s) { heard_captions(s, &dir, narration, log) } else { None };
     fs::write(dir.join("captions.ass"), match heard {
         Some(segments) => media::captions_ass_heard(s, narration, &segments, hook, cta_line, dur),
         None => media::captions_ass(s, narration, hook, cta_line, dur),

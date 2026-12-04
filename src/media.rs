@@ -164,8 +164,12 @@ pub fn image(s: &Settings, prompt: &str, ratio: &str, out: &Path, log: &dyn Fn(&
     if s.image_model == "gemini" && !s.mac_fallback {
         return gemini_image_ratio(s, prompt, ratio, out);
     }
-    // A Mac making it while the PC is off: ChatGPT pictures (FLUX is far too slow there).
-    if s.image_model == "chatgpt" || s.mac_fallback {
+    // A Mac making it while the PC is off: ChatGPT pictures (FLUX is far too slow there). A Mac by itself: ChatGPT
+    // pictures instead of FLUX when its Codex app is here.
+    if s.mac_local && s.image_model != "chatgpt" && !crate::on_path("codex") {
+        bail!("FLUX is too slow on a Mac: uses ChatGPT pictures or stock instead (install the ChatGPT Codex app, or pick stock video in Settings)");
+    }
+    if s.image_model == "chatgpt" || s.mac_engines() {
         let started = std::time::Instant::now();
         crate::llm::chatgpt_image(s, prompt, ratio, out)?;
         log(&format!("  image made by ChatGPT in {:.0}s", started.elapsed().as_secs_f64()));

@@ -64,7 +64,8 @@ pub fn see(s: &Settings, prompt: &str, frames: &[Vec<u8>]) -> Result<String> {
 pub fn generate(s: &Settings, task: &str, prompt: &str) -> Result<String> {
     let prompt = &format!("{}{prompt}", crate::mission::preface(task));
     let (writer, model) = s.pick(task);
-    if s.mac_fallback {
+    // A Mac (by itself, or while its PC is off) writes with the writer picked for it in Settings.
+    if s.mac_engines() {
         return mac_generate(s, task, prompt, &writer, &model);
     }
     generate_with(s, task, prompt, &writer, &model)
@@ -204,7 +205,7 @@ fn generate_with(s: &Settings, task: &str, prompt: &str, writer: &str, model: &s
             let host = s.ollama_host.trim_end_matches('/');
             let req = ureq::post(&format!("{host}/api/generate"));
             // A screen writing while the PC is off never waits forever on a local model.
-            let req = if s.mac_fallback { req.timeout(std::time::Duration::from_secs(600)) } else { req };
+            let req = if s.mac_engines() { req.timeout(std::time::Duration::from_secs(600)) } else { req };
             let resp: Value = req
                 .send_json(json!({"model": model, "prompt": prompt, "stream": false, "format": "json"}))
                 .map_err(|e| match e {

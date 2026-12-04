@@ -360,6 +360,8 @@ function checkWhere() {
     const was = where.state, wasHere = fallback;
     if (!REMOTE) {
       where = (await clientMode) ? { state: 'signin', reason: 'set up as a screen for the PC, but not connected: nothing runs on this Mac' } : { state: 'mac', reason: '' };
+      // A Mac by itself: what it makes with ("" on a PC, which keeps its own badge text).
+      if (where.state === 'mac') where.engines = await tauriInvoke('engines_here').catch(() => '');
     } else {
       where = await tauriInvoke('remote_probe', { host: REMOTE.host, token: sessionToken() }).catch((e) => ({ state: 'error', reason: String(e) }));
       if (where.state === 'expired') endSession();
@@ -396,7 +398,7 @@ function renderWhere() {
   const el = $('#where'), w = where, gpu = w.gpu ? w.gpu.name || (w.gpu.nvidia ? 'NVIDIA GPU' : '') : '';
   const text = w.state === 'pc' ? `Running on PC · ${w.host || 'PC'} via ${REMOTE.host}${gpu ? ` · ${gpu}` : ''}`
     : fallback ? 'PC is off · making on this Mac (ChatGPT/Claude/local text, Kokoro, Whisper, stock/ChatGPT pictures)'
-    : w.state === 'mac' ? 'Running on this Mac'
+    : w.state === 'mac' ? `Running on this Mac${w.engines ? ` · ${w.engines}` : ''}`
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
   el.className = `where ${w.state === 'pc' ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
   el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
@@ -489,6 +491,13 @@ async function loadRemote() {
     return;
   }
   const st = await tauriInvoke('remote_status').catch(() => ({}));
+  // A Mac by itself writes with the writer picked for it here (ChatGPT, then Claude, then local), as while a PC is off.
+  if (!where.state) await checkWhere();
+  if (where.engines) {
+    $('#rmWriterBox').classList.remove('hidden');
+    $('#rmWriterLabel').textContent = 'On this Mac, write scripts with';
+    $('#rmWriter').value = await tauriInvoke('remote_writer', {}).catch(() => 'auto');
+  }
   $('#rmOn').checked = !!st.enabled;
   $('#rmInfo').innerHTML = st.enabled
     ? `On. On the other computer enter: address <b>${arr(st.addresses).map(esc).join(' or ') || 'this PC\'s network address'}</b> and your pairing code. ${st.running ? '' : '<br><b>Restart the app to start it.</b>'}<br>Windows may ask to allow AIYT Studio on <b>private networks</b>: allow it. Turning this off and on makes a new code (the old one stops working).`
@@ -498,7 +507,8 @@ $('#rmWriter').onchange = async (e) => {
   const w = await tauriInvoke('remote_writer', { writer: e.target.value }).catch((err) => (toast(String(err), true), null));
   if (w) {
     e.target.value = w;
-    toast(`When the PC is off, this Mac writes with ${e.target.selectedOptions[0].textContent.replace(/ \(.*/, '')}`);
+    toast(`${REMOTE ? 'When the PC is off, this' : 'This'} Mac writes with ${e.target.selectedOptions[0].textContent.replace(/ \(.*/, '')}`);
+    if (!REMOTE) checkWhere();
   }
 };
 async function leaveRemote() {

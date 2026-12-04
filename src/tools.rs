@@ -426,6 +426,17 @@ pub fn align(words: &[String], from: &[f64], timed: &[(f64, f64, String)]) -> Ve
     out
 }
 
+/// This is a Mac running by itself (not a screen for a PC).
+fn mac_by_itself() -> bool {
+    crate::settings::standalone_mac(cfg!(target_os = "macos"), crate::remote::client_mode())
+}
+
+/// Whisper can time subtitles here without setting anything up: its model is downloaded and whisper-cli (or FFmpeg's
+/// filter) is there.
+pub fn whisper_ready() -> bool {
+    tools_dir().join("ggml-base.bin").exists() && (ffmpeg_has_whisper() || ["whisper-cli", "whisper-cpp"].into_iter().any(crate::on_path))
+}
+
 /// FFmpeg 8 builds with `--enable-whisper` (e.g. Gyan's Windows build) have the filter; Homebrew's macOS build does not.
 fn ffmpeg_has_whisper() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -624,8 +635,8 @@ pub fn flux_engine(log: &dyn Fn(&str)) -> Result<PathBuf> {
 
 /// Paths for one FLUX run: (exe, [model args]).
 pub fn flux_args() -> Result<(PathBuf, Vec<String>)> {
-    if crate::remote::fallback() {
-        bail!("FLUX pictures are made on the PC only (far too slow on this Mac)");
+    if crate::remote::fallback() || mac_by_itself() {
+        bail!("FLUX is too slow on a Mac: uses ChatGPT pictures or stock instead");
     }
     let exe = flux_exe().context("local FLUX is not set up yet: Settings → Images → Set up FLUX")?;
     let p = |f: &str| flux_dir().join(f).to_string_lossy().to_string();
@@ -833,8 +844,8 @@ pub fn comfy_stop() {
 
 /// One 768x1344 picture from SDXL-Lightning through ComfyUI's API, saved as `out` (PNG).
 pub fn comfy_image(prompt: &str, negative: Option<&str>, seed: u64, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
-    if crate::remote::fallback() {
-        bail!("SDXL pictures are made on the PC only (far too slow on this Mac)");
+    if crate::remote::fallback() || mac_by_itself() {
+        bail!("SDXL is too slow on a Mac: uses ChatGPT pictures or stock instead");
     }
     comfy_start(log)?;
     touch_comfy();

@@ -657,7 +657,7 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
                 (format!("{art}, one single full-frame illustration of one moment, vertical composition. {} {what}. No text, no letters, no speech bubbles, no panels.", looks.join(". ")), None, 1000 + k as u64)
             };
             let target = if pixel { dir.join(format!("raw_{}.png", k + 1)) } else { out.clone() };
-            let r = if s.mac_fallback {
+            let r = if s.story_chatgpt() {
                 llm::chatgpt_image(s, &prompt, "9:16", &target)
             } else if s.story.images == "gemini" {
                 media::gemini_image_ratio(s, &prompt, "9:16", &target)
@@ -665,7 +665,7 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
                 tools::comfy_image(&prompt, negative, seed, &target, log)
             };
             if let Err(e) = r {
-                if s.story.images == "gemini" && !s.mac_fallback && tools::comfy_ready() {
+                if s.story.images == "gemini" && !s.mac_engines() && tools::comfy_ready() {
                     log(&format!("  Gemini picture failed ({e:#}); painting it locally"));
                     tools::comfy_image(&prompt, negative, seed, &target, log)?;
                 } else {

@@ -764,6 +764,12 @@ async fn remote_upload_queue() -> Res<Vec<Value>> {
     .await
 }
 
+/// What a Mac running by itself makes with ("" on a PC or a screen), for its badge. Never relayed.
+#[tauri::command]
+async fn engines_here() -> Res<String> {
+    blocking(|| Ok(pipeline::engines_here())).await
+}
+
 /// Who writes on this screen while the PC is off (Settings; kept on this computer only). Never relayed.
 #[tauri::command]
 fn remote_writer(writer: Option<String>) -> Res<String> {
@@ -3079,6 +3085,9 @@ fn flux_status() -> Value {
 /// Downloads local FLUX (~10 GB) in the background; everything else keeps working meanwhile.
 #[tauri::command]
 async fn setup_flux(app: AppHandle) -> Res<()> {
+    if let Some(why) = settings::heavy_pictures_refused(cfg!(target_os = "macos")) {
+        return Err(format!("FLUX is {why}"));
+    }
     blocking(move || {
         static SETUP: AtomicBool = AtomicBool::new(false);
         if SETUP.swap(true, Ordering::SeqCst) {
@@ -3409,6 +3418,9 @@ fn story_prefs(prefs: settings::StoryPrefs) -> Res<()> {
 /// Installs the story animator (GiveMotion), and with `pictures` the local picture engine for the Slow style.
 #[tauri::command]
 async fn setup_story_tools(app: AppHandle, pictures: bool) -> Res<()> {
+    if let Some(why) = settings::heavy_pictures_refused(cfg!(target_os = "macos")).filter(|_| pictures) {
+        return Err(format!("SDXL story pictures are {why}"));
+    }
     blocking(move || {
         static SETUP: AtomicBool = AtomicBool::new(false);
         if SETUP.swap(true, Ordering::SeqCst) {
@@ -3715,7 +3727,7 @@ fn main() {
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
             brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download,
-            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session, remote_upload_queue
+            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session, remote_upload_queue, engines_here
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

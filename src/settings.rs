@@ -101,6 +101,9 @@ pub struct Settings {
     /// This Mac makes the short itself because its PC is off: Mac-friendly engines only. Never saved.
     #[serde(skip)]
     pub mac_fallback: bool,
+    /// This is a Mac running by itself (not a screen): Mac-friendly pictures, writer and subtitles. Never saved.
+    #[serde(skip)]
+    pub mac_local: bool,
 }
 
 /// Full autopilot: every channel keeps a day's worth of shorts (`per_day`) waiting to go live, posted between
@@ -200,6 +203,7 @@ impl Default for Settings {
             pilot_post_hours: String::new(),
             pilot_on: None,
             mac_fallback: false,
+            mac_local: false,
         }
     }
 }
@@ -310,6 +314,7 @@ impl Settings {
     pub fn load() -> Self {
         let mut s: Settings = fs::read_to_string(config_dir().join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         s.mac_fallback = crate::remote::fallback();
+        s.mac_local = standalone_mac(cfg!(target_os = "macos"), crate::remote::client_mode());
         *ACTIVE.lock().unwrap() = s.active_channel.clone();
         // A pinned job reads its own channel's profile, not the one picked in the app.
         s.active_channel = active_channel();
@@ -427,6 +432,31 @@ impl Settings {
         }
     }
 
+    /// Mac-friendly engines apply: on a screen whose PC is off, or on a Mac running by itself.
+    pub fn mac_engines(&self) -> bool {
+        self.mac_fallback || self.mac_local
+    }
+
+    /// A Mac running by itself, for one short (in memory only, never saved): its own voice engine stays (Kokoro and
+    /// Piper are quick on a Mac), but never FLUX: ChatGPT pictures when the Codex app is here (`chatgpt`), else stock video
+    /// by the key there is, else gradients. Gemini and ChatGPT pictures stay as they are.
+    pub fn mac_standalone(&mut self, chatgpt: bool) {
+        self.mac_local = true;
+        if self.visuals == "ai" && !matches!(self.image_model.as_str(), "gemini" | "chatgpt") {
+            if chatgpt {
+                self.image_model = "chatgpt".into();
+            } else {
+                self.visuals = if !self.pexels_key.trim().is_empty() { "pexels" } else if !self.pixabay_key.trim().is_empty() { "pixabay" } else { "gradient" }.into();
+            }
+        }
+    }
+
+    /// Story pictures by ChatGPT instead of SDXL: always on a screen whose PC is off, and on a Mac by itself unless the
+    /// story uses Gemini pictures.
+    pub fn story_chatgpt(&self) -> bool {
+        self.mac_fallback || (self.mac_local && self.story.images != "gemini")
+    }
+
     /// Every writer some job type currently uses.
     pub fn tasks_in_use(&self) -> Vec<String> {
         ["script", "research", "clips", "replies"].iter().map(|t| self.pick(t).0).collect()
@@ -475,6 +505,16 @@ fn text_is_written_in_the_cloud() {
     assert_eq!(s.pick("replies").0, "ollama");
 }
 
+/// A Mac that is not a screen for a PC runs by itself with Mac-friendly engines; a PC (or a screen) never does.
+pub fn standalone_mac(macos: bool, screen: bool) -> bool {
+    macos && !screen
+}
+
+/// FLUX and SDXL (local picture models) are too slow on a Mac: their setup buttons say so there.
+pub fn heavy_pictures_refused(macos: bool) -> Option<&'static str> {
+    macos.then_some("too slow on a Mac: uses ChatGPT pictures or stock instead")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +532,38 @@ mod tests {
         // Settings from before per-channel voices still need their one-time move; a new install does not.
         let old: Settings = serde_json::from_str(r#"{"voice": "piper"}"#).unwrap();
         assert!(!old.voices_per_channel && Settings::default().voices_per_channel);
+    }
+
+    #[test]
+    fn a_mac_by_itself_never_uses_flux_and_a_pc_is_unchanged() {
+        assert!(standalone_mac(true, false));
+        assert!(!standalone_mac(true, true), "a screen: its PC decides (or the fallback policy)");
+        assert!(!standalone_mac(false, false) && !standalone_mac(false, true), "Windows/PC: unchanged");
+        assert!(heavy_pictures_refused(true).is_some_and(|w| w.starts_with("too slow on a Mac")) && heavy_pictures_refused(false).is_none());
+        let flux = || Settings { visuals: "ai".into(), image_model: "flux".into(), voice: "piper".into(), piper_voice: "en_US-ryan".into(), ..Default::default() };
+        let mut s = flux();
+        s.mac_standalone(true);
+        assert_eq!((s.visuals.as_str(), s.image_model.as_str(), s.voice.as_str()), ("ai", "chatgpt", "piper"), "ChatGPT pictures; the channel's own voice stays");
+        let mut s = Settings { pixabay_key: "k".into(), image_model: "sdxl".into(), ..flux() };
+        s.mac_standalone(false);
+        assert_eq!(s.visuals, "pixabay", "no Codex app: stock by the key there is");
+        let mut s = flux();
+        s.mac_standalone(false);
+        assert_eq!(s.visuals, "gradient");
+        let mut s = Settings { image_model: "gemini".into(), ..flux() };
+        s.mac_standalone(true);
+        assert_eq!(s.image_model, "gemini", "Gemini pictures are fine anywhere");
+        let mut st = flux();
+        st.story.images = "sdxl".into();
+        assert!(!st.story_chatgpt(), "a PC keeps SDXL");
+        st.mac_local = true;
+        assert!(st.story_chatgpt());
+        st.story.images = "gemini".into();
+        assert!(!st.story_chatgpt());
+        // A PC's settings are never touched (the policy is applied only where mac_local is set), and nothing is saved.
+        let pc = flux();
+        assert!(!pc.mac_engines() && pc.image_model == "flux");
+        assert!(!serde_json::to_string(&s).unwrap().contains("mac_local"));
     }
 
     #[test]
