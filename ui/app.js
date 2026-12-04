@@ -2231,7 +2231,7 @@ async function loadStrip() {
     return `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
       <span class="dot${c.connected && !c.error ? ' ok' : ''}"></span><b class="name">${esc(c.title || c.id)}</b>
       ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`;
-  }).join('') + '<button class="chan-chip more" data-ch="__an" title="Retention, 28 and 7-day views per channel">More ›</button>';
+  }).join('') + '<button class="chan-chip more" data-ch="__check" title="Check every channel\'s YouTube login again">Check logins</button><button class="chan-chip more" data-ch="__an" title="Retention, 28 and 7-day views per channel">More ›</button>';
   tickTimers();
 }
 // Upload countdown per channel: asked for once a minute (local, no YouTube calls), counted down here every second.
@@ -2266,6 +2266,23 @@ $('#chanStrip').onclick = async (e) => {
   const b = e.target.closest('[data-ch]');
   if (!b) return;
   if (b.dataset.ch === '__an') return show('analytics');
+  if (b.dataset.ch === '__check') {
+    toast("Checking every channel's YouTube login…");
+    await loadStrip();
+    const bad = document.querySelectorAll('#chanStrip [data-ch] em[title]').length;
+    return toast(bad ? `${bad} channel${bad > 1 ? 's need' : ' needs'} signing in again: click it in this row` : 'Every channel is signed in');
+  }
+  const flagged = b.querySelector('em[title]');
+  if (flagged) {
+    const title = b.querySelector('.name').textContent;
+    if (!confirm(`${title} is signed out of YouTube (${flagged.title}).\n\nSign in again now? On Google's screen, choose ${title} (the channel, not just your Google account).`)) return;
+    toast(`Finish signing in to ${title} in your browser…`);
+    try {
+      const name = await call('yt_connect');
+      toast(name === title ? `${title} is signed in again` : `You signed in to ${name}, not ${title}. Click ${title} again and pick it on Google's screen`, name !== title);
+    } catch {}
+    return location.reload();
+  }
   if (b.classList.contains('sel')) return;
   await call('switch_channel', { id: b.dataset.ch });
   location.reload();
