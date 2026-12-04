@@ -1287,7 +1287,7 @@ function vodForText() {
 $$('#vodKind button').forEach((b) => (b.onclick = () => ((vodKind = b.dataset.kind), vodForm())));
 $$('input[name="vodRight"]').forEach((r) => (r.onchange = vodForm));
 ['#vodLayout', '#vodLong'].forEach((s) => $(s).addEventListener('change', vodForm));
-const vodOpts = () => ({ count: +$('#vodCount').value, length: $('#vodLength').value, layout: $('#vodLayout').value, facecam: $('#vodLayout').value === 'split' ? $('#vodCorner').value : null, profile: null });
+const vodOpts = () => ({ count: +$('#vodCount').value, length: $('#vodLength').value, layout: $('#vodLayout').value, facecam: $('#vodLayout').value === 'split' ? $('#vodCorner').value : null, profile: null, ...($('#vodStyle').value ? { style: $('#vodStyle').value } : {}) });
 // A file dropped on the window while the long-video form is open: its path (the computer doing the work must have it).
 tauriListen('tauri://drag-drop', (e) => {
   const p = arr(e.payload && e.payload.paths)[0];

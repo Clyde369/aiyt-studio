@@ -1,6 +1,6 @@
 //! Voice, AI images, captions, video and thumbnail. Heavy lifting is done by ffmpeg.
 
-use crate::llm::{command, gemini, run};
+use crate::llm::{command, gemini, run, run_full};
 use crate::settings::Settings;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -393,7 +393,7 @@ fn subscribe_events(window: (f64, f64), banner: &str) -> Vec<String> {
 }
 
 /// "#RRGGBB" -> ASS "&H00BBGGRR" (falls back to `default` for anything else).
-fn ass_color(hex: &str, default: &str) -> String {
+pub(crate) fn ass_color(hex: &str, default: &str) -> String {
     let h = hex.trim().trim_start_matches('#');
     if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
         return default.into();
@@ -477,20 +477,6 @@ pub fn clip_ass(s: &Settings, hook: &str, intro: &str, intro_dur: f64, speech: &
     }
     segs.extend(speech.iter().filter(|s| s.0 >= intro_dur - 0.2 && s.0 < dur && !crate::tools::is_cue(&s.2)).map(|(a, b, t)| (*a, b.min(dur), t.clone())));
     house_ass(s, hook, &segs, dur, None)
-}
-
-/// Captions for a clip with narration lines (start, end, text in clip seconds): each line while it is spoken, the
-/// original speech in between, `margin_v` from the bottom.
-pub fn clip_ass_lines(s: &Settings, hook: &str, lines: &[(f64, f64, String)], speech: &[(f64, f64, String)], dur: f64, margin_v: u32) -> String {
-    let mut segs: Vec<(f64, f64, String)> = lines.to_vec();
-    segs.extend(
-        speech
-            .iter()
-            .filter(|x| x.0 < dur && !crate::tools::is_cue(&x.2) && !lines.iter().any(|l| x.0 < l.1 && l.0 < x.1))
-            .map(|(a, b, t)| (*a, b.min(dur), t.clone())),
-    );
-    segs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    house_ass_at(s, hook, &segs, dur, None, margin_v)
 }
 
 /// `cut.mp4` from clip_1.mp4 … clip_n.mp4: one after the other with their own sound, at an even loudness. `fill` = cut to
@@ -583,6 +569,64 @@ pub fn render_narrated(s: &Settings, dir: &Path, dur: f64, frame: &str, voices: 
     encode(s, dir, args, &["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "short.mp4"])
 }
 
+/// Width and height of `file`'s picture.
+pub fn video_size(dir: &Path, file: &str) -> Option<(u32, u32)> {
+    let out = run(command("ffprobe").current_dir(dir).args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", file]), "ffprobe").ok()?;
+    let t = String::from_utf8_lossy(&out);
+    let (w, h) = t.trim().split_once(',')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// True when `file` has a sound track.
+pub fn has_audio(dir: &Path, file: &str) -> bool {
+    run(command("ffprobe").current_dir(dir).args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file]), "ffprobe")
+        .is_ok_and(|o| !String::from_utf8_lossy(&o).trim().is_empty())
+}
+
+/// `mix.wav`: the clip's own sound with each narration line (start, file) over it, the sound dipping smoothly under the
+/// voice (sidechain ducking), the whole mix brought to -14 LUFS in two passes (measured, then a linear gain).
+/// Returns the measured loudness of the finished mix.
+pub fn mix_clip_audio(dir: &Path, dur: f64, voices: &[(f64, String)]) -> Result<f64> {
+    let game = has_audio(dir, "cut.mp4");
+    // The game sound near -20 LUFS first, so narration (-16) sits clearly above it whatever the source level was.
+    let gain = if game { crate::clip_style::measure(dir, "cut.mp4", "").map_or(0.0, |m| (-20.0 - m[0]).clamp(-12.0, 12.0)) } else { 0.0 };
+    let mut args: Vec<String> = vec!["-i".into(), "cut.mp4".into()];
+    for (_, f) in voices {
+        args.extend(["-i".into(), f.clone()]);
+    }
+    let starts: Vec<f64> = voices.iter().map(|v| v.0).collect();
+    let graph = crate::clip_style::duck_filter(&starts, game, gain);
+    args.extend(["-filter_complex".into(), graph, "-map".into(), "[a]".into(), "-t".into(), format!("{dur:.3}"), "-c:a".into(), "pcm_s16le".into(), "mix_raw.wav".into()]);
+    ffmpeg(dir, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let m = crate::clip_style::measure(dir, "mix_raw.wav", "");
+    let af = match m {
+        Some(m) if m[0] > -70.0 => crate::clip_style::loudnorm_exact(&m),
+        _ => "anull".into(), // silence cannot be brought to a loudness
+    };
+    // The normalizing pass reports what it made (output_i), so no third pass is needed to know the result.
+    let af = if af == "anull" { af } else { format!("{af}:print_format=json") };
+    let r = run_full(command("ffmpeg").current_dir(dir).args(["-y", "-hide_banner", "-nostats", "-i", "mix_raw.wav", "-af", &format!("{af},aresample=48000"), "-c:a", "pcm_s16le", "mix.wav"]), "ffmpeg");
+    let _ = fs::remove_file(dir.join("mix_raw.wav"));
+    let (_, err) = r?;
+    Ok(crate::clip_style::output_lufs(&String::from_utf8_lossy(&err)).unwrap_or(f64::NAN))
+}
+
+/// `short.mp4` from `cut.mp4` and `mix.wav`: the picture laid out by `frame`, the punch-in at `punch` (clip seconds,
+/// zoom), `captions.ass` on top.
+pub fn render_styled(s: &Settings, dir: &Path, dur: f64, frame: &str, punch: Option<(f64, f64)>) -> Result<()> {
+    let mut filter = format!("{frame};[f]setsar=1,fps={FPS}[fr]");
+    let pic = match punch.and_then(|(at, z)| crate::clip_style::punch_in("[fr]", at, z, dur)) {
+        Some(p) => {
+            filter += &format!(";{p}");
+            "[z]"
+        }
+        None => "[fr]",
+    };
+    filter += &format!(";{pic}ass=captions.ass[v]");
+    let args: Vec<String> = ["-i", "cut.mp4", "-i", "mix.wav", "-filter_complex", &filter, "-map", "[v]", "-map", "1:a", "-t", &format!("{dur:.2}")].map(String::from).to_vec();
+    encode(s, dir, args, &["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "short.mp4"])
+}
+
 /// Channel art: the logo (channel name + tagline on the banner, initials on the avatar) set in crisp type over
 /// the AI artwork when there is one (banner_raw.png / avatar_raw.png), else over a brand-colour gradient.
 /// Text is never left to the image model: it misspells names.
@@ -648,11 +692,11 @@ fn ass_doc(style: &str, events: &[String]) -> String {
 }
 
 /// Strip characters that are ASS override syntax.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars().filter(|c| !matches!(c, '{' | '}' | '\\')).collect()
 }
 
-fn ts(t: f64) -> String {
+pub(crate) fn ts(t: f64) -> String {
     let cs = (t * 100.0).round() as u64;
     format!("{}:{:02}:{:02}.{:02}", cs / 360000, cs / 6000 % 60, cs / 100 % 60, cs % 100)
 }
@@ -740,8 +784,6 @@ mod tests {
         assert!(mix.starts_with(";[0:a]volume='if(between(t,0.00,2.50)+between(t,10.00,13.00),0.22,1)':eval=frame"), "{mix}");
         assert!(mix.contains("[1:a]adelay=0:all=1") && mix.contains("[2:a]adelay=10000:all=1"), "{mix}");
         assert!(mix.ends_with("[o][n0][n1]amix=inputs=3:duration=first:normalize=0[a]"), "{mix}");
-        let ass = clip_ass_lines(&Settings::default(), "Hook", &[(2.0, 4.0, "Narrated line".into())], &[(1.0, 3.0, "overlaps".into()), (5.0, 6.0, "after".into())], 8.0, 420);
-        assert!(ass.contains(",60,60,420,1") && ass.contains("NARRATED") && ass.contains("AFTER") && !ass.contains("OVERLAPS"), "{ass}");
     }
 }
 

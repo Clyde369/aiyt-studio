@@ -11,7 +11,7 @@
 use crate::llm::{command, run};
 use crate::pipeline::{self, stage, JobState};
 use crate::settings::{out_dir, Settings};
-use crate::{ledger, llm, media, tools};
+use crate::{clip_style, ledger, llm, media, tools};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,6 +61,8 @@ pub struct VodOpts {
     pub layout: String,
     pub facecam: Option<String>,
     pub profile: Option<Value>,
+    /// Caption/animation preset for these clips: gaming | bold | clean ("" = the channel's default).
+    pub style: String,
 }
 
 /// One moment worth a short. start/end: the planned cut, in seconds of the source. commentary_plan: [{at, line}]
@@ -1371,6 +1373,7 @@ pub fn make(s: &Settings, report: &VodReport, picks: &[usize], o: &VodOpts, log:
         (st.group, st.part, st.parts) = (ids.first().cloned().unwrap_or_else(|| id.clone()), k as u32 + 1, parts);
         (st.vod, st.layout, st.corner, st.rights, st.permission) = (saved.id.clone(), layout.clone(), corner.clone(), src.rights.clone(), src.authorized_by.clone().unwrap_or_default());
         st.channel_id = src.channel_id.clone();
+        st.clip_style = crate::clip_style::preset_name(&o.style).to_string(); // clip look (Agent R)
         pipeline::save_state(&id, &st)?;
         ledger::reserve(&key, c.start, c.end, &id, &label)?;
         ids.push(id);
@@ -1409,6 +1412,9 @@ fn moments(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<
     for (k, m) in out.iter_mut().enumerate() {
         m["description"] = format!("{}{credit}", m["description"].as_str().unwrap_or("")).into();
         m["hud_boxes"] = json!(b.picks[k].1.boxes);
+        if let Some(t) = payoff_at(&b.picks[k].1.hud, m["start"].as_f64().unwrap_or(0.0), m["end"].as_f64().unwrap_or(0.0)) {
+            m["payoff"] = t.into(); // the punch-in lands here
+        }
         let part = pipeline::list_jobs_all().into_iter().find(|j| (j["group"] == batch_id.as_str() || j["id"] == batch_id.as_str()) && j["part"].as_u64().unwrap_or(1) == k as u64 + 1);
         if let Some(job) = part.as_ref().and_then(|j| j["id"].as_str()) {
             ledger::reserve(&key, m["start"].as_f64().unwrap_or(0.0), m["end"].as_f64().unwrap_or(0.0), job, m["title"].as_str().unwrap_or(""))?;
@@ -1416,6 +1422,11 @@ fn moments(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<
     }
     write_json(&path, &out)?;
     Ok(out)
+}
+
+/// The payoff of a cut (seconds of the source): the first HUD success / fail / kill read inside it.
+fn payoff_at(hud: &[Hud], start: f64, end: f64) -> Option<f64> {
+    hud.iter().find(|h| h.t >= start && h.t <= end && h.kind != "objective").map(|h| h.t)
 }
 
 /// cut.mp4 for one clip: straight from the file, or only its part of the link (up to 1080p, a little padding).
@@ -1492,44 +1503,92 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         tidy(&st.vod);
     }
     let dur = media::duration(&dir.join("cut.mp4"))?;
-    if !dir.join("cut.srt").exists() {
-        stage(id, 4, 7, "Writing subtitles (Whisper, this clip only)…", log);
-        if let Err(e) = tools::transcribe(&dir, "cut.mp4", "cut.srt", &s.caption_language, log) {
-            log(&format!("  subtitles skipped: {e:#}"));
+    // Every word with its time (Whisper, one word per piece); cut.srt (segments) is kept for the other steps.
+    let words_path = dir.join("cut.words.srt");
+    if !words_path.exists() {
+        stage(id, 4, 7, "Writing subtitles (Whisper, word by word, this clip only)…", log);
+        if let Err(e) = clip_style::hear_words(&dir, "cut.mp4", "cut.words.srt", &s.caption_language) {
+            log(&format!("  word timing unavailable ({e:#}): subtitles by segment"));
+            if let Err(e) = tools::transcribe(&dir, "cut.mp4", "cut.srt", &s.caption_language, log) {
+                log(&format!("  subtitles skipped: {e:#}"));
+            }
+            let segs = tools::parse_srt(&fs::read_to_string(dir.join("cut.srt")).unwrap_or_default());
+            if !segs.is_empty() {
+                let _ = fs::write(&words_path, clip_style::to_srt(&segs)); // else tried again next time
+            }
         }
     }
-    let speech = tools::parse_srt(&fs::read_to_string(dir.join("cut.srt")).unwrap_or_default());
-    let start = script["start"].as_f64().unwrap_or(0.0);
-    let (mut voices, mut said): (Vec<(f64, f64, String)>, Vec<(f64, f64, String)>) = (vec![], vec![]);
-    let lines = script["commentary"].as_array().cloned().unwrap_or_default();
-    if !lines.is_empty() {
-        stage(id, 5, 7, &format!("Recording {} narration line(s)…", lines.len()), log);
+    let pieces = tools::parse_srt(&fs::read_to_string(&words_path).unwrap_or_default());
+    let mut speech = clip_style::speech_words(&pieces);
+    if speech.iter().any(|w| w.text.split_whitespace().count() > 1) {
+        speech = clip_style::split_words(&pieces); // segment fallback: spread each segment's words over it
     }
-    for (k, l) in lines.iter().enumerate() {
+    if !dir.join("cut.srt").exists() {
+        let _ = fs::write(dir.join("cut.srt"), clip_style::to_srt(&clip_style::segments(&speech)));
+    }
+    let energy = clip_style::energy(&dir, "cut.mp4");
+    let start = script["start"].as_f64().unwrap_or(0.0);
+    let lines = script["commentary"].as_array().cloned().unwrap_or_default();
+    // An intro line from the writer is spoken over the very start; the commentary lines where they were planned.
+    let mut todo: Vec<(f64, String, bool)> = vec![];
+    if let Some(intro) = script["intro"].as_str().filter(|t| !t.trim().is_empty()) {
+        todo.push((0.0, intro.trim().to_string(), true));
+    }
+    for l in &lines {
         let (Some(at), Some(text)) = (l["at"].as_f64(), l["line"].as_str()) else { continue };
         let rel = at - start;
-        if rel < 0.0 || rel > dur - 1.0 {
+        if rel < 0.0 || rel > dur - 1.0 || text.trim().is_empty() {
             continue;
         }
+        todo.push((rel, text.trim().to_string(), false));
+    }
+    if !todo.is_empty() {
+        stage(id, 5, 7, &format!("Recording {} narration line(s)…", todo.len()), log);
+    }
+    // Clip commentary is read a touch quicker than story narration (unless the channel set its own pace).
+    let voice_s = Settings { kokoro_pace: clip_style::kokoro_pace(s.kokoro_pace), ..s.clone() };
+    let mut made: Vec<(f64, f64, String, String, bool)> = vec![]; // (wanted start, length, file, text, intro)
+    for (k, (rel, text, intro)) in todo.iter().enumerate() {
         let sub = dir.join(format!("nar-{k}"));
-        let wav = sub.join("voice.wav");
+        let (wav, paced) = (sub.join("voice.wav"), sub.join("line.wav"));
         if !wav.exists() {
             fs::create_dir_all(&sub)?;
             fs::write(sub.join("narration.txt"), text)?;
-            if let Err(e) = media::voice(s, &sub, log) {
+            if let Err(e) = media::voice(&voice_s, &sub, log) {
                 llm::check_cancel()?;
                 log(&format!("  narration line skipped: {e:#}"));
                 continue;
             }
         }
-        let d = media::duration(&wav).unwrap_or(0.0).min(dur - rel);
+        if !paced.exists() {
+            // Natural pace (a dragging or rushed line is brought into range) and no dead air at the end.
+            let tempo = clip_style::fit_tempo(text.split_whitespace().count(), media::duration(&wav).unwrap_or(0.0));
+            let af = format!("atempo={tempo:.3},areverse,silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.08,areverse");
+            if media::ffmpeg(&sub, &["-i", "voice.wav", "-af", &af, "line.wav"]).is_err() {
+                fs::copy(&wav, &paced)?;
+            }
+        }
+        let d = media::duration(&paced).unwrap_or(0.0).min(dur - rel);
         if d > 0.0 {
-            voices.push((rel, d, format!("nar-{k}/voice.wav")));
-            said.push((rel, rel + d, text.to_string()));
+            made.push((*rel, d, format!("nar-{k}/line.wav"), text.clone(), *intro));
         }
     }
+    // Into the quieter gaps of the source speech (up to ±1.5 s); an intro stays at the start.
+    let free: Vec<(f64, f64)> = made.iter().filter(|m| !m.4).map(|m| (m.0, m.1)).collect();
+    let mut placed = clip_style::place_lines(&free, &speech, &energy, dur).into_iter();
+    let mut voices: Vec<(f64, String)> = vec![];
+    let mut said: Vec<Vec<clip_style::Word>> = vec![];
+    for (rel, d, file, text, intro) in &made {
+        let at = if *intro { 0.0 } else { placed.next().unwrap_or(*rel) };
+        if (at - rel).abs() > 0.05 {
+            log(&format!("  narration moved {:+.1}s into a quieter gap: \"{}\"", at - rel, first_words(text, 5)));
+        }
+        voices.push((at, file.clone()));
+        said.push(clip_style::narration_words(text, at, *d));
+    }
     let planned = lines.iter().filter(|l| l["line"].as_str().is_some_and(|t| !t.trim().is_empty()) && l["at"].as_f64().is_some_and(|at| at - start >= 0.0 && at - start <= dur - 1.0)).count();
-    if let Some(why) = narration_gap(planned, said.len()) {
+    let recorded = made.iter().filter(|m| !m.4).count();
+    if let Some(why) = narration_gap(planned, recorded) {
         // An unnarrated clip is close to a plain re-upload: it waits for the user instead of posting by itself.
         log(&format!("  held for review: {why}"));
         let mut held = script.clone();
@@ -1545,10 +1604,26 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         write_json(&script_path, &held)?;
     }
     let boxes: Vec<[f64; 4]> = serde_json::from_value(script["hud_boxes"].clone()).unwrap_or_default();
-    let margin = caption_margin(&st.layout, &boxes);
-    fs::write(dir.join("captions.ass"), media::clip_ass_lines(s, script["hook"].as_str().unwrap_or(""), &said, &speech, dur, margin))?;
+    let style = if st.clip_style.is_empty() { s.clip_style.as_str() } else { st.clip_style.as_str() };
+    let mut look = clip_style::Look::new(s, style, script["hook"].as_str().unwrap_or(""), caption_margin(&st.layout, &boxes), dur);
+    look.payoff = clip_style::payoff(&script, start, dur, &energy);
+    look.cta = script["cta_line"].as_str().unwrap_or("").to_string();
+    look.progress = s.clip_progress;
+    if st.layout == "blur" {
+        // Full frame: the captions go in the blurred band under the picture, where no HUD or hotbar can be (whatever the
+        // picture's shape: 4:3 sources stand taller than 16:9 ones).
+        if let Some((w, h)) = media::video_size(&dir, "cut.mp4").filter(|(w, h)| *w > 0 && *h > 0 && h * 5 <= w * 4) {
+            look.margin_v = 420;
+            look.below_picture(960.0 + 540.0 * h as f64 / w as f64);
+        }
+    }
+    log(&format!("  look: {}{}", look.preset.name, look.payoff.map_or(String::new(), |t| format!(", punch-in at {t:.1}s"))));
+    fs::write(dir.join("captions.ass"), clip_style::clip_ass(&look, &speech, &said))?;
+    stage(id, 6, 7, "Mixing the sound…", log);
+    let lufs = media::mix_clip_audio(&dir, dur, &voices)?;
+    log(&format!("  sound: {lufs:.1} LUFS"));
     stage(id, 6, 7, "Rendering the short…", log);
-    media::render_narrated(s, &dir, dur, &media::frame(&st.layout, &st.corner), &voices)?;
+    media::render_styled(s, &dir, dur, &media::frame(&st.layout, &st.corner), look.payoff.map(|t| (t, look.preset.zoom)))?;
     stage(id, 7, 7, "Making thumbnail…", log);
     media::thumbnail(&dir, script["thumbnail_text"].as_str().unwrap_or(""))?;
     log("Clip ready ✔");
@@ -1862,10 +1937,15 @@ fn vod_cut_render() {
         let dur = media::duration(&dir.join("cut.mp4")).unwrap();
         assert!((dur - 30.0).abs() < 0.5, "{dur}");
         media::ffmpeg(&dir, &["-f", "lavfi", "-i", "sine=frequency=880:duration=2", "nar-0/voice.wav"]).unwrap();
-        let voices = vec![(5.0, 2.0, "nar-0/voice.wav".to_string())];
+        let voices = vec![(5.0, "nar-0/voice.wav".to_string())];
         let margin = caption_margin(layout, &[[0.3, 0.85, 0.4, 0.1]]);
-        fs::write(dir.join("captions.ass"), media::clip_ass_lines(&s, "Hook here", &[(5.0, 7.0, "Watch the left lane".into())], &[(1.0, 3.0, "hello there".into())], dur, margin)).unwrap();
-        media::render_narrated(&s, &dir, dur, &media::frame(layout, "tr"), &voices).unwrap();
+        let mut look = clip_style::Look::new(&s, "gaming", "Hook here", margin, dur);
+        (look.payoff, look.cta) = (Some(20.0), "Follow for part 2".into());
+        let speech = clip_style::split_words(&[(1.0, 3.0, "hello there".into())]);
+        fs::write(dir.join("captions.ass"), clip_style::clip_ass(&look, &speech, &[clip_style::narration_words("Watch the left lane", 5.0, 2.0)])).unwrap();
+        let lufs = media::mix_clip_audio(&dir, dur, &voices).unwrap();
+        assert!((lufs - clip_style::TARGET_LUFS).abs() < 1.0, "{layout}: {lufs}");
+        media::render_styled(&s, &dir, dur, &media::frame(layout, "tr"), Some((20.0, 1.08))).unwrap();
         let probe = |what: &str| String::from_utf8_lossy(&run(command("ffprobe").args(["-v", "error", "-select_streams", what, "-show_entries", "stream=width,height,codec_type", "-of", "csv=p=0"]).arg(dir.join("short.mp4")), "ffprobe").unwrap()).trim().to_string();
         assert_eq!(probe("v:0"), "video,1080,1920", "{layout}");
         assert_eq!(probe("a:0"), "audio", "{layout}");
@@ -1952,4 +2032,50 @@ fn clips_without_their_narration_wait_for_the_user() {
     assert!(narration_gap(3, 2).is_some());
     assert!(narration_gap(2, 2).is_none());
     assert!(crate::director::has_blocker(&json!({"issues": [{"severity": "blocker", "kind": "narration", "reason": "x"}]})));
+}
+
+/// Before/after look of VOD clips on real footage (no download, no writer): every job folder in AIYT_STYLE_SRC (cut.mp4,
+/// script.json, job.json, nar-N/narration.txt) is built again from its cut, timed, and saved as AIYT_STYLE_OUT/<tag>-<name>.mp4.
+/// `AIYT_STYLE_SRC=… AIYT_STYLE_OUT=… AIYT_STYLE_TAG=after cargo test clip_style_demo -- --ignored --nocapture`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn clip_style_demo() {
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let tmp = PathBuf::from(env("AIYT_STYLE_TMP", "/tmp/clipstyle/run"));
+    let (src, out, tag) = (PathBuf::from(env("AIYT_STYLE_SRC", "/tmp/clipstyle/src")), PathBuf::from(env("AIYT_STYLE_OUT", "/tmp/clipstyle/style")), env("AIYT_STYLE_TAG", "after"));
+    let _ = crate::settings::OUT_DIR.set(tmp.join("out"));
+    let _ = crate::settings::CONFIG_DIR.set(tmp.join("cfg"));
+    fs::create_dir_all(&out).unwrap();
+    let s = Settings::load();
+    for e in fs::read_dir(&src).unwrap().filter_map(|e| e.ok()).filter(|e| e.path().join("cut.mp4").exists()) {
+        let name = e.file_name().to_string_lossy().to_string();
+        let id = format!("style-{name}");
+        let dir = pipeline::job_dir(&id).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for f in ["cut.mp4", "script.json", "job.json"] {
+            fs::copy(e.path().join(f), dir.join(f)).unwrap();
+        }
+        for k in 0..8 {
+            let n = e.path().join(format!("nar-{k}/narration.txt"));
+            if n.exists() {
+                fs::create_dir_all(dir.join(format!("nar-{k}"))).unwrap();
+                fs::copy(&n, dir.join(format!("nar-{k}/narration.txt"))).unwrap();
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let marks = std::sync::Mutex::new(vec![]);
+        let log = |m: &str| {
+            println!("[{:6.2}s] {m}", t0.elapsed().as_secs_f64());
+            marks.lock().unwrap().push((t0.elapsed().as_secs_f64(), m.to_string()));
+        };
+        build(&s, &id, &log).unwrap();
+        let marks = marks.into_inner().unwrap();
+        let at = |p: &str| marks.iter().find(|m| m.1.contains(p)).map(|m| m.0).unwrap_or(0.0);
+        let render = at("Making thumbnail") - at("Rendering the short");
+        println!("STYLE {tag}-{name}: build {:.1}s, render {render:.1}s, clip {:.1}s", t0.elapsed().as_secs_f64(), media::duration(&dir.join("short.mp4")).unwrap());
+        fs::copy(dir.join("short.mp4"), out.join(format!("{tag}-{name}.mp4"))).unwrap();
+        fs::copy(dir.join("captions.ass"), out.join(format!("{tag}-{name}.ass"))).unwrap();
+    }
 }

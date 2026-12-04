@@ -43,6 +43,10 @@ pub struct Settings {
     pub style_accent: String,
     /// Language for Whisper subtitles (auto-detect guessed wrong on music-heavy clips).
     pub caption_language: String,
+    /// Caption and animation preset for clips from long videos: gaming | bold | clean (per channel; see clip_style).
+    pub clip_style: String,
+    /// A thin progress bar at the bottom of clips from long videos (per channel).
+    pub clip_progress: bool,
     /// Percent of AI shorts that get a spoken subscribe call (+ animated button) at ~75%; the rest end on a comment question.
     pub cta_rate: u32,
     /// Let the app raise/lower `cta_rate` from your stats (retention and subscribers gained, CTA vs no CTA).
@@ -168,6 +172,8 @@ impl Default for Settings {
             style_hook_color: "#FF2D55".into(),
             style_accent: "#FFD400".into(),
             caption_language: "en".into(),
+            clip_style: "gaming".into(),
+            clip_progress: true,
             cta_rate: 33,
             cta_auto: true,
             auto_publish: true,
@@ -235,6 +241,8 @@ pub struct ChannelProfile {
     pub style_hook: bool,
     pub style_hook_color: String,
     pub style_accent: String,
+    pub clip_style: String,
+    pub clip_progress: bool,
     pub cta_rate: u32,
     pub cta_auto: bool,
     pub story: StoryPrefs,
@@ -260,6 +268,7 @@ impl From<&Settings> for ChannelProfile {
         Self {
             channel_about: s.channel_about.clone(), niche_query: s.niche_query.clone(), auto: s.auto.clone(), style_hook: s.style_hook,
             style_hook_color: s.style_hook_color.clone(), style_accent: s.style_accent.clone(), cta_rate: s.cta_rate, cta_auto: s.cta_auto,
+            clip_style: s.clip_style.clone(), clip_progress: s.clip_progress,
             story: s.story.clone(),
             auto_publish: s.auto_publish,
             voice: s.voice.clone(), kokoro_voice: s.kokoro_voice.clone(), piper_voice: s.piper_voice.clone(),
@@ -344,6 +353,7 @@ impl Settings {
         (self.channel_about, self.niche_query, self.auto) = (p.channel_about, p.niche_query, p.auto);
         (self.style_hook, self.style_hook_color, self.style_accent) = (p.style_hook, p.style_hook_color, p.style_accent);
         (self.cta_rate, self.cta_auto) = (p.cta_rate, p.cta_auto);
+        (self.clip_style, self.clip_progress) = (p.clip_style, p.clip_progress);
         self.story = p.story;
         self.auto_publish = p.auto_publish;
         (self.voice, self.kokoro_voice, self.piper_voice) = (p.voice, p.kokoro_voice, p.piper_voice);
