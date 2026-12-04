@@ -22,7 +22,7 @@ function endSession() {
 }
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
 // Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
-const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
+const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
 // The PC's automation settings stay its own: while it is off nobody changes them here (this Mac runs its copied plan).
 const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
 const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
@@ -1188,6 +1188,18 @@ $('#btnMakeClips').onclick = () => {
 };
 
 /* ---------- rebrand ---------- */
+// Standalone access uses the same locked review as the conversion wizard.
+const bcOpen = document.createElement('button');
+bcOpen.textContent = 'Create and review two brand concepts';
+$('#btnRebrand').insertAdjacentElement('afterend', bcOpen);
+bcOpen.onclick = () => {
+  const channelId = settings.active_channel;
+  if (!channelId) return toast('Select a connected channel first', true);
+  const el = $('#rbResult');
+  BrandConvert.mountConcepts(el, {channelId, direction: {genre: $('#rbNiche').value.trim() || 'Original analysis', format: 'Faceless breakdown', notes: ''},
+    onPick: conceptId => BrandConvert.mountReview(el, {channelId, conceptId})});
+};
+
 let brand = null;
 const hexOr = (c, d) => (/^#[0-9a-fA-F]{6}$/.test(c || '') ? c : d);
 const fresh = (url) => `${url}${url.includes('?') ? '&' : '?'}v=${Date.now()}`; // a new address, so a re-rendered file is not shown from the cache

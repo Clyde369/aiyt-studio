@@ -828,12 +828,18 @@ pub fn apply_branding(s: &Settings, description: &str, keywords: &str, banner: O
     if let Some(path) = banner {
         let jpg = fs::read(path)?;
         let r: Value = ureq::post("https://www.googleapis.com/upload/youtube/v3/channelBanners/insert")
+            .query("channelId", &id).timeout(API_TIMEOUT)
             .set("Authorization", &format!("Bearer {}", access_token(s)?))
             .set("Content-Type", "image/jpeg")
             .send_bytes(&jpg)
             .map_err(http_err)?
             .into_json()?;
-        b["image"] = json!({"bannerExternalUrl": r["url"].as_str().context("banner upload returned no url")?});
+        // channelBanners.insert now sets the banner directly; channels.update ignores image.
+        let expected = r["url"].as_str().context("banner upload returned no url")?;
+        let actual = brand_snapshot(s)?;
+        if actual["channelId"] != id || actual["banner"] != expected {
+            bail!("banner upload succeeded but read-back did not verify it; review Studio");
+        }
     }
     send(s, "PUT", &format!("{API}/channels?part=brandingSettings"), &json!({"id": id, "brandingSettings": b}))?;
     Ok(())
@@ -1537,4 +1543,48 @@ mod quota_tests {
         note_quota_error(&anyhow::anyhow!("HTTP 403: quotaExceeded"));
         assert!(debit("reads", 1).is_err(), "YouTube's own refusal stops calls until the reset");
     }
+}
+
+/// Explicitly pinned conversion transport. The caller checks the returned OAuth channel before every write.
+pub(crate) fn brand_snapshot(s: &Settings) -> Result<Value> {
+    let v = get(s, "channels", &[("part", "snippet,brandingSettings"), ("mine", "true")])?;
+    let c = v["items"].as_array().and_then(|a| a.first()).context("OAuth token has no YouTube channel")?;
+    Ok(json!({"channelId":c["id"],"title":c["snippet"]["title"],"handle":c["snippet"]["customUrl"],
+        "description":c["brandingSettings"]["channel"]["description"].as_str().unwrap_or(""),
+        "keywords":c["brandingSettings"]["channel"]["keywords"].as_str().unwrap_or(""),
+        "banner":c["brandingSettings"]["image"]["bannerExternalUrl"].as_str().unwrap_or(""),
+        "avatar":c["snippet"]["thumbnails"]["high"]["url"].as_str().or_else(||c["snippet"]["thumbnails"]["default"]["url"].as_str()).unwrap_or("")}))
+}
+
+pub(crate) fn brand_update_field(s: &Settings, field: &str, value: &Value, banner: &Path) -> Result<Value> {
+    let id = crate::settings::active_channel();
+    let current = get(s, "channels", &[("part", "brandingSettings"), ("mine", "true")])?;
+    let c = &current["items"][0];
+    if c["id"] != id { bail!("OAuth channel changed; branding write refused"); }
+    let mut b = c["brandingSettings"].clone();
+    if !b.is_object() { b = json!({"channel":{}}); }
+    let expected = match field {
+        "description" | "keywords" => {
+            let text = value.as_str().context("branding text missing")?;
+            let limit = if field == "description" {1000} else {500};
+            if text.chars().count() > limit { bail!("{field} exceeds YouTube's limit"); }
+            b["channel"][field] = text.into(); value.clone()
+        }
+        "banner" => {
+            // Current documented API (2026-12-03): insert both uploads and sets the banner.
+            // channels.update ignores brandingSettings.image, so it cannot restore a URL.
+            if !banner.is_file() { bail!("saved banner image unavailable; restore manually in Studio"); }
+            let bytes = fs::read(banner)?;
+            let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {"image/png"} else {"image/jpeg"};
+            debit("writes", 50)?;
+            let r: Value = ureq::post("https://www.googleapis.com/upload/youtube/v3/channelBanners/insert")
+                .query("channelId", &id).timeout(API_TIMEOUT)
+                .set("Authorization", &format!("Bearer {}", access_token(s)?))
+                .set("Content-Type", mime).send_bytes(&bytes).map_err(http_err)?.into_json()?;
+            return Ok(json!(r["url"].as_str().context("banner upload returned no URL")?));
+        }
+        _ => bail!("unsupported API branding field"),
+    };
+    send(s,"PUT",&format!("{API}/channels?part=brandingSettings"),&json!({"id":id,"brandingSettings":b}))?;
+    Ok(expected)
 }
