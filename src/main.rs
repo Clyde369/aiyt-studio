@@ -3233,7 +3233,7 @@ async fn quick_batch(app: AppHandle, count: usize, auto_upload: bool) -> Res<Vec
 
 /// Re-render the art with a different name, tagline or colours.
 #[tauri::command]
-async fn brand_art(app: AppHandle, name: String, tagline: String, initials: String, primary: String, secondary: String, ai: bool, niche: String, vibe: String, pending: bool) -> Res<String> {
+async fn brand_art(app: AppHandle, name: String, tagline: String, initials: String, primary: String, secondary: String, ai: bool, niche: String, vibe: String, pending: bool, image_model: Option<String>) -> Res<String> {
     blocking(move || {
         not_a_screen()?;
         // A new channel's kit keeps its art in _brand_pending until the channel is linked.
@@ -3241,7 +3241,9 @@ async fn brand_art(app: AppHandle, name: String, tagline: String, initials: Stri
         std::fs::create_dir_all(&dir)?;
         if ai {
             let kit = media::BrandKit { name: name.clone(), tagline: tagline.clone(), initials: initials.clone(), primary: primary.clone(), secondary: secondary.clone(), niche, vibe };
-            match media::brand_art_ai(&Settings::load(), &dir, &kit, &logger(app.clone())) {
+            // Channel art is painted by ChatGPT unless another picture model is asked for: it spares the PC's GPU.
+            let s = with_choices(Settings::load(), "", image_model.as_deref().filter(|m| !m.is_empty()).unwrap_or("chatgpt"));
+            match media::brand_art_ai(&s, &dir, &kit, &logger(app.clone())) {
                 Ok(()) => return Ok("ai".into()),
                 Err(e) => {
                     media::brand_images(&dir, &name, &tagline, &initials, &primary, &secondary)?;
