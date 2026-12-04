@@ -100,8 +100,21 @@ pub fn create_job(topic: &str, extra_tags: &[String]) -> Result<String> {
 /// A job that follows a formula (and its proven length).
 pub fn create_job_with(topic: &str, extra_tags: &[String], formula: &str, seconds: u32) -> Result<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let id = format!("{}-{:x}", slug(topic), now.as_millis() % 0xff_ffff);
-    fs::create_dir_all(job_dir(&id)?)?;
+    // Jobs made in the same millisecond with the same start of a title (a batch, or clips of one video) each get their
+    // own folder: the next free number, claimed by creating the folder.
+    let (base, mut n) = (slug(topic), now.as_millis() % 0xff_ffff);
+    let id = loop {
+        let id = format!("{base}-{n:x}");
+        let dir = job_dir(&id)?;
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(&dir) {
+            Ok(()) => break id,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n = (n + 1) % 0xff_ffff,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let st = JobState { topic: topic.trim().into(), extra_tags: extra_tags.to_vec(), status: "queued".into(), created: now.as_secs(), channel_id: crate::settings::active_channel(), formula: formula.into(), seconds, ..Default::default() };
     save_state(&id, &st)?;
     Ok(id)
@@ -880,4 +893,14 @@ pub fn score_niches(s: &Settings, ideas: &Value, evidence: &[Value], story: bool
         }
     }
     Ok(v)
+}
+
+#[cfg(test)]
+#[test]
+fn jobs_made_together_never_share_a_folder() {
+    let tmp = std::env::temp_dir().join(format!("aiyt-ids-{}", std::process::id()));
+    let _ = crate::settings::OUT_DIR.set(tmp.clone());
+    let ids: Vec<String> = (0..20).map(|_| create_job("A very long title that is the same for every clip of one video at 1:00", &[]).unwrap()).collect();
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
 }
