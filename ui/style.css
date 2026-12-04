@@ -98,7 +98,9 @@ nav button.hot::after { content: ""; width: 7px; height: 7px; border-radius: 50%
 
 /* main */
 main { flex: 1; position: relative; display: flex; flex-direction: column; min-width: 0; }
-.page { display: none; flex: 1; overflow-y: auto; overflow-x: hidden; padding: var(--s6) 36px 90px; }
+/* The bottom keeps room for the activity window (its real height, set by app.js), so the last button of a page can
+   always be scrolled clear of it, open or closed. */
+.page { display: none; flex: 1; overflow-y: auto; overflow-x: hidden; padding: var(--s6) 36px calc(var(--qwin-room, 58px) + var(--s6)); }
 .page.active { display: block; animation: fade .18s ease-out; }
 .page > * { max-width: 1240px; }
 @keyframes fade { from { opacity: 0; } }
@@ -158,7 +160,7 @@ button.small { min-height: 26px; padding: 3px 10px; font-size: var(--t-sm); }
 .grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0 var(--s4); }
 
 /* segmented control */
-.seg { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r); padding: 2px; gap: 2px; }
+.seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r); padding: 2px; gap: 2px; }
 .seg button { border: 0; background: transparent; color: var(--text-muted); padding: 5px 14px; min-height: 28px; border-radius: var(--r-sm); }
 .seg button:hover { color: var(--text); background: var(--hover); }
 .seg button.active { background: var(--surface-3); color: var(--text); }
@@ -304,7 +306,10 @@ td { padding: 7px 4px; border-bottom: 1px solid var(--hairline); } td:last-child
 .modal-box { display: flex; gap: var(--s5); background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--r-lg); padding: var(--s5); width: min(980px, 94vw); max-height: 92vh; }
 .modal-box video { height: min(78vh, 720px); max-width: 45%; aspect-ratio: 9/16; background: #000; border-radius: var(--r); flex-shrink: 0; }
 .modal-form { flex: 1; overflow-y: auto; min-width: 0; }
-#toasts { position: fixed; top: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 20; }
+/* Toasts float over the channel row and page tops: clicks go through them to what is underneath (only a link in one,
+   like the update notice, takes the click), so a toast never blocks the button it is reporting on. */
+#toasts { position: fixed; top: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 20; pointer-events: none; }
+.toast a, .toast [data-link], .toast button { pointer-events: auto; }
 .toast { background: var(--surface-3); border-left: 3px solid var(--ok); padding: 10px 14px; border-radius: var(--r); max-width: 380px; box-shadow: 0 6px 20px #0006; animation: fade .2s; font-size: var(--t-base); word-break: break-word; }
 .toast.err { border-left-color: var(--err); }
 ::-webkit-scrollbar { width: 10px; height: 10px; } ::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 10px; border: 2px solid var(--bg); }
@@ -406,7 +411,8 @@ mark.u-tip { text-decoration: underline dotted var(--text-muted) 2px; text-under
 .cele-title { font-size: var(--t-xl); font-weight: 650; }
 .cele-sub { color: var(--text-muted); margin-top: 4px; }
 .celebrate i { position: absolute; top: -12px; width: 8px; height: 12px; border-radius: 2px; animation: fall linear forwards; }
-@keyframes fall { to { top: 105%; transform: translateX(40px) rotate(720deg); } }
+/* transform only (not top): the pieces fall on the compositor, with no page layout each frame */
+@keyframes fall { to { transform: translate(40px, calc(100vh + 24px)) rotate(720deg); } }
 @keyframes pop { from { transform: scale(.94); opacity: 0; } }
 .quick-box { width: min(1000px, 96vw); } .quick-items { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--s3); margin: 12px 0; }
 .quick-items .qi { border: 1px solid var(--border); border-radius: var(--r-lg); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
@@ -416,7 +422,7 @@ mark.u-tip { text-decoration: underline dotted var(--text-muted) 2px; text-under
 /* responsive: fit 1000x660 and up without clipping */
 @media (max-width: 1100px) {
   .sidebar { width: 200px; }
-  .page { padding: var(--s5) var(--s5) 90px; }
+  .page { padding: var(--s5) var(--s5) calc(var(--qwin-room, 58px) + var(--s6)); }
   .chan-strip { padding: 8px var(--s5); }
   .modal-box { flex-direction: column; overflow-y: auto; }
   .modal-box video { height: 40vh; max-width: 100%; align-self: center; }

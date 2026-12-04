@@ -42,7 +42,7 @@ pub const ALLOWED: &[&str] = &[
     "find_clips", "channel_clips", "twitch_clips", "make_clips", "rebrand", "brand_art", "apply_brand", "cancel_task", "usage_summary", "list_models",
     "channel_ideas", "analytics", "preview_voice", "kokoro_voices", "piper_voices", "gpu_status", "setup_gpu_voice", "trends_now", "trend_picks",
     "watch_video", "studio_insights", "auto_status", "auto_run_now", "smart_picks", "dismiss_pick", "check_growth", "monetization", "published_status",
-    "list_channels", "switch_channel", "pending_kit", "niche_finder", "launch_channel", "quick_batch", "flux_status", "setup_flux", "check_update",
+    "list_channels", "sync_channels", "switch_channel", "pending_kit", "niche_finder", "launch_channel", "quick_batch", "flux_status", "setup_flux", "check_update",
     "upload_status", "story_status", "story_prefs", "setup_story_tools", "story_research", "story_new", "story_make", "story_delete", "story_extend",
     "formula_get", "formula_analyse", "formula_make", "formula_auto", "forecast", "live_stats", "queue_state", "queue_remove", "channels_overview",
     "director_status", "director_brief", "director_discover", "director_add", "director_competitor", "director_ask", "director_set",

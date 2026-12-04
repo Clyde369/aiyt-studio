@@ -45,6 +45,12 @@ async function initFaceless() {
   listen('jobs-changed', () => {
     if (FX.id && FX.step >= 4 && !FX.busy) fxLoad(FX.id);
   });
+  // A channel renamed on YouTube: later redraws use the new name (the names on screen are already patched).
+  window.addEventListener('aiyt-channels', (e) => {
+    const names = new Map(arr(e.detail).map((c) => [c.id, c.title]));
+    FX.list.forEach((c) => names.get(c.id) && (c.title = names.get(c.id)));
+    if (!FX.id) renderFx(); // the channel picker shows the new names
+  });
   await fxRefreshList();
   const open = sessionStorage.getItem('aiyt-faceless');
   if (open && FX.list.some((c) => c.id === open)) await fxLoad(open);
@@ -76,7 +82,10 @@ function fxClose() {
 }
 
 const fxTime = (t) => (t >= 3600 ? `${Math.floor(t / 3600)}:${String(Math.floor((t % 3600) / 60)).padStart(2, '0')}:${String(Math.round(t % 60)).padStart(2, '0')}` : mmss(t));
-const fxTitle = () => (FX.p && FX.p.channelTitle) || (FX.list.find((c) => c.id === FX.id) || {}).title || FX.id;
+// The channel's name as YouTube has it now (the linked list follows renames), else the name it had when the project began.
+const fxTitle = () => (FX.list.find((c) => c.id === FX.id) || {}).title || (FX.p && FX.p.channelTitle) || FX.id;
+// Marked with its channel id, so a rename on YouTube updates it in place (app.js) without redrawing the wizard.
+const fxName = () => `<span data-chan-name="${esc(FX.id)}">${esc(fxTitle())}</span>`;
 const fxBadge = (st) => `<span class="badge ${st === 'applied' ? 'good' : st === 'canceled' ? 'bad' : 'draft'}">${esc(fxStatusName[st] || 'Not started')}</span>`;
 const fxDisabled = () => (FX.busy ? 'disabled' : '');
 
@@ -87,7 +96,7 @@ function renderFx() {
   const p = FX.p;
   if (!FX.id || !p) {
     const sel = settings.active_channel;
-    box.innerHTML = `
+    setHTML(box, `
       <div class="fx-intro">
         <div><h3>Convert selected channel to Faceless VOD Creator</h3>
           <p class="note">Turns one of your channels into a faceless Shorts channel cut from footage you're cleared to use. It stays a saved draft until you apply it, and it never touches your other channels or your old uploads.</p></div>
@@ -96,16 +105,17 @@ function renderFx() {
           <div class="row"><select id="fxChan">${FX.list.length ? FX.list.map((c) => `<option value="${esc(c.id)}" ${c.id === sel ? 'selected' : ''}>${esc(c.title || c.id)}${c.status && c.status !== 'canceled' ? ` · ${esc(fxStatusName[c.status])}` : ''}</option>`).join('') : '<option value="">No channel linked</option>'}</select>
           <button class="primary" id="fxStart" ${FX.list.length ? '' : 'disabled'}>Start conversion</button></div>
         </div>
-      </div>`;
+      </div>`);
     $('#fxStart').onclick = fxStart;
     return;
   }
   const done = fxDone(p);
   const other = settings.active_channel && settings.active_channel !== FX.id;
-  box.innerHTML = `
+  // Unchanged (a live event with nothing new for this project): left as it is, so open notes and focus stay.
+  setHTML(box, `
     <div class="fx-lock" role="group" aria-label="Locked channel">
       ${fxIcon.lock}
-      <div class="fx-lock-id"><b>${esc(fxTitle())}</b><span class="muted">${esc(p.handle || 'no handle')}</span>
+      <div class="fx-lock-id"><b>${fxName()}</b><span class="muted">${esc(p.handle || 'no handle')}</span>
         <code title="The verified YouTube channel id this project is locked to">${esc(FX.id)}</code>
         <span class="fx-ver ${p.verifiedAt ? 'on' : ''}">${p.verifiedAt ? 'Verified with YouTube' : 'Not verified yet'}</span></div>
       ${fxBadge(p.status)}
@@ -114,12 +124,12 @@ function renderFx() {
         <button class="ghost small" id="fxClose">Close</button>
       </div>
     </div>
-    ${other ? `<p class="note fx-other">The app is on another channel now. This project stays on ${esc(fxTitle())} (${esc(FX.id)}).</p>` : ''}
+    ${other ? `<p class="note fx-other">The app is on another channel now. This project stays on ${fxName()} (${esc(FX.id)}).</p>` : ''}
     ${p.status === 'canceled' ? '<p class="note">This conversion was canceled: nothing of it was applied. Start again from the channel picker.</p>' : ''}
     <ol class="fx-steps" aria-label="Steps">${FX_STEPS.map((s, i) => `<li><button data-fxstep="${i}" class="${i === FX.step ? 'sel' : ''}" ${i === FX.step ? 'aria-current="step"' : ''}>
       <span class="fx-dot ${done[i] ? 'on' : ''}">${done[i] ? fxIcon.check : i + 1}</span>${esc(s)}</button></li>`).join('')}</ol>
     ${FX.busy ? `<p class="fx-busy" role="status"><span class="pulse"></span>${esc(FX.busy)}… <span class="muted">see the log for progress</span></p>` : ''}
-    <div class="fx-body" id="fxBody">${fxStep(p)}</div>`;
+    <div class="fx-body" id="fxBody">${fxStep(p)}</div>`);
   $('#fxClose').onclick = fxClose;
   if ($('#fxCancel')) $('#fxCancel').onclick = fxCancel;
   $$('[data-fxstep]', box).forEach((b) => (b.onclick = () => {
@@ -301,13 +311,13 @@ function fxStepReview(p) {
     <div id="fxReview" class="fx-mount">${window.BrandConvert ? (p.conceptId ? '' : '<p class="muted small">Pick a brand concept in the previous step to see the before and after.</p>') : '<p class="muted small">Brand step not merged yet.</p>'}</div>
     ${br && br.ok === false ? '<p class="note err">The brand update reported a failure: publishing and automation stay off. Roll it back or fix it in the brand review above.</p>' : ''}
     <h3>Conversion</h3>
-    <dl class="fx-dl"><dt>Channel</dt><dd>${esc(fxTitle())} · ${esc(p.handle || '')} · <code>${esc(FX.id)}</code></dd>
+    <dl class="fx-dl"><dt>Channel</dt><dd>${fxName()} · ${esc(p.handle || '')} · <code>${esc(FX.id)}</code></dd>
       <dt>Direction</dt><dd>${esc(d.genre || '—')} + ${esc(d.format || '—')}</dd>
       <dt>Sources</dt><dd>${arr(p.sources).filter((s) => s.cleared).length} cleared, ${arr(p.sources).filter((s) => !s.cleared).length} identify only</dd>
       <dt>Pilot</dt><dd>${arr(p.pilotPlan).length} Short(s) planned, ${arr(p.previews).length} preview(s) made</dd>
       <dt>Status</dt><dd>${fxBadge(p.status)}</dd></dl>
     ${p.status === 'draft' ? `
-      <label class="row fx-confirm"><input type="checkbox" id="fxOk" /> <span>Apply this conversion to <b>${esc(fxTitle())}</b> (<code>${esc(FX.id)}</code>) only</span></label>
+      <label class="row fx-confirm"><input type="checkbox" id="fxOk" /> <span>Apply this conversion to <b>${fxName()}</b> (<code>${esc(FX.id)}</code>) only</span></label>
       <div class="row end"><button class="ghost" data-fxgo="-1">Back</button><button class="primary" id="fxApply" disabled>Apply conversion</button></div>`
       : fxNav(true)}`;
 }

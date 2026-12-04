@@ -997,6 +997,35 @@ fn rfc3339(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_channel_renamed_on_youtube_gets_its_new_name_and_picture() {
+        use crate::settings::ChannelEntry;
+        let e = |id: &str, title: &str, thumb: &str| ChannelEntry { id: id.into(), title: title.into(), thumb: thumb.into() };
+        let mut list = vec![e("UC1", "Old Name", "https://yt3/old.jpg"), e("UC2", "Lift-Off", "https://yt3/lift.jpg"), e("UC3", "Gone", "https://yt3/gone.jpg")];
+        // One request for every linked channel, however many (YouTube takes up to 50 ids in one call).
+        let ids: Vec<String> = (0..60).map(|i| format!("UC{i}")).collect();
+        let q = super::snippet_query(&ids);
+        assert_eq!(q[0], ("part", "snippet".to_string()));
+        assert_eq!(q[1].1.split(',').count(), 50);
+        // A mocked channels.list answer: UC1 renamed with a new picture, UC2 unchanged, UC3 missing (left as it is),
+        // an id that is not linked (ignored) and a blank title (never applied).
+        let resp = serde_json::json!({"kind": "youtube#channelListResponse", "items": [
+            {"id": "UC1", "snippet": {"title": "New Name", "thumbnails": {"default": {"url": "https://yt3/new.jpg"}}}},
+            {"id": "UC2", "snippet": {"title": "Lift-Off", "thumbnails": {"default": {"url": "https://yt3/lift.jpg"}}}},
+            {"id": "UC9", "snippet": {"title": "Not mine", "thumbnails": {}}},
+        ]});
+        assert!(super::apply_snippets(&mut list, &resp));
+        assert_eq!((list[0].title.as_str(), list[0].thumb.as_str()), ("New Name", "https://yt3/new.jpg"));
+        assert_eq!((list[1].title.as_str(), list[2].title.as_str(), list[2].thumb.as_str()), ("Lift-Off", "Gone", "https://yt3/gone.jpg"));
+        assert_eq!(list.len(), 3);
+        // The same answer again changes nothing, so channels.json is not rewritten.
+        assert!(!super::apply_snippets(&mut list, &resp));
+        let blank = serde_json::json!({"items": [{"id": "UC2", "snippet": {"title": "  ", "thumbnails": {"medium": {"url": "https://yt3/m.jpg"}}}}]});
+        assert!(super::apply_snippets(&mut list, &blank));
+        assert_eq!((list[1].title.as_str(), list[1].thumb.as_str()), ("Lift-Off", "https://yt3/m.jpg"));
+        assert!(!super::apply_snippets(&mut list, &serde_json::json!({"error": {"code": 403}})));
+    }
+
+    #[test]
     fn the_channels_history_is_read_far_enough_or_marked_incomplete() {
         use super::collect_uploads;
         let day = 86400;
@@ -1440,12 +1469,74 @@ fn register_channel(access: &str) -> Result<(String, String)> {
     let id = c["id"].as_str().context("this Google account has no YouTube channel; create one on YouTube first")?.to_string();
     let title = c["snippet"]["title"].as_str().unwrap_or("").to_string();
     let thumb = c["snippet"]["thumbnails"]["default"]["url"].as_str().unwrap_or("").to_string();
-    let mut list = crate::settings::channels();
-    list.retain(|e| e.id != id);
-    list.push(crate::settings::ChannelEntry { id: id.clone(), title: title.clone(), thumb });
-    crate::settings::save_channels(&list)?;
+    crate::settings::edit_channels(|list| {
+        list.retain(|e| e.id != id);
+        list.push(crate::settings::ChannelEntry { id: id.clone(), title: title.clone(), thumb });
+        true
+    })?;
     crate::settings::set_active_channel(&id)?;
     Ok((id, title))
+}
+
+/// The one channels.list request that reads every linked channel's name and picture: up to 50 ids in one call
+/// (1 quota unit), whatever the number of channels.
+fn snippet_query(ids: &[String]) -> Vec<(&'static str, String)> {
+    let ids: Vec<&str> = ids.iter().map(|i| i.trim()).filter(|i| !i.is_empty()).take(50).collect();
+    vec![("part", "snippet".into()), ("id", ids.join(",")), ("maxResults", "50".into())]
+}
+
+/// Copies YouTube's current title and picture from a channels.list answer onto the linked channels. Only channels in
+/// the answer change, and never to an empty name or picture. True = something changed.
+fn apply_snippets(list: &mut [crate::settings::ChannelEntry], resp: &Value) -> bool {
+    let mut changed = false;
+    for it in resp["items"].as_array().into_iter().flatten() {
+        let Some(c) = it["id"].as_str().and_then(|id| list.iter_mut().find(|c| c.id == id)) else { continue };
+        let sn = &it["snippet"];
+        let title = sn["title"].as_str().unwrap_or("").trim();
+        let th = &sn["thumbnails"];
+        let thumb = ["default", "medium", "high"].iter().find_map(|k| th[k]["url"].as_str().filter(|u| !u.is_empty())).unwrap_or("");
+        if !title.is_empty() && c.title != title {
+            c.title = title.to_string();
+            changed = true;
+        }
+        if !thumb.is_empty() && c.thumb != thumb {
+            c.thumb = thumb.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A channel renamed (or given a new picture) on YouTube shows it here too: one channels.list call for every linked
+/// channel, asked with the login of the active channel (or the first other one that works), and channels.json is
+/// rewritten atomically only when something changed. Ok(true) = changed.
+pub fn sync_channels() -> Result<bool> {
+    let list = crate::settings::channels();
+    if list.is_empty() {
+        return Ok(false);
+    }
+    let ids: Vec<String> = list.iter().map(|c| c.id.clone()).collect();
+    let query = snippet_query(&ids);
+    let q: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let active = crate::settings::active_channel();
+    let mut order: Vec<&str> = list.iter().map(|c| c.id.as_str()).filter(|id| *id == active).collect();
+    order.extend(list.iter().map(|c| c.id.as_str()).filter(|id| *id != active));
+    let mut last = None;
+    for id in order {
+        let _pin = crate::settings::pin_channel(id);
+        if !is_connected() {
+            continue;
+        }
+        match get(&Settings::load(), "channels", &q) {
+            Ok(resp) => return crate::settings::edit_channels(|fresh| apply_snippets(fresh, &resp)),
+            Err(e) if e.to_string().contains("quota") => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    match last {
+        Some(e) => Err(e),
+        None => Ok(false), // no channel is signed in: nothing to ask with
+    }
 }
 
 /// One-time move from the single-channel layout: the old login, stats and settings become that channel's profile.

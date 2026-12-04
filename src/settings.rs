@@ -369,6 +369,19 @@ pub fn save_channels(c: &[ChannelEntry]) -> Result<()> {
     write_atomic(&config_dir().join("channels.json"), &serde_json::to_string_pretty(c)?)
 }
 
+/// Read, change and write channels.json as one step, so two edits at once (a sync and a channel being linked) never
+/// drop each other's change. `f` returns whether it changed anything; only then is the file written (atomically).
+pub fn edit_channels(f: impl FnOnce(&mut Vec<ChannelEntry>) -> bool) -> Result<bool> {
+    static EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = channels();
+    if !f(&mut list) {
+        return Ok(false);
+    }
+    save_channels(&list)?;
+    Ok(true)
+}
+
 /// Make `id` the active channel: settings.json points at it and its profile is loaded from now on.
 pub fn set_active_channel(id: &str) -> Result<()> {
     let mut base: Settings = fs::read_to_string(config_dir().join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();

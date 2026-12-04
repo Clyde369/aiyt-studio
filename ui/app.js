@@ -37,7 +37,7 @@ const WAITS_CLOSED = "Can't confirm the PC's app is off, so automation waits";
 const WAITS_UNSEEN = "Can't see the PC, so automation waits: it may still be running there";
 // After a call to the PC failed, only these are tried again here: they only read, so running them twice is harmless.
 // Anything else may already have reached the PC, and doing it here too could post or delete twice.
-const READS = new Set(['get_settings', 'app_info', 'list_jobs', 'list_channels', 'usage_summary', 'list_models', 'kokoro_voices', 'piper_voices', 'gpu_status',
+const READS = new Set(['get_settings', 'app_info', 'list_jobs', 'list_channels', 'sync_channels', 'usage_summary', 'list_models', 'kokoro_voices', 'piper_voices', 'gpu_status',
   'auto_status', 'autopilot_status', 'brain_status', 'smart_picks', 'upload_status', 'story_status', 'formula_get', 'live_stats', 'queue_state', 'channels_overview',
   'director_status', 'factory_status', 'news_list', 'mission_get', 'upload_timers', 'flow_list', 'analytics', 'monetization', 'published_status', 'forecast',
   'voice_overview', 'check_update', 'flux_status']);
@@ -152,6 +152,61 @@ const toLocalInput = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000
 const arr = (x) => (Array.isArray(x) ? x : []);
 const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
 
+/* Redraws that run on timers and live events write only what changed: the same text or markup leaves the DOM alone,
+   so hover, focus, open menus and details, text selection and images survive the refresh. */
+function setText(el, s) {
+  s = String(s ?? '');
+  if (!el || el.textContent === s) return;
+  const t = el.firstChild;
+  if (t && t.nodeType === 3 && !t.nextSibling) t.data = s; // same text node: a countdown ticks without replacing it
+  else el.textContent = s;
+}
+const setAttr = (el, k, v) => el && el.getAttribute(k) !== v && el.setAttribute(k, v);
+// A box, tick or choice changed by hand since the last redraw: the markup no longer says what is on screen.
+const edited = (el) => $$('input, select, textarea', el).some((i) => (['checkbox', 'radio'].includes(i.type) ? i.checked !== i.defaultChecked
+  : i.tagName === 'SELECT' ? i.selectedIndex !== Math.max(0, [...i.options].findIndex((o) => o.defaultSelected)) : i.value !== i.defaultValue));
+function setHTML(el, html) {
+  if (!el || (el._html === html && !edited(el))) return;
+  el.innerHTML = html;
+  el._html = html;
+}
+const fromHTML = (html) => {
+  const t = document.createElement('template');
+  t.innerHTML = html.trim();
+  return t.content.firstElementChild;
+};
+/** Keyed redraw of a list: `items` is [[key, html]], one root element each. Unchanged items stay as they are; a changed
+    one is replaced, keeping which of its details were open and where focus was; new ones are added, gone ones removed. */
+function patchList(box, items, empty = '') {
+  if (!items.length) return setHTML(box, empty);
+  if (box._html !== undefined) {
+    box.textContent = ''; // was the empty note or a wholesale redraw
+    box._html = undefined;
+  }
+  for (const el of [...box.children]) if (el._key === undefined) el.remove();
+  const old = new Map([...box.children].map((el) => [el._key, el]));
+  const want = new Set(items.map(([k]) => k));
+  for (const [k, el] of old) if (!want.has(k)) el.remove();
+  items.forEach(([key, html], i) => {
+    let el = old.get(key);
+    if (!el || el._h !== html) {
+      const next = fromHTML(html);
+      next._key = key;
+      next._h = html;
+      if (el) {
+        const open = $$('details', el).map((d) => d.open);
+        $$('details', next).forEach((d, n) => n < open.length && (d.open = open[n]));
+        const focusable = (x) => $$('button, input, select, textarea, a, [tabindex]', x);
+        const f = el.contains(document.activeElement) ? focusable(el).indexOf(document.activeElement) : -1;
+        el.replaceWith(next);
+        if (f >= 0) focusable(next)[f]?.focus({ preventScroll: true });
+      }
+      el = next;
+    }
+    if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
+  });
+}
+
 const WRITERS = [
   { v: 'gemini', name: 'Gemini API', sub: 'Uses your Gemini key' },
   { v: 'claude', name: 'Claude', sub: 'Pro / Max subscription', tool: 'claude' },
@@ -190,11 +245,16 @@ async function call(cmd, args = {}, { quiet } = {}) {
   }
 }
 
+// Each line is added on its own (the log is not rewritten per line), and it follows new lines only while you are at the
+// bottom: scrolled up to read, it stays where you are and keeps your selection.
+let logLen = 0;
 function log(m) {
-  const p = $('#log');
-  p.textContent = (p.textContent + m + '\n').slice(-60000);
-  p.scrollTop = p.scrollHeight;
-  $('#lastLog').textContent = m;
+  const p = $('#log'), atEnd = p.scrollHeight - p.scrollTop - p.clientHeight < 24;
+  p.append(`${m}\n`);
+  logLen += m.length + 1;
+  if (logLen > 80000) logLen = (p.textContent = p.textContent.slice(-60000)).length;
+  if (atEnd) p.scrollTop = p.scrollHeight;
+  setText($('#lastLog'), m);
 }
 
 /* ---------- queue window: every task on every channel ---------- */
@@ -203,14 +263,16 @@ const since = (t) => mmss(Math.max(0, Date.now() / 1000 - t));
 function renderQwin() {
   const run = qState.find((t) => t.started_at), waiting = qState.length - (run ? 1 : 0);
   $('#activity').classList.toggle('idle', !qState.length && !running);
-  $('#qRunTitle').textContent = run ? `${run.label}${run.channel_title ? ` · ${run.channel_title}` : ''}` : running ? 'Working…' : 'Ready';
-  $('#qWait').textContent = waiting ? `+${waiting} waiting` : '';
+  setText($('#qRunTitle'), run ? `${run.label}${run.channel_title ? ` · ${run.channel_title}` : ''}` : running ? 'Working…' : 'Ready');
+  setText($('#qWait'), waiting ? `+${waiting} waiting` : '');
   $('#qWait').classList.toggle('hidden', !waiting);
-  $('#qList').innerHTML = qState.map((t) => `<div class="qitem${t.started_at ? ' run' : ''}"><span class="qdot"></span><div class="grow"><b>${esc(t.label)}</b>
-      <small>${esc(t.channel_title || 'This channel')} · ${t.started_at ? `running ${since(t.started_at)}` : `waiting ${since(t.queued_at)}`}</small></div>
-      ${t.started_at ? '' : `<button class="ghost small" data-qrm="${t.id}" title="Take it out of the queue">✕</button>`}</div>`).join('');
-  if (!run && !running) $('#lastLog').textContent = 'Nothing running.';
-  else if ($('#lastLog').textContent === 'Nothing running.') $('#lastLog').textContent = 'Working… (open the activity log for every step)';
+  // Keyed, and the 5-second "running 1:23" tick only rewrites that line: a ✕ under the pointer is never swapped out.
+  patchList($('#qList'), qState.map((t) => [t.id, `<div class="qitem${t.started_at ? ' run' : ''}"><span class="qdot"></span><div class="grow"><b>${esc(t.label)}</b>
+      <small>${esc(t.channel_title || 'This channel')} · <span data-since="${t.started_at || t.queued_at}" data-verb="${t.started_at ? 'running' : 'waiting'}"></span></small></div>
+      ${t.started_at ? '' : `<button class="ghost small" data-qrm="${t.id}" title="Take it out of the queue" aria-label="Take ${esc(t.label)} out of the queue">✕</button>`}</div>`]));
+  $$('#qList [data-since]').forEach((el) => setText(el, `${el.dataset.verb} ${since(+el.dataset.since)}`));
+  if (!run && !running) setText($('#lastLog'), 'Nothing running.');
+  else if ($('#lastLog').textContent === 'Nothing running.') setText($('#lastLog'), 'Working… (open the activity log for every step)');
   $('#spinner').classList.toggle('hidden', !run && !running);
   updateCancel();
   renderQueue();
@@ -232,6 +294,11 @@ $('#btnLog').onclick = (e) => {
 };
 // Starts as a slim pill (it must not cover the page); click it to see the whole queue.
 $('#activity').classList.toggle('min', localStorage.getItem('aiyt-qmin') !== '0');
+// Pages keep this much room at the bottom (style.css --qwin-room): opened or growing, it never hides a page's last button.
+new ResizeObserver(([e]) => {
+  const room = `${Math.ceil(e.target.getBoundingClientRect().height) + 18}px`; // + its 18px gap to the window's edge
+  if (document.documentElement.style.getPropertyValue('--qwin-room') !== room) document.documentElement.style.setProperty('--qwin-room', room);
+}).observe($('#activity'));
 
 /** Background work: spinner while anything runs; only the clicked button waits, the rest of the app stays usable. */
 let cancelling = false, running = 0;
@@ -325,6 +392,7 @@ function show(page) {
   if (page !== 'settings') hideQr();
   $$('nav button').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
   $$('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + page));
+  tickTimers(); // countdowns on the page just opened start from the right time, not blank
   if (page === 'library' || page === 'published') loadJobs();
   if (page === 'published') loadYtState();
   if (page === 'analytics') {
@@ -400,11 +468,11 @@ function renderWhere() {
     : fallback ? 'PC is off · making on this Mac (ChatGPT/Claude/local text, Kokoro, Whisper, stock/ChatGPT pictures)'
     : w.state === 'mac' ? `Running on this Mac${w.engines ? ` · ${w.engines}` : ''}`
     : w.state ? `Not running on the PC: ${['signin', 'expired'].includes(w.state) && lastSignIn ? lastSignIn : w.reason}` : 'Checking where it runs…';
-  el.className = `where ${w.state === 'pc' || (w.state === 'mac' && !fallback) ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`;
-  el.title = w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
+  setAttr(el, 'class', `where ${w.state === 'pc' || (w.state === 'mac' && !fallback) ? 'on' : fallback ? 'here' : w.state ? 'off' : ''}`);
+  setAttr(el, 'title', w.state === 'pc' ? 'Every job is done by the PC; this Mac only shows the screens'
     : fallback ? `${w.reason}. What you make now is made on this Mac and stays in its Library; ${AUTOMATES.has(w.state) ? "the autopilot runs here by the PC's plan for the channels the PC automates" : w.state === 'closed' ? "automation waits, since it can't confirm the PC's app is off" : "automation waits, since the PC can't be seen and may still be running"}, and work goes back to the PC as soon as it answers${sessionToken() ? '' : ' (sign in again then: this session ended)'}`
-    : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again';
-  $('#whereText').textContent = text;
+    : w.state === 'mac' ? 'This computer does the work itself (not connected to a PC)' : 'Nothing is sent to the PC and nothing runs on this Mac until the PC answers again');
+  setText($('#whereText'), text);
 }
 
 /** For a phone signed in here (remote_where): where its work runs right now, and who writes this Mac's scripts while
@@ -846,12 +914,13 @@ function jobCard(j) {
 }
 function renderJobs() {
   for (const id of [...selected]) if (!jobs.some((j) => j.id === id && uploadable(j))) selected.delete(id);
-  $('#selCount').textContent = `${selected.size} selected`;
+  setText($('#selCount'), `${selected.size} selected`);
   // Library = work in progress and ready-to-post; Published = on YouTube (kept apart so nothing gets posted twice).
   const lib = jobs.filter((j) => !PUBLISHED.includes(j.status) && (filter === 'all' || j.status === filter || (filter === 'progress' && ['queued', 'generating'].includes(j.status))));
   const pub = jobs.filter((j) => PUBLISHED.includes(j.status) && (pubFilter === 'all' || j.status === pubFilter));
-  $('#jobs').innerHTML = lib.length ? lib.map(jobCard).join('') : `<div class="empty">${jobs.length ? 'Nothing here. Published shorts are on the Published page.' : 'No shorts yet. Make one on the Create page or start Autopilot.'}</div>`;
-  $('#pubJobs').innerHTML = pub.length ? pub.map(jobCard).join('') : '<div class="empty">Nothing published yet. Upload or schedule shorts from the Library.</div>';
+  // Keyed: while a short is being made only its own card changes; the others keep their pictures, open notes and focus.
+  patchList($('#jobs'), lib.map((j) => [j.id, jobCard(j)]), `<div class="empty">${jobs.length ? 'Nothing here. Published shorts are on the Published page.' : 'No shorts yet. Make one on the Create page or start Autopilot.'}</div>`);
+  patchList($('#pubJobs'), pub.map((j) => [j.id, jobCard(j)]), '<div class="empty">Nothing published yet. Upload or schedule shorts from the Library.</div>');
   tickTimers();
   loadMacQueue();
 }
@@ -860,14 +929,14 @@ function renderJobs() {
 let macQueue = [], macQueueAt = 0;
 async function loadMacQueue() {
   const box = $('#macQueue');
-  if (!REMOTE || fallback) return box.classList.add('hidden');
+  if (!REMOTE || fallback) return box.classList.contains('hidden') || box.classList.add('hidden');
   if (Date.now() - macQueueAt > 30000) {
     macQueueAt = Date.now();
     macQueue = arr(await tauriInvoke('remote_upload_queue').catch(() => []));
     macQueue.forEach((q) => (q.at = Date.now() + q.left * 1000));
   }
   box.classList.toggle('hidden', !macQueue.length || fallback);
-  box.innerHTML = macQueue.length ? `<b>On this Mac: ${macQueue.length} short${macQueue.length > 1 ? 's' : ''} waiting for YouTube's daily upload limit</b>${macQueue.map((q) => `<div class="sub">${esc(q.title || q.id)} <span class="muted">· ${esc(q.channel || '')}${q.autopilot ? " · the Mac's autopilot: posts only while the PC is off, else it waits for you" : ''}</span> · <span data-macat="${q.at}"></span></div>`).join('')}` : '';
+  setHTML(box, macQueue.length ? `<b>On this Mac: ${macQueue.length} short${macQueue.length > 1 ? 's' : ''} waiting for YouTube's daily upload limit</b>${macQueue.map((q) => `<div class="sub">${esc(q.title || q.id)} <span class="muted">· ${esc(q.channel || '')}${q.autopilot ? " · the Mac's autopilot: posts only while the PC is off, else it waits for you" : ''}</span> · <span data-macat="${q.at}"></span></div>`).join('')}` : '');
   tickTimers();
 }
 $$('#pubFilter button').forEach((b) => (b.onclick = () => {
@@ -1201,7 +1270,7 @@ const GOOD_EVIDENCE = new Set(['clear hook', 'payoff', 'strong reaction', 'HUD c
 const PLAY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>', STOP_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7z"/></svg>';
 let vodKind = 'file', vodAudio = null;
 function vodForm() {
-  $$('#vodKind button').forEach((b) => b.classList.toggle('active', b.dataset.kind === vodKind));
+  $$('#vodKind button').forEach((b) => (b.classList.toggle('active', b.dataset.kind === vodKind), b.setAttribute('aria-pressed', b.dataset.kind === vodKind)));
   $('#vodDrop').classList.toggle('hidden', vodKind !== 'file');
   $('#vodUrl').classList.toggle('hidden', vodKind !== 'url');
   $('#vodWho').classList.toggle('hidden', vodRight() !== 'authorized');
@@ -1209,8 +1278,11 @@ function vodForm() {
   const long = $('#vodLong').checked;
   $('#vodLength option[value="60-90"]').disabled = !long;
   if (!long && $('#vodLength').value === '60-90') $('#vodLength').value = '30-45';
-  const ch = $('#chanSel') && [...$('#chanSel').options].find((o) => o.value === settings.active_channel);
-  $('#vodFor').textContent = ch ? `Clips for ${ch.textContent}` : 'Clips for the channel picked in the sidebar';
+  setText($('#vodFor'), vodForText());
+}
+function vodForText() {
+  const ch = [...$('#chanSel').options].find((o) => o.value && o.value === settings.active_channel);
+  return ch ? `Clips for ${ch.textContent}` : 'Clips for the channel picked in the sidebar';
 }
 $$('#vodKind button').forEach((b) => (b.onclick = () => ((vodKind = b.dataset.kind), vodForm())));
 $$('input[name="vodRight"]').forEach((r) => (r.onchange = vodForm));
@@ -1229,20 +1301,22 @@ tauriListen('tauri://drag-enter', () => clipSrc === 'vod' && $('#vodDrop').class
 function stopVodAudio() {
   if (vodAudio) vodAudio.pause();
   vodAudio = null;
-  $$('[data-vplay]').forEach((b) => (b.innerHTML = `${PLAY_ICON}<span>Play 10 s</span>`));
+  $$('[data-vplay][aria-pressed="true"]').forEach((b) => ((b.innerHTML = `${PLAY_ICON}<span>Play 10 s</span>`), b.setAttribute('aria-pressed', 'false')));
 }
 const nudges = (i, edge) => `<span class="seg small" role="group" aria-label="Move the ${edge}">${[-5, -1, 1, 5].map((d) => `<button data-nudge="${i}:${edge}:${d}" aria-label="${edge === 'start' ? 'Start' : 'End'} ${Math.abs(d)} s ${d < 0 ? 'earlier' : 'later'}">${d < 0 ? '−' : '+'}${Math.abs(d)}</button>`).join('')}</span>`;
 function renderVod() {
   $('#vodBox').classList.toggle('hidden', clipSrc !== 'vod' || !vod);
   if (!vod) return;
   const list = arr(vod.candidates), src = vod.source || {};
-  $('#vodTitle').textContent = (src.pathOrUrl || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || 'Long video';
-  $('#vodInfo').textContent = `${clock(vod.duration || 0)} · ${src.kind === 'url' ? 'YouTube link' : 'video file'} · ${({ own: 'your own', ccby: 'Creative Commons (CC BY)', authorized: `authorized by ${src.authorizedBy || 'the creator'}` })[src.rights] || ''}`;
-  $('#vodNotes').innerHTML = arr(vod.notes).map((n) => `<li>${esc(n)}</li>`).join('');
-  $('#vodSel').textContent = `${vod.picked.size} selected`;
+  setText($('#vodTitle'), (src.pathOrUrl || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || 'Long video');
+  setText($('#vodInfo'), `${clock(vod.duration || 0)} · ${src.kind === 'url' ? 'YouTube link' : 'video file'} · ${({ own: 'your own', ccby: 'Creative Commons (CC BY)', authorized: `authorized by ${src.authorizedBy || 'the creator'}` })[src.rights] || ''}`);
+  setHTML($('#vodNotes'), arr(vod.notes).map((n) => `<li>${esc(n)}</li>`).join(''));
+  setText($('#vodSel'), `${vod.picked.size} selected`);
   $('#btnVodMake').disabled = !vod.picked.size;
-  $('#vodList').innerHTML = list.length
-    ? list.map((c, i) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
+  // Keyed by moment: a nudge redraws only its own row; the rest keep their ticks, focus and any player.
+  patchList($('#vodList'), list.map((c, i) => [`${vod.id}:${i}`, vodRow(c, i)]), '<li class="empty">No clips worth making in this video. The notes above say why.</li>');
+}
+const vodRow = (c, i) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
         <input type="checkbox" data-vpick="${i}" ${vod.picked.has(i) ? 'checked' : ''} ${c.blocked ? 'disabled' : ''} aria-label="Make a clip from ${clock(c.start)}">
         <div class="vc-fit" title="Fit score: how well this works as a short for this channel, not a prediction of views"><b>${Math.round(c.fitScore || 0)}</b><small>fit</small></div>
         <div class="vc-body">
@@ -1252,25 +1326,29 @@ function renderVod() {
           ${arr(c.reasons).length ? `<p class="vc-why">${arr(c.reasons).map(esc).join(' · ')}</p>` : ''}
           <p class="vc-plan">${esc(c.cutPlan)}${arr(c.commentaryPlan).length ? ` · ${arr(c.commentaryPlan).length} narration spot${arr(c.commentaryPlan).length > 1 ? 's' : ''}` : ''}</p>
         </div>
-        <button class="vc-play" data-vplay="${i}">${PLAY_ICON}<span>Play 10 s</span></button></li>`).join('')
-    : '<li class="empty">No clips worth making in this video. The notes above say why.</li>';
-}
+        <button class="vc-play" data-vplay="${i}" aria-label="Play 10 s from ${clock(c.start)}">${PLAY_ICON}<span>Play 10 s</span></button></li>`;
+let vodTrims = Promise.resolve(); // nudges run one after another, each from the last saved times
 $('#vodList').onclick = async (e) => {
   const box = e.target.closest('[data-vpick]'), play = e.target.closest('[data-vplay]'), nudge = e.target.closest('[data-nudge]');
   if (box) {
-    box.checked ? vod.picked.add(+box.dataset.vpick) : vod.picked.delete(+box.dataset.vpick);
-    $('#vodSel').textContent = `${vod.picked.size} selected`;
+    const i = +box.dataset.vpick;
+    box.checked ? vod.picked.add(i) : vod.picked.delete(i);
+    box.closest('li')._h = vodRow(vod.candidates[i], i); // the row now matches its markup again: no redraw needed
+    setText($('#vodSel'), `${vod.picked.size} selected`);
     $('#btnVodMake').disabled = !vod.picked.size;
   }
   if (nudge) {
-    const [i, edge, d] = nudge.dataset.nudge.split(':'), c = vod.candidates[+i];
-    const start = c.start + (edge === 'start' ? +d : 0), end = c.end + (edge === 'end' ? +d : 0);
-    try {
-      vod.candidates[+i] = await call('vod_trim', { reportId: vod.id, index: +i, start, end }, { quiet: true });
-      renderVod();
-    } catch (err) {
-      toast(`Can't move it: ${err}`, true);
-    }
+    const [i, edge, d] = nudge.dataset.nudge.split(':'), id = vod.id;
+    vodTrims = vodTrims.then(async () => {
+      if (!vod || vod.id !== id) return; // another video was analysed meanwhile
+      const c = vod.candidates[+i], start = c.start + (edge === 'start' ? +d : 0), end = c.end + (edge === 'end' ? +d : 0);
+      try {
+        const r = await call('vod_trim', { reportId: id, index: +i, start, end }, { quiet: true });
+        if (vod && vod.id === id) (vod.candidates[+i] = r), renderVod();
+      } catch (err) {
+        toast(`Can't move it: ${err}`, true);
+      }
+    });
   }
   if (!play) return;
   const c = arr(vod.candidates)[+play.dataset.vplay], again = vodAudio && vodAudio.dataset.i === play.dataset.vplay;
@@ -1282,6 +1360,7 @@ $('#vodList').onclick = async (e) => {
     vodAudio.dataset.i = play.dataset.vplay;
     vodAudio.onended = stopVodAudio;
     play.innerHTML = `${STOP_ICON}<span>Stop</span>`;
+    play.setAttribute('aria-pressed', 'true');
     // A webview that blocks playback after the wait shows a player to press instead.
     await vodAudio.play().catch(() => {
       vodAudio.controls = true;
@@ -1313,6 +1392,7 @@ $('#btnVodMake').onclick = () => {
   const picks = [...vod.picked].sort((a, b) => a - b);
   stopVodAudio();
   task(`Making ${picks.length} clip(s) from the long video…`, async () => {
+    toast('Each clip shows in the Library as it is made; progress is in the activity window (bottom right).');
     const n = await call('vod_make', { reportId: vod.id, picks, opts: vodOpts() });
     toast(`${n}/${picks.length} clips ready. Review them in the Library before posting.`);
   });
@@ -1495,13 +1575,13 @@ const meterCls = (u) => (u >= 90 ? 'full' : u >= 70 ? 'warn' : '');
 async function loadUsage(fresh) {
   usage = arr(await call('usage_summary', { fresh }, { quiet: true }).catch(() => []));
   const shown = usage.filter((p) => p.active || (p.installed && p.windows.length));
-  $('#usage').innerHTML = shown.length
+  setHTML($('#usage'), shown.length
     ? shown.map((p) => {
         const u = p.used;
         const right = u != null ? `${Math.round(u)}% used` : p.id === 'ollama' ? 'local' : `${p.calls_day} calls today`;
         return `<div class="u-row"><div class="u-top"><b>${esc(p.name)}</b><span>${esc(right)}</span></div>${u != null ? `<div class="meter ${meterCls(u)}"><i style="width:${Math.min(100, u)}%"></i></div>` : ''}</div>`;
       }).join('')
-    : '<div class="u-top">AI usage</div>';
+    : '<div class="u-top">AI usage</div>');
   renderSwap();
   if (!$('#usageModal').classList.contains('hidden')) renderUsageModal();
 }
@@ -1692,7 +1772,7 @@ async function loadMon() {
 function updateLiveAge() {
   if (!liveAt) return;
   const s = Math.round((Date.now() - liveAt) / 1000);
-  $('#liveAge').textContent = `updated ${s < 60 ? 'just now' : `${Math.round(s / 60)} min ago`} · YouTube's public numbers trail Studio by a few minutes`;
+  setText($('#liveAge'), `updated ${s < 60 ? 'just now' : `${Math.round(s / 60)} min ago`} · YouTube's public numbers trail Studio by a few minutes`);
 }
 $('#liveStats').onclick = () => Promise.all([loadLive(), loadMon()]).then(() => toast('Live stats refreshed'));
 // Every minute while the app is on screen, and on returning to it.
@@ -2222,35 +2302,73 @@ listen('director-changed', () => $('#page-director').classList.contains('active'
 /* ---------- all channels strip (top of every page) ---------- */
 // Live totals for every channel side by side (3 quota units per channel, every 15 minutes). Click one to switch to it.
 async function loadStrip() {
-  const list = arr(await invoke('channels_overview', { full: false }).catch(() => null));
-  if (list.length < 1) return ($('#chanStrip').innerHTML = '');
-  $('#chanStrip').innerHTML = list.map((c) => {
+  const list = await invoke('channels_overview', { full: false }).catch(() => null);
+  if (list) drawStrip(arr(list)); // no answer: the row stays as it was rather than vanishing (and the page jumping up)
+  return !!list;
+}
+// Drawn at once from the linked channels (names, numbers to come), so the page does not jump down when YouTube answers.
+async function stripFirst() {
+  if ($('#chanStrip').children.length) return;
+  const r = await invoke('list_channels').catch(() => null);
+  if (r && !$('#chanStrip').children.length) drawStrip(arr(r.channels).map((c) => ({ ...c, pending: true, connected: true, selected: c.id === r.active })));
+}
+function drawStrip(list) {
+  if (list.length < 1) return setHTML($('#chanStrip'), '');
+  // Keyed by channel: a refresh replaces only a chip whose numbers moved, so the one under the pointer stays put.
+  patchList($('#chanStrip'), [...list.map((c) => {
     const st = c.stats || {};
     const stat = (v, k) => `<span><b>${v == null ? '–' : num(v)}</b> ${k}</span>`;
-    const flag = !c.connected ? '<em>not linked</em>' : (c.error ? '<em title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
-    return `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
-      <span class="dot${c.connected && !c.error ? ' ok' : ''}"></span><b class="name">${esc(c.title || c.id)}</b>
-      ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`;
-  }).join('') + '<button class="chan-chip more" data-ch="__check" title="Check every channel\'s YouTube login again">Check logins</button><button class="chan-chip more" data-ch="__an" title="Retention, 28 and 7-day views per channel">More ›</button>';
+    const flag = !c.connected ? '<em>not linked</em>' : (c.error ? '<em class="need" title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
+    return [c.id, `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
+      <span class="dot${c.connected && !c.error && !c.pending ? ' ok' : ''}"></span><b class="name" data-chan-name="${esc(c.id)}">${esc(c.title || c.id)}</b>
+      ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`];
+  }), ['__check', '<button class="chan-chip more" data-ch="__check" title="Check every channel\'s YouTube login again">Check logins</button>'],
+  ['__an', '<button class="chan-chip more" data-ch="__an" title="Retention, 28 and 7-day views per channel">More ›</button>']]);
   tickTimers();
+}
+/* Channel names and pictures follow YouTube: a channel renamed there is renamed here without a reload, at start, with
+   the channel row's refresh and on Check logins (one YouTube call for every channel, 1 quota unit). */
+async function syncChannels() {
+  const r = await call('sync_channels', {}, { quiet: true }).catch(() => null);
+  if (r && r.changed) applyChannels(r);
+}
+function applyChannels(r) {
+  const list = arr(r.channels), name = (c) => c.title || c.id;
+  channelNames = Object.fromEntries(list.map((c) => [c.id, name(c)]));
+  renderChanSel(list, r.active);
+  for (const c of list) {
+    $$(`[data-chan-name="${CSS.escape(c.id)}"]`).forEach((el) => setText(el, name(c)));
+    const chip = $(`#chanStrip [data-ch="${CSS.escape(c.id)}"]:not(.sel)`);
+    if (chip) setAttr(chip, 'title', `Switch to ${name(c)}`);
+  }
+  const me = list.find((c) => c.id === r.active);
+  if (me && info.connected) {
+    setText($('#channelName'), name(me));
+    setText($('#ytStatus'), `Connected: ${name(me)}`);
+  }
+  setText($('#drChan'), $('#chanSel').selectedOptions[0]?.textContent || '');
+  if (jobs.length) renderJobs();
+  window.dispatchEvent(new CustomEvent('aiyt-channels', { detail: list })); // the faceless wizard keeps its list current
 }
 // Upload countdown per channel: asked for once a minute (local, no YouTube calls), counted down here every second.
 const upTimers = new Map(); // channel id -> {at: this device's clock when it can upload again, quota}
 const hms = (s) => `${s >= 3600 ? `${Math.floor(s / 3600)}h ` : ''}${s >= 60 ? `${String(Math.floor(s / 60) % 60).padStart(2, '0')}m ` : ''}${String(s % 60).padStart(2, '0')}s`;
 const uploadsIn = (left) => (left > 0 ? `Uploads by itself in ${hms(left)}` : 'Uploads by itself at the next check (within 10 minutes)');
 function tickTimers() {
-  $$('[data-upcd]').forEach((el) => {
+  // Only countdowns on screen tick (show() ticks once as a page opens), and only text that changed is written.
+  const shown = (el) => !el.closest('.page:not(.active)');
+  $$('[data-upcd]').filter(shown).forEach((el) => {
     const t = upTimers.get(el.dataset.upcd);
-    el.textContent = uploadsIn(t ? Math.ceil((t.at - Date.now()) / 1000) : 0);
+    setText(el, uploadsIn(t ? Math.ceil((t.at - Date.now()) / 1000) : 0));
   });
-  $$('[data-macat]').forEach((el) => (el.textContent = uploadsIn(Math.ceil((+el.dataset.macat - Date.now()) / 1000))));
+  $$('[data-macat]').filter(shown).forEach((el) => setText(el, uploadsIn(Math.ceil((+el.dataset.macat - Date.now()) / 1000))));
   $$('#chanStrip [data-cd]').forEach((el) => {
     const t = upTimers.get(el.dataset.cd);
     if (!t) return;
     const left = Math.ceil((t.at - Date.now()) / 1000);
-    el.classList.toggle('on', left <= 0);
-    el.textContent = left > 0 ? `wait ${hms(left)}` : 'can upload';
-    el.title = left > 0 ? `${t.quota ? "YouTube's daily API quota is used up" : "This channel hit YouTube's daily upload limit"}: uploads start again around ${fmt(new Date(t.at))}` : 'No upload limit is known for this channel right now';
+    if (el.classList.contains('on') !== left <= 0) el.classList.toggle('on', left <= 0);
+    setText(el, left > 0 ? `wait ${hms(left)}` : 'can upload');
+    setAttr(el, 'title', left > 0 ? `${t.quota ? "YouTube's daily API quota is used up" : "This channel hit YouTube's daily upload limit"}: uploads start again around ${fmt(new Date(t.at))}` : 'No upload limit is known for this channel right now');
   });
 }
 async function loadTimers() {
@@ -2268,11 +2386,13 @@ $('#chanStrip').onclick = async (e) => {
   if (b.dataset.ch === '__an') return show('analytics');
   if (b.dataset.ch === '__check') {
     toast("Checking every channel's YouTube login…");
-    await loadStrip();
-    const bad = document.querySelectorAll('#chanStrip [data-ch] em[title]').length;
+    await syncChannels();
+    if (!(await loadStrip())) return toast("Couldn't check the logins right now: try again in a minute", true);
+    // em.need = a failed login check (the upload countdown's em has a title too, but is no login problem).
+    const bad = document.querySelectorAll('#chanStrip [data-ch] em.need').length;
     return toast(bad ? `${bad} channel${bad > 1 ? 's need' : ' needs'} signing in again: click it in this row` : 'Every channel is signed in');
   }
-  const flagged = b.querySelector('em[title]');
+  const flagged = b.querySelector('em.need');
   if (flagged) {
     const title = b.querySelector('.name').textContent;
     if (!confirm(`${title} is signed out of YouTube (${flagged.title}).\n\nSign in again now? On Google's screen, choose ${title} (the channel, not just your Google account).`)) return;
@@ -2287,8 +2407,9 @@ $('#chanStrip').onclick = async (e) => {
   await call('switch_channel', { id: b.dataset.ch });
   location.reload();
 };
-loadStrip();
-setInterval(loadStrip, 15 * 60 * 1000);
+const refreshStrip = () => stripFirst().then(syncChannels).then(loadStrip);
+refreshStrip();
+setInterval(refreshStrip, 15 * 60 * 1000);
 
 /* ---------- all channels at a glance ---------- */
 async function loadAll() {
@@ -2805,9 +2926,9 @@ async function importClip(f, j) {
 }
 function renderFound() {
   const w = waiting();
-  $('#vfImportSay').textContent = !$('#vfAuto').checked ? 'off' : !w.length ? 'no approved short is waiting for clips' : `watching Downloads for ${w.length === 1 ? `“${w[0].title}”` : `${w.length} shorts`}`;
+  setText($('#vfImportSay'), !$('#vfAuto').checked ? 'off' : !w.length ? 'no approved short is waiting for clips' : `watching Downloads for ${w.length === 1 ? `“${w[0].title}”` : `${w.length} shorts`}`);
   const html = w.length < 2 ? '' : found.map((f, i) => `<div class="row between wrap fl-scene"><span class="small">${esc(f.name)}</span><div class="row wrap">${w.map((j) => `<button class="small" data-vfput="${i}" data-vfjob="${esc(j.id)}">${esc(j.title)}</button>`).join('')}<button class="ghost small" data-vfskip="${i}" aria-label="Ignore ${esc(f.name)}">✕</button></div></div>`).join('');
-  if ($('#vfFound').innerHTML !== html) $('#vfFound').innerHTML = html;
+  setHTML($('#vfFound'), html);
 }
 async function lookForClips() {
   if (!importing && $('#vfAuto').checked) await loadFactory();
@@ -2882,16 +3003,16 @@ function renderPilot(r) {
   if (document.activeElement !== $('#fpHours')) $('#fpHours').value = p.hours;
   if (document.activeElement !== $('#fpPost')) $('#fpPost').value = p.post_hours || '07:00-22:00';
   $('#autoCard').style.opacity = p.enabled ? 0.55 : '';
-  $('#fpState').textContent = p.enabled ? 'Running' : 'Paused';
+  setText($('#fpState'), p.enabled ? 'Running' : 'Paused');
   renderMacPilot(r);
   renderChans(r);
   if ($('#fpBody').contains(document.activeElement)) return; // never redraw under a box you are typing in
-  $('#fpBody').innerHTML = `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? 'Inside the default making hours.' : `Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
+  setHTML($('#fpBody'), `<p style="margin:0 0 6px">${!p.enabled ? 'Off.' : r.open ? 'Inside the default making hours.' : `Outside the making hours (${esc(p.hours)}): the PC stays light; YouTube keeps releasing the shorts already scheduled.`}</p>
     <div class="tablewrap"><table class="an-table"><tr><th>Channel</th><th title="Empty = the number above. 0 = leave this channel out">Shorts a day</th><th class="num" title="Scheduled on YouTube in the next 3 days and not live yet, or made and about to go up">Waiting to go live</th><th>Now</th><th>Last scheduled</th></tr>
     ${arr(r.channels).map((c) => `<tr><td><b>${esc(c.title || c.id)}</b>${c.story ? ' <span class="muted small">stories</span>' : ''}</td>
       <td><input class="perday" type="number" min="0" max="20" data-pilot-ch="${esc(c.id)}" value="${c.per_day == null ? '' : num(c.per_day)}" placeholder="${num(p.per_day)}" aria-label="Shorts a day for ${esc(c.title || c.id)}" /></td>
       <td class="num">${num(c.waiting)} / ${num(c.target ?? p.per_day)}</td><td>${esc(c.hold || (c.making ? `making (${c.making} lined up)` : 'finding ideas'))}</td>
-      <td class="muted small">${esc(c.last || '')}</td></tr>`).join('')}</table></div>`;
+      <td class="muted small">${esc(c.last || '')}</td></tr>`).join('')}</table></div>`);
 }
 $('#fpBody').addEventListener('change', async (e) => {
   const el = e.target.closest('[data-pilot-ch]');
@@ -2925,13 +3046,13 @@ const hhmmOf = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit
 function renderChans(r) {
   pilotChannels = arr(r.channels);
   if (!brainCh || !pilotChannels.some((c) => c.id === brainCh)) brainCh = (pilotChannels.find((c) => c.id === settings.active_channel) || pilotChannels[0] || {}).id || null;
-  $('#apChans').innerHTML = pilotChannels.map((c) => {
+  setHTML($('#apChans'), pilotChannels.map((c) => {
     const off = !c.on, busy = !c.hold;
     return `<div class="ap-chan${c.id === brainCh ? ' sel' : ''}${off ? ' is-off' : ''}"><button class="ap-chan-pick" data-brain="${esc(c.id)}" aria-pressed="${c.id === brainCh}">
       <span class="ap-dot ${off ? 'off' : busy ? 'on' : 'wait'}" aria-hidden="true"></span><span class="ap-chan-name">${esc(c.title || c.id)}</span>
       <span class="ap-chan-sub">${off ? 'not automated' : `${num(c.waiting)}/${num(c.target)} ready`}</span></button>
       <label class="switch small-switch" title="Automate ${esc(c.title || c.id)}"><input type="checkbox" data-pilot-on="${esc(c.id)}" ${c.on ? 'checked' : ''} aria-label="Automate ${esc(c.title || c.id)}" /><span></span></label></div>`;
-  }).join('');
+  }).join(''));
 }
 $('#apChans').addEventListener('click', (e) => {
   const b = e.target.closest('[data-brain]');
@@ -2962,7 +3083,7 @@ async function loadBrain() {
   const id = brainCh;
   const r = await call('brain_status', { id }, { quiet: true }).catch((e) => ({ error: String(e) }));
   if (id !== brainCh) return;
-  if (r.error) return ($('#brainPanel').innerHTML = `<p class="note err">${esc(r.error)}</p>`);
+  if (r.error) return setHTML($('#brainPanel'), `<p class="note err">${esc(r.error)}</p>`);
   brainData = r;
   renderBrain();
 }
@@ -3142,10 +3263,15 @@ async function loadChannels() {
   const list = arr(r.channels);
   channelNames = Object.fromEntries(list.map((c) => [c.id, c.title || c.id]));
   if (jobs.length) renderJobs();
-  $('#chanSel').innerHTML = (list.length ? '' : '<option value="">No channel linked</option>') +
+  renderChanSel(list, r.active);
+}
+function renderChanSel(list, active) {
+  const sel = $('#chanSel');
+  setHTML(sel, (list.length ? '' : '<option value="">No channel linked</option>') +
     list.map((c) => `<option value="${esc(c.id)}">${esc(c.title || c.id)}</option>`).join('') +
-    list.map((c) => `<option value="quick:${esc(c.id)}">Make 3 now: ${esc(c.title || c.id)}</option>`).join('') + '<option value="__add">＋ Add a channel…</option>';
-  $('#chanSel').value = r.active || '';
+    list.map((c) => `<option value="quick:${esc(c.id)}">Make 3 now: ${esc(c.title || c.id)}</option>`).join('') + '<option value="__add">＋ Add a channel…</option>');
+  sel.value = active || '';
+  setText($('#vodFor'), vodForText());
 }
 $('#chanSel').onchange = async (e) => {
   const v = e.target.value;
@@ -3518,9 +3644,9 @@ async function renderCap() {
   const u = await call('upload_status', {}, { quiet: true }).catch(() => null);
   if (!u) return;
   const capTxt = u.cap ? ` of ~${u.cap}` : '';
-  $('#capInfo').textContent = u.blocked_until > u.now
+  setText($('#capInfo'), u.blocked_until > u.now
     ? `⏸ Daily upload limit reached${u.cap ? ` (~${u.cap}/day)` : ''}: ${u.queued} queued, uploads resume ${fmt(new Date(u.blocked_until * 1000))} · `
-    : `Uploads today: ${u.today}${capTxt}${u.queued ? ` · ${u.queued} queued` : ''} · `;
+    : `Uploads today: ${u.today}${capTxt}${u.queued ? ` · ${u.queued} queued` : ''} · `);
 }
 
 /* ---------- start ---------- */
