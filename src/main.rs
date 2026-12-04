@@ -6,6 +6,7 @@ mod auto;
 mod brain;
 mod director;
 mod factory;
+mod faceless;
 mod flow;
 mod formula;
 mod growth;
@@ -1371,6 +1372,16 @@ fn autopilot_turn(app: &AppHandle, title: &str) -> anyhow::Result<()> {
                 refresh_story_research(&s, &log);
                 story::steer(&log);
                 story::next_parts(&s, 1, &log)?
+            } else if remote::client_mode() && auto::pc_plan().is_some_and(|p| p["faceless"] == true) {
+                return Ok(()); // a faceless VOD channel's sources are on the PC
+            } else if faceless::auto_on(&settings::active_channel()) {
+                log(&format!("⚙ Autopilot · {title}: finding up to {need} faceless VOD Shorts…"));
+                let fresh = |t: &[String]| fresh_topics(t, &log).into_iter().filter(|x| on_channel_lately(&s, x).is_none()).collect::<Vec<_>>();
+                let ids = faceless::autopilot_turn(&s, need, &log, &fresh)?;
+                if ids.is_empty() {
+                    return Ok(()); // nothing above the fit threshold: no filler
+                }
+                ids
             } else {
                 log(&format!("⚙ Autopilot · {title}: planning {need} shorts…"));
                 // Topics already on the channel lately (from any computer) are left out.
@@ -1658,7 +1669,7 @@ async fn brain_status(id: String) -> Res<Value> {
         Ok(json!({"id": id, "title": title, "story": s.story.enabled, "elsewhere": elsewhere, "per_day": s.pilot_per_day, "target": target(&s), "default_per_day": s.autopilot.per_day,
             "hours": s.pilot_hours, "post_hours": s.pilot_post_hours, "default_hours": s.autopilot.hours, "default_post_hours": s.autopilot.post_hours,
             "making_hours": making_hours(&s), "posting_hours": posting_hours(&s), "on": pilot_on(&s), "running": s.autopilot.enabled, "auto_publish": s.auto_publish,
-            "hold": autopilot_hold(&s, &jobs, &todo), "has_formula": formula::load().is_some(), "brain": b, "capacity": capacity_now(&s), "plan": day_plan(&s)}))
+            "hold": autopilot_hold(&s, &jobs, &todo), "has_formula": formula::load().is_some(), "faceless": faceless::auto_on(&id), "brain": b, "capacity": capacity_now(&s), "plan": day_plan(&s)}))
     })
     .await
 }
@@ -3901,7 +3912,11 @@ fn main() {
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,
             brain_status, brain_set, brain_think, brain_on, voice_overview, voice_suggest, voice_apply, remote_status, remote_enable, remote_reply, remote_client, remote_login, remote_probe, remote_models, remote_download,
-            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session, remote_upload_queue, engines_here
+            remote_fallback, remote_forward, remote_keep_formula, remote_writer, remote_pc_session, remote_upload_queue, engines_here,
+            faceless::faceless_list, faceless::faceless_get, faceless::faceless_start, faceless::faceless_source_add, faceless::faceless_source_remove,
+            faceless::faceless_watch, faceless::faceless_set, faceless::faceless_reference_add, faceless::faceless_reference_remove, faceless::faceless_style,
+            faceless::faceless_rank, faceless::faceless_drafts, faceless::faceless_brand_report, faceless::faceless_apply, faceless::faceless_cancel,
+            faceless::faceless_pilot_start, faceless::faceless_approve, faceless::faceless_mode, faceless::faceless_pause, faceless::faceless_evaluate
         ])
         .build(tauri::generate_context!())
         .expect("error while starting AIYT Studio")

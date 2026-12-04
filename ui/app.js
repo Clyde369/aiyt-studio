@@ -22,7 +22,7 @@ function endSession() {
 }
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
 // Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
-const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel']);
+const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel', 'faceless_style', 'faceless_rank', 'faceless_drafts', 'faceless_pilot_start', 'faceless_approve']);
 // The PC's automation settings stay its own: while it is off nobody changes them here (this Mac runs its copied plan).
 const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
 const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
@@ -442,7 +442,7 @@ async function syncFormula() {
     const formula = f && (f.channel === c.id || (!f.channel && c.id === pc.active)) ? f : null;
     const b = await invoke('brain_status', { id: c.id }).catch(() => null);
     const brain = b && b.brain ? { adopted: b.brain.adopted, dropped: b.brain.dropped, mix: b.brain.mix, locked: b.brain.locked, next_test: b.brain.next_test, test_ideas: b.brain.test_ideas } : null;
-    const plan = b && b.id === c.id && tz != null ? { on: b.on, target: b.target, making_hours: b.making_hours, posting_hours: b.posting_hours, running: b.running, auto_publish: b.auto_publish, story: b.story, tz_offset_min: tz } : null;
+    const plan = b && b.id === c.id && tz != null ? { on: b.on, target: b.target, making_hours: b.making_hours, posting_hours: b.posting_hours, running: b.running, auto_publish: b.auto_publish, story: b.story, faceless: !!b.faceless, tz_offset_min: tz } : null;
     await tauriInvoke('remote_keep_formula', { id: c.id, formula, brain, plan }).catch(() => {});
   }
 }
@@ -3530,6 +3530,8 @@ async function renderCap() {
   loadChannels();
   showSetupPrompt();
   initWizard();
+  window.appReady = true; // faceless.js starts its wizard once this is set, whichever script finished first
+  if (window.initFaceless) initFaceless();
   checkUpdate();
   if (sessionStorage.getItem('aiyt-quick')) {
     sessionStorage.removeItem('aiyt-quick');
