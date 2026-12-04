@@ -376,6 +376,15 @@ pub fn run(c: &mut Command, what: &str) -> Result<Vec<u8>> {
 
 /// Like `run`, but also returns stderr (some tools report what they actually did there). Returns (stdout, stderr).
 pub fn run_full(c: &mut Command, what: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    run_full_within(c, what, 4 * 3600)
+}
+
+/// Like `run`, but gives up after `secs` seconds (stopping the program and everything it started).
+pub fn run_within(c: &mut Command, what: &str, secs: u64) -> Result<Vec<u8>> {
+    run_full_within(c, what, secs).map(|(out, _)| out)
+}
+
+fn run_full_within(c: &mut Command, what: &str, secs: u64) -> Result<(Vec<u8>, Vec<u8>)> {
     check_cancel()?;
     let child = c
         .stdin(Stdio::null())
@@ -383,7 +392,7 @@ pub fn run_full(c: &mut Command, what: &str) -> Result<(Vec<u8>, Vec<u8>)> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("could not start {what}; is it installed?"))?;
-    let (status, out, err) = wait(child, what, std::time::Duration::from_secs(4 * 3600))?;
+    let (status, out, err) = wait(child, what, std::time::Duration::from_secs(secs))?;
     if !status.success() {
         bail!("{what} failed: {}", tail(&err));
     }

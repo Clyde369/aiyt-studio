@@ -1266,7 +1266,7 @@ $('#btnMakeClips').onclick = () => {
    Make selected cuts only those. The clips are for the channel picked in the sidebar. */
 const clock = (t) => ((t = Math.round(t)) >= 3600 ? `${Math.floor(t / 3600)}:${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}` : mmss(t));
 const vodRight = () => ($('input[name="vodRight"]:checked') || {}).value || '';
-const GOOD_EVIDENCE = new Set(['clear hook', 'payoff', 'strong reaction', 'HUD confirmed', 'chat spike', 'fits your niche', 'room for narration']);
+const GOOD_EVIDENCE = new Set(['clear hook', 'payoff', 'strong reaction', 'HUD confirmed', 'chat spike', 'fits your niche', 'room for narration', 'most replayed', 'comments point here', 'chat hype', 'laughter', 'setup → payoff']);
 const PLAY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>', STOP_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7z"/></svg>';
 let vodKind = 'file', vodAudio = null;
 function vodForm() {

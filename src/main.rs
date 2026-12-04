@@ -25,6 +25,7 @@ mod trends;
 mod twitch;
 mod usage;
 mod vod;
+mod vod_signals;
 mod voice;
 mod watch;
 mod youtube;
