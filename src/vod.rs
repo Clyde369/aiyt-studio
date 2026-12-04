@@ -1065,6 +1065,29 @@ fn scenes(dir: &Path, input: &str, a: f64, b: f64, offset: f64) -> Vec<f64> {
     parse_scenes(&fs::read_to_string(dir.join(&name)).unwrap_or_default(), a + offset)
 }
 
+/// Black bars baked into the source (a 4:3 game inside a 16:9 video, or letterboxing): the crop that removes them,
+/// when they take up enough of the picture to matter.
+fn bars(dir: &Path, input: &str, at: f64, len: f64) -> Option<String> {
+    let name = "bars.txt";
+    let _ = fs::remove_file(dir.join(name));
+    let vf = format!("cropdetect=limit=24:round=2:reset=0,metadata=print:file={name}");
+    media::ffmpeg(dir, &["-ss", &format!("{at:.2}"), "-t", &format!("{:.2}", len.min(8.0)), "-i", input, "-vf", &vf, "-an", "-f", "null", "-"]).ok()?;
+    let text = fs::read_to_string(dir.join(name)).ok()?;
+    let _ = fs::remove_file(dir.join(name));
+    parse_bars(&text)
+}
+
+/// The last crop cropdetect settled on, as an ffmpeg crop filter, if the bars are at least 4% of the width or height.
+fn parse_bars(text: &str) -> Option<String> {
+    let last = |k: &str| text.lines().rev().find_map(|l| l.trim().strip_prefix(&format!("lavfi.cropdetect.{k}=")).and_then(|v| v.trim().parse::<i64>().ok()));
+    let (w, h, x, y) = (last("w")?, last("h")?, last("x")?, last("y")?);
+    let (full_w, full_h) = (w + 2 * x, h + 2 * y);
+    if w <= 0 || h <= 0 || (x * 2 < full_w * 4 / 100 && y * 2 < full_h * 4 / 100) {
+        return None;
+    }
+    Some(format!("crop={w}:{h}:{x}:{y}"))
+}
+
 // ---------- analyze ----------
 
 /// Find clips: rights -> details -> (link: captions, chat, audio only) -> loudness -> the strongest windows -> transcript,
@@ -1397,7 +1420,8 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
         }
         stage(id, 3, 7, &format!("Cutting {} – {}…", hms(start), hms(end)), log);
         let (ss, input) = (format!("{start:.2}"), file.to_string_lossy().to_string());
-        return media::encode(s, dir, ["-ss", &ss, "-i", &input, "-t", &len].map(String::from).to_vec(), &["-c:a", "aac", "cut.mp4"]);
+        let crop = bars(dir, &input, start, end - start);
+        return media::encode(s, dir, ["-ss", &ss, "-i", &input, "-t", &len].map(String::from).to_vec(), &cut_post(crop.as_deref()));
     }
     let total = read_json::<Meta>(&folder(&st.vod)?.join("vod.json")).map(|m| m.duration).unwrap_or(0.0);
     let (a, b) = ((start - PAD).max(0.0), if total > 0.0 { (end + PAD).min(total) } else { end + PAD });
@@ -1409,9 +1433,20 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
     let sec = find(dir, "section.").context("yt-dlp did not save that part of the video")?;
     let off = section_offset(start, a, b, media::duration(&dir.join(&sec))?);
     stage(id, 3, 7, &format!("Cutting {} – {}…", hms(start), hms(end)), log);
-    let cut = media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &["-c:a", "aac", "cut.mp4"]);
+    let crop = bars(dir, &sec, off, end - start);
+    let cut = media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &cut_post(crop.as_deref()));
     let _ = fs::remove_file(dir.join(sec)); // also when cutting failed or was cancelled
     cut
+}
+
+/// Output arguments for cut.mp4, with the black-bar crop when the source has bars.
+fn cut_post(crop: Option<&str>) -> Vec<&str> {
+    let mut a = vec![];
+    if let Some(c) = crop {
+        a.extend(["-vf", c]);
+    }
+    a.extend(["-c:a", "aac", "cut.mp4"]);
+    a
 }
 
 /// Every clip of this source has been cut: the downloaded audio and listening files go (the analysis stays, so another
@@ -1872,4 +1907,14 @@ fn cc_without_the_api_needs_youtubes_exact_licence() {
     assert!(verify_link(&s, &src, &info("Creative Commons Attribution license (reuse allowed)"), &[]).is_ok());
     assert!(verify_link(&s, &src, &info("Creative Commons, honest"), &[]).is_err());
     assert!(verify_link(&s, &src, &json!({"id": "x", "description": "Creative Commons Attribution license (reuse allowed)"}), &[]).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn black_bars_are_cropped_only_when_they_matter() {
+    let frame = |w: i64, h: i64, x: i64, y: i64| format!("frame:1\nlavfi.cropdetect.w={w}\nlavfi.cropdetect.h={h}\nlavfi.cropdetect.x={x}\nlavfi.cropdetect.y={y}\n");
+    assert_eq!(parse_bars(&frame(1440, 1080, 240, 0)).as_deref(), Some("crop=1440:1080:240:0")); // 4:3 inside 16:9
+    assert_eq!(parse_bars(&frame(1920, 800, 0, 140)).as_deref(), Some("crop=1920:800:0:140")); // letterboxed
+    assert_eq!(parse_bars(&frame(1916, 1080, 2, 0)), None); // a sliver: leave it
+    assert_eq!(parse_bars(""), None);
 }
