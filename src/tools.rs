@@ -83,6 +83,11 @@ pub fn check_clip_url(url: &str) -> Result<&'static str> {
     })
 }
 
+/// YouTube needs a JavaScript runtime for yt-dlp now. Deno is its default; with only Node here, yt-dlp is told to use it.
+pub(crate) fn js_runtime_args() -> Vec<&'static str> {
+    if !crate::on_path("deno") && crate::on_path("node") { vec!["--js-runtimes", "node"] } else { vec![] }
+}
+
 pub(crate) fn yt_dlp(log: &dyn Fn(&str)) -> Result<String> {
     if crate::on_path("yt-dlp") {
         return Ok("yt-dlp".into());
@@ -108,7 +113,7 @@ pub fn download_video(url: &str, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
         "--no-playlist", "--ignore-errors", "-f", format, "--merge-output-format", "mp4", "-o", "source.%(ext)s",
         "--write-info-json", "--write-subs", "--write-auto-subs", "--sub-langs", "en.*,en", "--convert-subs", "srt", "--", url,
     ];
-    let r = run(command(&prog).current_dir(dir).args(args), "yt-dlp");
+    let r = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp");
     if !dir.join("source.mp4").exists() {
         r?;
         bail!("yt-dlp did not produce a video (if this keeps happening, delete {} so a fresh yt-dlp is downloaded)", tools_dir().display());
@@ -469,7 +474,7 @@ pub fn download_for_analysis(url: &str, dir: &Path, log: &dyn Fn(&str)) -> Resul
         "--no-playlist", "-f", "bv*[height<=720]+ba/b[height<=720]/b", "--merge-output-format", "mp4", "-o", "source.%(ext)s",
         "--write-info-json", "--download-sections", "*0-600", "--", url,
     ];
-    let r = run(command(&prog).current_dir(dir).args(args), "yt-dlp");
+    let r = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp");
     if !dir.join("source.mp4").exists() {
         r?;
         bail!("could not download that video (private, age-restricted, or the site changed; try again later)");

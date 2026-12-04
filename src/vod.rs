@@ -249,7 +249,8 @@ fn verify_link(s: &Settings, src: &VodSource, info: &Value, linked: &[String]) -
     let api = if crate::youtube::is_connected() { crate::youtube::video_license(s, id).ok() } else { None };
     let cc = match api {
         Some(l) => l == "creativeCommon",
-        None => info["license"].as_str().is_some_and(|l| l.contains("Creative Commons")),
+        // Without the API, only yt-dlp's licence field (YouTube's own, not the description) counts, and only exactly CC BY.
+        None => info["license"].as_str() == Some("Creative Commons Attribution license (reuse allowed)"),
     };
     if !cc {
         bail!("YouTube does not mark this video Creative Commons (CC BY), so it can't be downloaded as CC");
@@ -963,7 +964,7 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
 
 fn ytdlp(dir: &Path, args: &[&str], log: &dyn Fn(&str)) -> Result<()> {
     let prog = tools::yt_dlp(log)?;
-    run(command(&prog).current_dir(dir).args(args), "yt-dlp").map(|_| ())
+    run(command(&prog).current_dir(dir).args(tools::js_runtime_args()).args(args), "yt-dlp").map(|_| ())
 }
 
 /// yt-dlp arguments for just [start, end] of the video (seconds), up to 1080p, as section.mp4.
@@ -1408,9 +1409,9 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
     let sec = find(dir, "section.").context("yt-dlp did not save that part of the video")?;
     let off = section_offset(start, a, b, media::duration(&dir.join(&sec))?);
     stage(id, 3, 7, &format!("Cutting {} – {}…", hms(start), hms(end)), log);
-    media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &["-c:a", "aac", "cut.mp4"])?;
-    let _ = fs::remove_file(dir.join(sec));
-    Ok(())
+    let cut = media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &["-c:a", "aac", "cut.mp4"]);
+    let _ = fs::remove_file(dir.join(sec)); // also when cutting failed or was cancelled
+    cut
 }
 
 /// Every clip of this source has been cut: the downloaded audio and listening files go (the analysis stays, so another
@@ -1860,4 +1861,15 @@ fn vod_live() {
     assert!(script["description"].as_str().unwrap().contains("Creative Commons"));
     assert!(media::duration(&dir.join("short.mp4")).unwrap() < 60.0 && dir.join("thumbnail.jpg").exists());
     assert_eq!(pipeline::load_state(&ids[0]).unwrap().channel_id, "UCtest");
+}
+
+#[cfg(test)]
+#[test]
+fn cc_without_the_api_needs_youtubes_exact_licence() {
+    let s = Settings::default();
+    let src = VodSource { kind: "url".into(), path_or_url: "https://www.youtube.com/watch?v=x".into(), rights: "ccby".into(), authorized_by: None, channel_id: "UCme".into() };
+    let info = |l: &str| json!({"id": "x", "channel": "Them", "license": l});
+    assert!(verify_link(&s, &src, &info("Creative Commons Attribution license (reuse allowed)"), &[]).is_ok());
+    assert!(verify_link(&s, &src, &info("Creative Commons, honest"), &[]).is_err());
+    assert!(verify_link(&s, &src, &json!({"id": "x", "description": "Creative Commons Attribution license (reuse allowed)"}), &[]).is_err());
 }
