@@ -997,6 +997,17 @@ fn rfc3339(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_https_channel_pictures_are_kept() {
+        use crate::settings::ChannelEntry;
+        let mut list = vec![ChannelEntry { id: "UC1".into(), title: "A".into(), thumb: "https://yt3/a.jpg".into() }];
+        for bad in ["http://yt3/b.jpg", "javascript:alert(1)", "https://yt3/x.jpg\" onerror=\"x"] {
+            let r = serde_json::json!({"items": [{"id": "UC1", "snippet": {"title": "A", "thumbnails": {"default": {"url": bad}}}}]});
+            super::apply_snippets(&mut list, &r);
+            assert_eq!(list[0].thumb, "https://yt3/a.jpg", "{bad}");
+        }
+    }
+
+    #[test]
     fn a_channel_renamed_on_youtube_gets_its_new_name_and_picture() {
         use crate::settings::ChannelEntry;
         let e = |id: &str, title: &str, thumb: &str| ChannelEntry { id: id.into(), title: title.into(), thumb: thumb.into() };
@@ -1494,7 +1505,7 @@ fn apply_snippets(list: &mut [crate::settings::ChannelEntry], resp: &Value) -> b
         let sn = &it["snippet"];
         let title = sn["title"].as_str().unwrap_or("").trim();
         let th = &sn["thumbnails"];
-        let thumb = ["default", "medium", "high"].iter().find_map(|k| th[k]["url"].as_str().filter(|u| !u.is_empty())).unwrap_or("");
+        let thumb = ["default", "medium", "high"].iter().find_map(|k| th[k]["url"].as_str().filter(|u| u.starts_with("https://") && !u.contains(['"', '\'', '<', '>', ' ']))).unwrap_or("");
         if !title.is_empty() && c.title != title {
             c.title = title.to_string();
             changed = true;

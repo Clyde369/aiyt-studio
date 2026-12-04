@@ -2318,7 +2318,7 @@ function drawStrip(list) {
   patchList($('#chanStrip'), [...list.map((c) => {
     const st = c.stats || {};
     const stat = (v, k) => `<span><b>${v == null ? '–' : num(v)}</b> ${k}</span>`;
-    const flag = !c.connected ? '<em>not linked</em>' : (c.error ? '<em class="need" title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
+    const flag = !c.connected ? '<em class="need" title="not signed in to YouTube on this computer">not signed in</em>' : (c.error ? '<em class="need" title="' + esc(c.error) + '">needs attention</em>' : c.autorun ? '<em class="on">auto</em>' : '') + `<em data-cd="${esc(c.id)}"></em>`;
     return [c.id, `<button class="chan-chip${c.selected ? ' sel' : ''}" data-ch="${esc(c.id)}" title="${c.selected ? 'The channel you are on' : 'Switch to ' + esc(c.title)}">
       <span class="dot${c.connected && !c.error && !c.pending ? ' ok' : ''}"></span><b class="name" data-chan-name="${esc(c.id)}">${esc(c.title || c.id)}</b>
       ${stat(st.subs, 'subs')}${stat(st.views, 'views')}${stat(st.likes, 'likes')}${flag}</button>`];
