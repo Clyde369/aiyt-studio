@@ -471,7 +471,7 @@ async fn reupload(app: AppHandle, id: String) -> Res<()> {
     blocking(move || {
         let st = pipeline::load_state(&id)?;
         anyhow::ensure!(!st.video_id.is_empty(), "this short is not on YouTube yet: upload it from the Library");
-        anyhow::ensure!(pipeline::job_dir(&id)?.join("short.mp4").exists(), "its video file is no longer on this PC: add the video again");
+        anyhow::ensure!(pipeline::job_dir(&id)?.join("short.mp4").exists(), "its video file is no longer on this computer: add the video again");
         anyhow::ensure!(removed_on_youtube(&id), "YouTube still has this video. Delete it in YouTube Studio first, wait a minute and press this again");
         ledger::forget(&id)?;
         let mut st = pipeline::load_state(&id)?;
@@ -822,7 +822,7 @@ async fn setup_gpu_voice(app: AppHandle) -> Res<()> {
         let _done = Done;
         let log = logger(app);
         if !on_path("nvidia-smi") {
-            anyhow::bail!("no NVIDIA GPU driver found on this PC");
+            anyhow::bail!("no NVIDIA GPU driver found on this computer");
         }
         tools::tts_engine(&log, true)?;
         tools::setup_cuda(&log)
@@ -3379,7 +3379,9 @@ async fn launch_channel(app: AppHandle) -> Res<String> {
             .filter_map(|k| k.as_str())
             .map(|k| if k.contains(' ') { format!("\"{}\"", k.replace('"', "")) } else { k.to_string() })
             .collect();
-        youtube::apply_branding(&s, kit["description"].as_str().unwrap_or(""), &kw.join(" "), Some(brand_dir().join("banner.jpg").as_path()))?;
+        for w in youtube::apply_branding(&s, kit["description"].as_str().unwrap_or(""), &kw.join(" "), Some(brand_dir().join("banner.jpg").as_path()))? {
+            log(&w);
+        }
         for p in kit["pillars"].as_array().into_iter().flatten() {
             if let Some(t) = p["name"].as_str() {
                 let _ = youtube::create_playlist(&s, t, p["why"].as_str().unwrap_or(""));
@@ -3508,7 +3510,7 @@ async fn apply_brand(description: String, keywords: Vec<String>, banner: bool, p
             .map(|k| if k.contains(' ') { format!("\"{k}\"") } else { k })
             .collect();
         let b = brand_dir().join("banner.jpg");
-        youtube::apply_branding(&s, &description, &kw.join(" "), banner.then_some(b.as_path()))?;
+        let warnings = youtube::apply_branding(&s, &description, &kw.join(" "), banner.then_some(b.as_path()))?;
         // One public playlist per content pillar, so the channel page has organised sections from day one.
         let mut made = 0;
         for p in &playlists {
@@ -3523,7 +3525,8 @@ async fn apply_brand(description: String, keywords: Vec<String>, banner: bool, p
             s.niche_query.clear(); // re-derived from the new profile
             s.save()?;
         }
-        Ok(format!("Channel updated{}", if made > 0 { format!(", {made} playlists created") } else { String::new() }))
+        let warn: String = warnings.iter().map(|w| format!(". {}", w.trim_end_matches('.'))).collect();
+        Ok(format!("Channel updated{}{warn}", if made > 0 { format!(", {made} playlists created") } else { String::new() }))
     })
     .await
 }

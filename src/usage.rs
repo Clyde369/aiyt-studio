@@ -175,7 +175,7 @@ pub fn summary(s: &Settings, fresh: bool) -> Value {
         let (calls_day, tok_day) = tokens(p, 86400);
         let (calls_week, tok_week) = tokens(p, 7 * 86400);
         let estimate = match (p, used, per_short.get(p)) {
-            ("ollama", ..) => json!("Unlimited (runs on this PC)"),
+            ("ollama", ..) => json!("Unlimited (runs on this computer)"),
             ("gemini", ..) if s.gemini_key.trim().is_empty() => json!("Add a Gemini key"),
             ("gemini", ..) => json!("Free keys have daily request limits; Google does not report what is left"),
             (_, Some(u), Some(per)) => json!(((100.0 - u) / per).floor().max(0.0) as u64),

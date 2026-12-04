@@ -61,7 +61,7 @@ pub fn voice(s: &Settings, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
                 crate::tools::kokoro_model(log)?; // a Mac making shorts while the PC is off sets Kokoro up once
             }
             if engine == "kokoro" && crate::tools::kokoro_ready().is_none() {
-                bail!("the Kokoro voice {} is not set up on this PC yet. Press ▶ next to Voice to set it up (one 130 MB download, then it runs fully on this PC), or pick another voice in the Voice list", s.kokoro_voice);
+                bail!("the Kokoro voice {} is not set up on this computer yet. Press ▶ next to Voice to set it up (one 130 MB download, then it runs fully on this computer), or pick another voice in the Voice list", s.kokoro_voice);
             }
             if engine == "kokoro" && !crate::tools::KOKORO_VOICES.contains(&s.kokoro_voice.as_str()) {
                 bail!("the Kokoro voice '{}' does not exist; pick one in Settings → Voice & sound", s.kokoro_voice);

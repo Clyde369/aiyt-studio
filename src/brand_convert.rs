@@ -99,12 +99,62 @@ fn concept(root: &Path, cid: &str, id: &str) -> Result<Value> {
     }
     Ok(v)
 }
+/// Every string in a concept field (a string or an array of strings), lowercased.
+fn texts(v: &Value, keys: &[&str]) -> String {
+    let mut out = String::new();
+    for k in keys {
+        match &v[*k] {
+            Value::String(t) => out.push_str(t),
+            Value::Array(a) => a.iter().filter_map(Value::as_str).for_each(|t| {
+                out.push_str(t);
+                out.push(' ');
+            }),
+            _ => {}
+        }
+        out.push(' ');
+    }
+    out.to_lowercase()
+}
 fn flags(v: &Value) -> Vec<String> {
-    let text = format!("{} {}", v["names"], v["handles"]).to_lowercase();
+    // Names and handles run words together (@epicgamesfan), so any occurrence counts there.
+    let short = texts(v, &["names", "handles"]);
+    // Prose is checked word by word ("twitchy" is not Twitch).
+    let words: String = texts(v, &["about", "promise", "series", "keywords"])
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let words = format!(" {} ", words.split_whitespace().collect::<Vec<_>>().join(" "));
     MARKS
         .iter()
-        .filter(|m| text.contains(**m))
+        .filter(|m| {
+            short.contains(**m)
+                || short.contains(&m.replace(' ', ""))
+                || words.contains(&format!(" {m} "))
+        })
         .map(|m| format!("Review official mark: {m}"))
+        .collect()
+}
+/// Avatar initials from the concept's chosen name: the first letter of its first two words.
+fn initials(name: &str) -> String {
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let out: String = words
+        .by_ref()
+        .take(2)
+        .filter_map(|w| w.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect();
+    if out.is_empty() { "TV".into() } else { out }
+}
+/// Keywords as YouTube may echo them back: case, quotes, order and repeats do not matter.
+fn keyword_set(v: &Value) -> std::collections::BTreeSet<String> {
+    v.as_str()
+        .unwrap_or("")
+        .to_lowercase()
+        .replace(['"', '\'', ','], " ")
+        .split_whitespace()
+        .map(String::from)
         .collect()
 }
 
@@ -146,8 +196,10 @@ impl Branding for YouTube {
         if !url.starts_with("https://") {
             bail!("branding image URL is not HTTPS");
         }
+        // JPEG/PNG only: a WebP copy could not be uploaded again, and is rejected as a backup.
         let mut r = ureq::get(url)
             .timeout(std::time::Duration::from_secs(30))
+            .set("Accept", "image/jpeg,image/png;q=0.9")
             .call()
             .map_err(llm::http_err)?
             .into_reader();
@@ -183,18 +235,67 @@ fn backup(root: &Path, id: &str, api: &dyn Branding) -> Result<Value> {
         None
     };
     let mut images = json!({});
-    for field in ["banner", "avatar"] {
-        if let Some(url) = before[field].as_str().filter(|x| !x.is_empty()) {
-            let path = dir.join(format!("{field}.image"));
-            images[field] = match api.download(url, &path) {
-                Ok(()) => json!({"path": path, "saved": true}),
+    images["banner"] = match before["banner"].as_str().filter(|x| !x.is_empty()) {
+        None => json!({"saved": false, "none": true, "detail": "the channel had no banner; none to back up"}),
+        Some(url) => {
+            let path = dir.join("banner.image");
+            match api
+                .download(&full_size_banner(url), &path)
+                .and_then(|_| restorable_banner(&fs::read(&path)?))
+            {
+                Ok((w, h)) => json!({"path": path, "saved": true, "width": w, "height": h}),
                 Err(e) => json!({"saved": false, "error": e.to_string()}),
-            };
+            }
         }
+    };
+    if let Some(url) = before["avatar"].as_str().filter(|x| !x.is_empty()) {
+        let path = dir.join("avatar.image");
+        images["avatar"] = match api.download(url, &path) {
+            Ok(()) => json!({"path": path, "saved": true}),
+            Err(e) => json!({"saved": false, "error": e.to_string()}),
+        };
     }
     let v = json!({"backupId": bid, "channelId": id, "profile": local, "youtube": before, "images": images});
     save(&root.join("convert").join(format!("{bid}.json")), &v)?;
     Ok(v)
+}
+/// The banner URL at full size. Google's image hosts take a size option after the last "=" of the path; the API's
+/// bannerExternalUrl can be a smaller rendition, and a small copy could not be uploaded again.
+fn full_size_banner(url: &str) -> String {
+    let (base, query) = url.split_at(url.find('?').unwrap_or(url.len()));
+    let host = base
+        .strip_prefix("https://")
+        .and_then(|r| r.split('/').next())
+        .unwrap_or("");
+    if !(host.ends_with(".googleusercontent.com") || host.ends_with(".ggpht.com")) {
+        return url.into();
+    }
+    let slash = base.rfind('/').unwrap_or(0);
+    let base = match base[slash..].find('=') {
+        Some(eq) => &base[..slash + eq],
+        None => base,
+    };
+    format!("{base}=w2560{query}")
+}
+/// A saved banner that YouTube would accept again: JPEG or PNG, at most 6 MiB, at least 2048x1152.
+fn restorable_banner(bytes: &[u8]) -> Result<(u32, u32)> {
+    youtube::banner_mime(bytes)?;
+    let (w, h) = image_dimensions(bytes)?;
+    if w < 2048 || h < 1152 {
+        bail!("the saved copy is only {w}x{h}; YouTube needs at least 2048x1152 to restore it");
+    }
+    Ok((w, h))
+}
+/// Why the old banner cannot be replaced safely, if it cannot.
+fn banner_unprotected(b: &Value) -> Option<String> {
+    let img = &b["images"]["banner"];
+    if img["saved"] == true || img["none"] == true {
+        return None;
+    }
+    Some(format!(
+        "not changed: the current banner could not be backed up ({}), so replacing it could lose it. Save a copy from YouTube Studio first, or leave the banner unselected",
+        img["error"].as_str().unwrap_or("no saved copy")
+    ))
 }
 fn item(scope: &str, field: &str, status: &str, detail: &str) -> Value {
     json!({"scope":scope,"field":field,"status":status,"detail":detail})
@@ -221,6 +322,75 @@ fn restore_profile(root: &Path, b: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Turns this channel's publication gates off. An unreadable profile already loads as the defaults (publishing on),
+/// so it is replaced by the defaults with publishing off; the backup keeps its exact bytes.
+fn disable_publishing_file(root: &Path) -> Result<()> {
+    let p = root.join("profile.json");
+    let mut profile = match read(&p) {
+        Ok(v) if v.is_object() => v,
+        _ => serde_json::to_value(settings::ChannelProfile::default())?,
+    };
+    disable_publishing(&mut profile);
+    save(&p, &profile)
+}
+/// Whether this channel publishes, as the app will read it (a missing or unreadable profile loads as the defaults).
+fn publishing_on(root: &Path) -> bool {
+    let p: settings::ChannelProfile = fs::read_to_string(root.join("profile.json"))
+        .ok()
+        .and_then(|x| serde_json::from_str(&x).ok())
+        .unwrap_or_default();
+    p.auto_publish || p.pilot_on == Some(true)
+}
+/// Read-back check for one field. `before` is the value before this write; `sent` is what was written.
+fn verify_field(field: &str, before: &Value, sent: &Value, after: &Value) -> (bool, String) {
+    let ok = match field {
+        // The insert's URL and bannerExternalUrl differ by design: a new, non-empty URL is the evidence.
+        "banner" => after.as_str().is_some_and(|a| !a.is_empty()) && after != before,
+        "keywords" => keyword_set(sent) == keyword_set(after),
+        _ => {
+            let norm = |v: &Value| v.as_str().unwrap_or("").replace("\r\n", "\n").trim().to_string();
+            norm(sent) == norm(after)
+        }
+    };
+    let detail = match (field, ok) {
+        ("banner", true) => "upload succeeded; YouTube now shows a new banner",
+        ("banner", false) => "upload succeeded, but YouTube still shows the old banner (it can take a while); check Studio",
+        (_, true) => "read back from YouTube",
+        (_, false) => "update returned success, read-back did not match",
+    };
+    (ok, detail.into())
+}
+/// Always runs once a remote write may have happened: records an early stop, turns publishing off after any
+/// failure, reads the real publishing state and saves the report.
+fn finish(
+    root: &Path,
+    id: &str,
+    mut report: Value,
+    mut rows: Vec<Value>,
+    mut ok: bool,
+    res: Result<()>,
+    saves: &[PathBuf],
+) -> Result<Value> {
+    if let Err(e) = res {
+        ok = false;
+        rows.push(item("local", "error", "failed", &format!("stopped early: {e:#}")));
+    }
+    if !ok {
+        rows.push(match disable_publishing_file(root) {
+            Ok(()) => item("local", "publishing", "applied-verified", "publishing gates disabled after a partial failure"),
+            Err(e) => item("local", "publishing", "failed", &format!("could not turn publishing off: {e:#}")),
+        });
+    }
+    report["ok"] = ok.into();
+    report["publishing"] = publishing_on(root).into();
+    report["channelId"] = id.into();
+    report["fields"] = rows.into();
+    report["studioUrl"] = studio(id).into();
+    for path in saves {
+        save(path, &report)?;
+    }
+    Ok(report)
+}
 fn apply(
     root: &Path,
     id: &str,
@@ -238,10 +408,11 @@ fn apply(
         bail!("select valid fields");
     }
     if !flags(c).is_empty() {
-        bail!("name/handle contains an official mark; regenerate before applying");
+        bail!("the concept contains an official mark; regenerate before applying");
     }
     verify_target(id, &approved.confirm_channel_id, &api.snapshot()?)?;
     let b = backup(root, id, api)?;
+    let bid = b["backupId"].as_str().context("backup missing id")?;
     let dir = root
         .join("convert/concepts")
         .join(c["id"].as_str().context("concept missing id")?);
@@ -259,12 +430,39 @@ fn apply(
     )?;
     let mut rows = Vec::new();
     let mut ok = true;
+    let res = apply_fields(root, id, c, approved, api, &b, &dir, &mut rows, &mut ok);
+    finish(
+        root,
+        id,
+        json!({"backupId": bid, "exportDir": export}),
+        rows,
+        ok,
+        res,
+        // Per backup as well: rollback only undoes what this apply recorded as written.
+        &[
+            root.join("convert/last-brand-result.json"),
+            root.join("convert").join(format!("{bid}-apply.json")),
+        ],
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn apply_fields(
+    root: &Path,
+    id: &str,
+    c: &Value,
+    approved: &Approved,
+    api: &dyn Branding,
+    b: &Value,
+    dir: &Path,
+    rows: &mut Vec<Value>,
+    ok: &mut bool,
+) -> Result<()> {
     for field in &approved.fields {
         match field.as_str() {
             "local" => {
                 let p = root.join("profile.json");
                 let mut profile = if p.exists() {
-                    read(&p)?
+                    read(&p).context("the local profile is unreadable")?
                 } else {
                     serde_json::to_value(settings::ChannelProfile::default())?
                 };
@@ -281,12 +479,21 @@ fn apply(
                         "profile saved; publishing off",
                     )),
                     Err(e) => {
-                        ok = false;
+                        *ok = false;
                         rows.push(item("local", field, "failed", &e.to_string()));
                     }
                 }
             }
             "description" | "keywords" | "banner" => {
+                if field == "banner" {
+                    if let Some(why) = banner_unprotected(b) {
+                        *ok = false;
+                        let mut row = item("youtube", field, "refused", &why);
+                        row["changed"] = false.into();
+                        rows.push(row);
+                        continue;
+                    }
+                }
                 let value = match field.as_str() {
                     "description" => c["about"].clone(),
                     "keywords" => c["keywords"].clone(),
@@ -299,7 +506,7 @@ fn apply(
                     .and_then(|_| api.update(field, &value, &dir.join("banner.jpg")));
                 match result {
                     Err(e) => {
-                        ok = false;
+                        *ok = false;
                         let mut row = item("youtube", field, "failed", &e.to_string());
                         match api.snapshot() {
                             Ok(after) if after["channelId"] == id => {
@@ -317,23 +524,22 @@ fn apply(
                         }
                         rows.push(row);
                     }
-                    Ok(expected) => match api.snapshot() {
-                        Ok(v) if v["channelId"] == id && v[field] == expected => rows.push(item(
+                    Ok(sent) => {
+                        let (verified, detail) = match api.snapshot() {
+                            Ok(v) if v["channelId"] == id => {
+                                verify_field(field, &b["youtube"][field], &sent, &v[field])
+                            }
+                            Ok(_) => (false, "OAuth channel changed before read-back".into()),
+                            Err(e) => (false, format!("update returned success; read-back failed: {e}")),
+                        };
+                        *ok &= verified;
+                        rows.push(item(
                             "youtube",
                             field,
-                            "applied-verified",
-                            "read back from YouTube",
-                        )),
-                        _ => {
-                            ok = false;
-                            rows.push(item(
-                                "youtube",
-                                field,
-                                "applied-unverified",
-                                "update returned success, read-back did not match",
-                            ));
-                        }
-                    },
+                            if verified { "applied-verified" } else { "applied-unverified" },
+                            &detail,
+                        ));
+                    }
                 }
             }
             _ => rows.push(item(
@@ -344,28 +550,7 @@ fn apply(
             )),
         }
     }
-    // A partial remote write never enables publishing; turn existing local publication gates off too.
-    if !ok {
-        let p = root.join("profile.json");
-        let mut profile = if p.exists() {
-            read(&p)?
-        } else {
-            serde_json::to_value(settings::ChannelProfile::default())?
-        };
-        disable_publishing(&mut profile);
-        save(&p, &profile)?;
-        if !rows.iter().any(|r| r["field"] == "local") {
-            rows.push(item(
-                "local",
-                "publishing",
-                "applied-verified",
-                "publishing gates disabled after partial failure",
-            ));
-        }
-    }
-    let report = json!({"ok":ok,"publishing":false,"channelId":id,"backupId":b["backupId"],"fields":rows,"studioUrl":studio(id),"exportDir":export});
-    save(&root.join("convert/last-brand-result.json"), &report)?;
-    Ok(report)
+    Ok(())
 }
 
 fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
@@ -542,7 +727,7 @@ fn generate(id: &str, d: Direction) -> Result<Value> {
                 .chars()
                 .take(70)
                 .collect(),
-            initials: if i == 0 { "FL" } else { "QM" }.into(),
+            initials: initials(c["names"][0].as_str().unwrap_or("Frame Ledger")),
             primary: c["palette"][0].as_str().unwrap_or("#3dbaa8").into(),
             secondary: c["palette"][1].as_str().unwrap_or("#243b64").into(),
             niche: format!(
@@ -660,6 +845,20 @@ fn rollback(root: &Path, id: &str, backup_id: &str, api: &dyn Branding) -> Resul
     if b["channelId"] != id {
         bail!("backup belongs to another channel");
     }
+    // Only what the matching apply wrote is undone remotely (a write whose read-back showed a change counts too).
+    let report = read(&root.join("convert").join(format!("{backup_id}-apply.json"))).ok();
+    let written: Vec<String> = report
+        .as_ref()
+        .and_then(|r| r["fields"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|f| {
+            f["scope"] == "youtube"
+                && (f["status"].as_str().is_some_and(|s| s.starts_with("applied-"))
+                    || f["changed"] == true)
+        })
+        .filter_map(|f| f["field"].as_str().map(String::from))
+        .collect();
     // Local recovery remains possible while signed out/offline. Never remotely write without identity verification.
     if api
         .snapshot()
@@ -689,38 +888,80 @@ fn rollback(root: &Path, id: &str, backup_id: &str, api: &dyn Branding) -> Resul
         "restored saved profile",
     )];
     let mut ok = true;
+    let res = rollback_fields(id, api, &b, report.is_some(), &written, &mut rows, &mut ok);
+    finish(
+        root,
+        id,
+        json!({"backupId": backup_id}),
+        rows,
+        ok,
+        res,
+        &[root.join("convert/last-rollback-result.json")],
+    )
+}
+fn rollback_fields(
+    id: &str,
+    api: &dyn Branding,
+    b: &Value,
+    applied: bool,
+    written: &[String],
+    rows: &mut Vec<Value>,
+    ok: &mut bool,
+) -> Result<()> {
+    let banner = &b["images"]["banner"];
     for field in ["description", "keywords", "banner"] {
-        let value = &b["youtube"][field];
-        let result = api
-            .snapshot()
-            .and_then(|v| verify_target(id, id, &v))
-            .and_then(|_| {
-                api.update(
-                    field,
-                    value,
-                    Path::new(b["images"]["banner"]["path"].as_str().unwrap_or("")),
-                )
-            });
-        match result {
-            Ok(expected) => match api.snapshot() {
-                Ok(v) if v["channelId"] == id && v[field] == expected => rows.push(item(
+        if !written.iter().any(|w| w == field) {
+            let why = if applied {
+                "not written by that apply; left as it is"
+            } else {
+                "no apply was recorded for this backup; left as it is"
+            };
+            rows.push(item("youtube", field, "skipped", why));
+            continue;
+        }
+        if field == "banner" && banner["saved"] != true {
+            if banner["none"] == true {
+                rows.push(item(
                     "youtube",
                     field,
-                    "applied-verified",
-                    "restored and read back",
-                )),
-                _ => {
-                    ok = false;
-                    rows.push(item(
-                        "youtube",
-                        field,
-                        "applied-unverified",
-                        "restoration read-back failed",
-                    ));
-                }
-            },
+                    "studio-step",
+                    "the channel had no banner before; remove the new one in YouTube Studio (the API cannot remove a banner)",
+                ));
+            } else {
+                *ok = false;
+                rows.push(item(
+                    "youtube",
+                    field,
+                    "failed",
+                    "no saved copy of the old banner; restore it in YouTube Studio",
+                ));
+            }
+            continue;
+        }
+        let value = &b["youtube"][field];
+        let art = Path::new(banner["path"].as_str().unwrap_or(""));
+        let result = api.snapshot().and_then(|current| {
+            verify_target(id, id, &current)?;
+            let sent = api.update(field, value, art)?;
+            Ok((current, sent))
+        });
+        match result {
+            Ok((current, sent)) => {
+                let (verified, detail) = match api.snapshot() {
+                    // The banner counts as restored once YouTube shows a different one than just before.
+                    Ok(v) if v["channelId"] == id => verify_field(field, &current[field], if field == "banner" { &sent } else { value }, &v[field]),
+                    _ => (false, "restoration read-back failed".into()),
+                };
+                *ok &= verified;
+                rows.push(item(
+                    "youtube",
+                    field,
+                    if verified { "applied-verified" } else { "applied-unverified" },
+                    &if verified { format!("restored; {detail}") } else { detail },
+                ));
+            }
             Err(e) => {
-                ok = false;
+                *ok = false;
                 rows.push(item("youtube", field, "failed", &e.to_string()));
             }
         }
@@ -733,21 +974,7 @@ fn rollback(root: &Path, id: &str, backup_id: &str, api: &dyn Branding) -> Resul
             "restore from backup in Studio; not applied",
         ));
     }
-    if !ok && root.join("profile.json").exists() {
-        let p = root.join("profile.json");
-        let mut v = read(&p)?;
-        disable_publishing(&mut v);
-        save(&p, &v)?;
-        rows.push(item(
-            "local",
-            "publishing",
-            "applied-verified",
-            "publishing gates disabled after partial rollback",
-        ));
-    }
-    Ok(
-        json!({"ok":ok,"publishing":false,"channelId":id,"backupId":backup_id,"fields":rows,"studioUrl":studio(id)}),
-    )
+    Ok(())
 }
 
 async fn run<F>(id: String, f: F) -> Result<Value, String>
@@ -769,20 +996,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b
+    }
+    /// Mocked YouTube. Like the real API, the banner insert reports one URL and the channel later reads back another.
     struct Mock {
         state: RefCell<Value>,
         calls: RefCell<Vec<String>>,
+        downloads: RefCell<Vec<String>>,
         fail: Option<&'static str>,
+        /// What the old banner downloads as; None fails the download.
+        old_banner: Option<Vec<u8>>,
+        /// false: the insert succeeds but YouTube keeps showing the old banner.
+        banner_sticks: bool,
+        /// How YouTube echoes keywords back (None: as sent).
+        keyword_echo: Option<&'static str>,
+        inserts: Cell<u32>,
     }
     impl Mock {
         fn new() -> Self {
             Self {
                 state: RefCell::new(
-                    json!({"channelId":"UC_test","title":"Before","description":"old","keywords":"old","banner":"https://example.test/old-banner","avatar":""}),
+                    json!({"channelId":"UC_test","title":"Before","description":"old","keywords":"old","banner":"https://yt3.googleusercontent.com/old-banner=w1060-fcrop64=1","avatar":""}),
                 ),
                 calls: RefCell::new(vec![]),
+                downloads: RefCell::new(vec![]),
                 fail: None,
+                old_banner: Some(png(2560, 1440)),
+                banner_sticks: true,
+                keyword_echo: None,
+                inserts: Cell::new(0),
             }
         }
     }
@@ -795,24 +1042,38 @@ mod tests {
             if self.fail == Some(f) {
                 bail!("mock update refused");
             }
-            let expected = if f == "banner" {
+            if f == "banner" {
                 if !art.is_file() {
                     bail!("no saved banner image");
                 }
-                json!("https://example.test/banner")
-            } else {
-                v.clone()
+                let n = self.inserts.get() + 1;
+                self.inserts.set(n);
+                if self.banner_sticks {
+                    self.state.borrow_mut()["banner"] =
+                        format!("https://yt3.googleusercontent.com/read-back-{n}").into();
+                }
+                return Ok(json!(format!("https://yt3.ggpht.com/insert-returned-{n}")));
+            }
+            self.state.borrow_mut()[f] = match (f, self.keyword_echo) {
+                ("keywords", Some(echo)) => echo.into(),
+                _ => v.clone(),
             };
-            self.state.borrow_mut()[f] = expected.clone();
-            Ok(expected)
+            Ok(v.clone())
         }
-        fn download(&self, _: &str, dest: &Path) -> Result<()> {
-            fs::write(dest, b"mock downloaded art")?;
+        fn download(&self, url: &str, dest: &Path) -> Result<()> {
+            self.downloads.borrow_mut().push(url.into());
+            match &self.old_banner {
+                Some(b) => fs::write(dest, b)?,
+                None => bail!("mock download failed"),
+            }
             Ok(())
         }
     }
     fn fixture() -> (PathBuf, Value) {
-        let root = std::env::temp_dir().join(format!("aiyt-brand-test-{}", stamp()));
+        // stamp() is only microsecond-precise on macOS; parallel tests need their own folders.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("aiyt-brand-test-{}-{}-{n}", std::process::id(), stamp()));
         fs::create_dir_all(&root).unwrap();
         save(
             &root.join("convert/brand-lock.json"),
@@ -835,7 +1096,7 @@ mod tests {
         let dir = root.join("convert/concepts/test-concept");
         save(&dir.join("concept.json"), &c).unwrap();
         fs::write(dir.join("avatar.png"), b"mock art").unwrap();
-        fs::write(dir.join("banner.jpg"), b"mock art").unwrap();
+        fs::write(dir.join("banner.jpg"), png(2560, 1440)).unwrap();
         (root, c)
     }
     fn approved(fields: &[&str]) -> Approved {
@@ -843,6 +1104,14 @@ mod tests {
             fields: fields.iter().map(|s| s.to_string()).collect(),
             confirm_channel_id: "UC_test".into(),
         }
+    }
+    fn row<'a>(r: &'a Value, field: &str) -> &'a Value {
+        r["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["field"] == field)
+            .unwrap_or_else(|| panic!("no {field} row in {r}"))
     }
     #[test]
     fn wrong_confirmation_refuses_without_writes() {
@@ -897,14 +1166,94 @@ mod tests {
         assert_eq!(r["fields"][2]["status"], "studio-step");
         assert_eq!(r["fields"][3]["field"], "publishing");
         assert_eq!(api.state.borrow()["description"], c["about"]);
-        assert_eq!(
-            api.state.borrow()["banner"],
-            "https://example.test/old-banner"
+        assert!(
+            api.state.borrow()["banner"]
+                .as_str()
+                .unwrap()
+                .contains("old-banner")
         );
         let p = read(&root.join("profile.json")).unwrap();
         assert_eq!(p["auto_publish"], false);
         assert_eq!(p["pilot_on"], false);
         assert_eq!(p["custom"], "preserve");
+    }
+    #[test]
+    fn banner_verified_by_change_not_by_matching_the_insert_url() {
+        let (root, c) = fixture();
+        let api = Mock::new();
+        let r = apply(&root, "UC_test", &c, &approved(&["banner"]), &api).unwrap();
+        assert_eq!(row(&r, "banner")["status"], "applied-verified", "{r}");
+        assert_eq!(r["ok"], true);
+        // Insert reported a ggpht URL; the channel shows a different googleusercontent URL. Still verified.
+        assert!(api.state.borrow()["banner"].as_str().unwrap().contains("read-back-1"));
+    }
+    #[test]
+    fn banner_unchanged_on_read_back_is_unverified() {
+        let (root, c) = fixture();
+        let mut api = Mock::new();
+        api.banner_sticks = false;
+        let r = apply(&root, "UC_test", &c, &approved(&["banner"]), &api).unwrap();
+        assert_eq!(row(&r, "banner")["status"], "applied-unverified");
+        assert_eq!(r["ok"], false);
+        assert_eq!(api.inserts.get(), 1, "never re-uploaded or reverted");
+    }
+    #[test]
+    fn banner_refused_when_old_banner_not_backed_up_other_fields_proceed() {
+        let cases: [Option<Vec<u8>>; 3] = [
+            None,                     // download failed
+            Some(png(1060, 175)),     // small rendition
+            Some(b"RIFF0000WEBPVP8 ".to_vec()), // not JPEG/PNG
+        ];
+        for old in cases {
+            let (root, c) = fixture();
+            let mut api = Mock::new();
+            api.old_banner = old;
+            let r = apply(&root, "UC_test", &c, &approved(&["description", "banner"]), &api).unwrap();
+            assert_eq!(row(&r, "description")["status"], "applied-verified");
+            let b = row(&r, "banner");
+            assert_eq!(b["status"], "refused");
+            assert_eq!(b["changed"], false);
+            assert!(b["detail"].as_str().unwrap().contains("could not be backed up"));
+            assert_eq!(*api.calls.borrow(), ["description"], "no banner upload");
+            assert_eq!(r["ok"], false);
+            assert_eq!(r["publishing"], false);
+        }
+    }
+    #[test]
+    fn channel_without_a_banner_records_none_to_back_up_and_may_get_one() {
+        let (root, c) = fixture();
+        let api = Mock::new();
+        api.state.borrow_mut()["banner"] = "".into();
+        let r = apply(&root, "UC_test", &c, &approved(&["banner"]), &api).unwrap();
+        assert_eq!(row(&r, "banner")["status"], "applied-verified");
+        let b = read(&root.join("convert").join(format!("{}.json", r["backupId"].as_str().unwrap()))).unwrap();
+        assert_eq!(b["images"]["banner"]["none"], true);
+        assert!(b["images"]["banner"]["detail"].as_str().unwrap().contains("none to back up"));
+        assert!(api.downloads.borrow().is_empty());
+        // Rolling back cannot remove a banner through the API: a Studio step, not a re-upload.
+        let rb = rollback(&root, "UC_test", r["backupId"].as_str().unwrap(), &api).unwrap();
+        assert_eq!(row(&rb, "banner")["status"], "studio-step");
+        assert_eq!(api.inserts.get(), 1);
+    }
+    #[test]
+    fn backup_asks_for_the_full_size_banner() {
+        let (root, _) = fixture();
+        let api = Mock::new();
+        let b = backup(&root, "UC_test", &api).unwrap();
+        assert_eq!(
+            api.downloads.borrow()[0],
+            "https://yt3.googleusercontent.com/old-banner=w2560"
+        );
+        assert_eq!(b["images"]["banner"]["saved"], true);
+        assert_eq!(b["images"]["banner"]["width"], 2560);
+        assert_eq!(
+            full_size_banner("https://yt3.ggpht.com/abc"),
+            "https://yt3.ggpht.com/abc=w2560"
+        );
+        assert_eq!(
+            full_size_banner("https://example.test/a=b/banner.jpg"),
+            "https://example.test/a=b/banner.jpg"
+        );
     }
     #[test]
     fn studio_fields_are_exported_never_applied() {
@@ -929,40 +1278,129 @@ mod tests {
         );
     }
     #[test]
-    fn backup_and_rollback_restore_exact_local_bytes() {
+    fn backup_and_rollback_restore_exact_local_bytes_and_report_real_publishing() {
         let (root, c) = fixture();
         let original = fs::read(root.join("profile.json")).unwrap();
         let api = Mock::new();
-        let b = backup(&root, "UC_test", &api).unwrap();
-        apply(&root, "UC_test", &c, &approved(&["local"]), &api).unwrap();
+        let r = apply(&root, "UC_test", &c, &approved(&["local", "description"]), &api).unwrap();
+        assert_eq!(r["publishing"], false);
         assert_ne!(original, fs::read(root.join("profile.json")).unwrap());
-        let result = rollback(&root, "UC_test", b["backupId"].as_str().unwrap(), &api).unwrap();
-        assert_eq!(result["ok"], true);
+        let result = rollback(&root, "UC_test", r["backupId"].as_str().unwrap(), &api).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
         assert_eq!(original, fs::read(root.join("profile.json")).unwrap());
         assert_eq!(api.state.borrow()["description"], "old");
+        // The restored profile publishes again, and the report says so.
+        assert_eq!(result["publishing"], true);
+        assert!(root.join("convert/last-rollback-result.json").exists());
+    }
+    #[test]
+    fn rollback_only_undoes_fields_the_apply_wrote() {
+        let (root, c) = fixture();
+        let mut api = Mock::new();
+        api.fail = Some("keywords");
+        let r = apply(&root, "UC_test", &c, &approved(&["description", "keywords"]), &api).unwrap();
+        assert_eq!(row(&r, "keywords")["status"], "failed");
+        api.fail = None;
+        api.calls.borrow_mut().clear();
+        let rb = rollback(&root, "UC_test", r["backupId"].as_str().unwrap(), &api).unwrap();
+        assert_eq!(*api.calls.borrow(), ["description"]);
+        assert_eq!(row(&rb, "keywords")["status"], "skipped");
+        assert_eq!(row(&rb, "banner")["status"], "skipped");
+        assert_eq!(api.inserts.get(), 0, "no needless banner re-upload");
+        // A plain backup with no apply undoes nothing remotely.
+        let b = backup(&root, "UC_test", &api).unwrap();
+        api.calls.borrow_mut().clear();
+        let rb = rollback(&root, "UC_test", b["backupId"].as_str().unwrap(), &api).unwrap();
+        assert!(api.calls.borrow().is_empty());
+        assert!(row(&rb, "description")["detail"].as_str().unwrap().contains("no apply"));
+    }
+    #[test]
+    fn rollback_reuploads_the_saved_banner_and_verifies_by_change() {
+        let (root, c) = fixture();
+        let api = Mock::new();
+        let r = apply(&root, "UC_test", &c, &approved(&["banner"]), &api).unwrap();
+        let rb = rollback(&root, "UC_test", r["backupId"].as_str().unwrap(), &api).unwrap();
+        assert_eq!(row(&rb, "banner")["status"], "applied-verified", "{rb}");
+        assert_eq!(api.inserts.get(), 2);
+        assert_eq!(row(&rb, "description")["status"], "skipped");
     }
     #[test]
     fn rollback_keeps_local_recovery_available_when_oauth_changes() {
         let (root, c) = fixture();
         let api = Mock::new();
-        let b = backup(&root, "UC_test", &api).unwrap();
-        apply(&root, "UC_test", &c, &approved(&["local"]), &api).unwrap();
+        let r = apply(&root, "UC_test", &c, &approved(&["local", "description"]), &api).unwrap();
         api.state.borrow_mut()["channelId"] = "UC_other".into();
-        let result = rollback(&root, "UC_test", b["backupId"].as_str().unwrap(), &api).unwrap();
+        let before = api.calls.borrow().len();
+        let result = rollback(&root, "UC_test", r["backupId"].as_str().unwrap(), &api).unwrap();
         assert_eq!(result["ok"], false);
-        assert!(api.calls.borrow().is_empty());
+        assert_eq!(api.calls.borrow().len(), before, "no remote write to the wrong channel");
         let local = read(&root.join("profile.json")).unwrap();
         assert_eq!(local["channel_about"], "old local");
         assert_eq!(local["auto_publish"], false);
+        assert_eq!(result["publishing"], false);
+    }
+    #[test]
+    fn error_after_a_remote_write_still_saves_report_and_turns_publishing_off() {
+        let (root, c) = fixture();
+        let api = Mock::new();
+        // Unreadable profile: loads as the defaults, which publish.
+        fs::write(root.join("profile.json"), "{not json").unwrap();
+        let r = apply(&root, "UC_test", &c, &approved(&["description", "local"]), &api).unwrap();
+        assert_eq!(row(&r, "description")["status"], "applied-verified");
+        assert_eq!(row(&r, "error")["status"], "failed");
+        assert_eq!(row(&r, "publishing")["status"], "applied-verified");
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["publishing"], false);
+        let saved = read(&root.join("convert/last-brand-result.json")).unwrap();
+        assert_eq!(saved, r);
+        assert!(root.join("convert").join(format!("{}-apply.json", r["backupId"].as_str().unwrap())).exists());
+    }
+    #[test]
+    fn report_publishing_reads_the_profile() {
+        let (root, c) = fixture();
+        let api = Mock::new();
+        // Only a remote field, all verified: the profile's own publishing state stands and is reported.
+        let r = apply(&root, "UC_test", &c, &approved(&["description"]), &api).unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["publishing"], true);
+    }
+    #[test]
+    fn keywords_verified_as_normalized_sets() {
+        let (root, c) = fixture();
+        let mut api = Mock::new();
+        api.keyword_echo = Some("\"PUZZLE\" Mechanic breakdown, original ANALYSIS analysis");
+        let r = apply(&root, "UC_test", &c, &approved(&["keywords"]), &api).unwrap();
+        assert_eq!(row(&r, "keywords")["status"], "applied-verified", "{r}");
+        api.keyword_echo = Some("puzzle");
+        let r = apply(&root, "UC_test", &c, &approved(&["keywords"]), &api).unwrap();
+        assert_eq!(row(&r, "keywords")["status"], "applied-unverified");
     }
     #[test]
     fn official_mark_flagged() {
         assert!(
             !flags(&json!({"names":["Minecraft Official"],"handles":["@ordinary"]})).is_empty()
         );
+        assert!(!flags(&json!({"names":["Plain"],"handles":["@epicgamesfan"]})).is_empty());
+        for (k, v) in [
+            ("about", json!("Daily Fortnite builds")),
+            ("promise", json!("Better than MrBeast")),
+            ("series", json!(["One", "Two", "Kai Cenat reacts"])),
+            ("keywords", json!("puzzle \"grand theft auto\"")),
+        ] {
+            let mut c = json!({"names":["Quiet Momentum"],"handles":["@quietmomentum"]});
+            c[k] = v;
+            assert!(!flags(&c).is_empty(), "{k} must be scanned");
+        }
         assert!(
-            flags(&json!({"names":["Quiet Momentum"],"handles":["@quietmomentum"]})).is_empty()
+            flags(&json!({"names":["Quiet Momentum"],"handles":["@quietmomentum"],"about":"A twitchy, ninjago-free regatta of puzzles","keywords":"puzzle"})).is_empty()
         );
+    }
+    #[test]
+    fn avatar_initials_follow_the_chosen_name() {
+        assert_eq!(initials("Frame Ledger"), "FL");
+        assert_eq!(initials("night-shift labs"), "NS");
+        assert_eq!(initials("Zenith"), "Z");
+        assert_eq!(initials("  "), "TV");
     }
     #[test]
     fn unavailable_art_falls_back_to_template() {

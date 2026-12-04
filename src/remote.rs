@@ -293,7 +293,7 @@ fn lan_addresses() -> Vec<String> {
 }
 
 pub fn host_name() -> String {
-    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "this PC".into())
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "this computer".into())
 }
 
 /// For Settings: is it on, and how to reach it.

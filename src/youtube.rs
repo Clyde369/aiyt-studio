@@ -852,31 +852,42 @@ pub fn my_titles(s: &Settings) -> Result<Vec<String>> {
 }
 
 /// Updates channel description, keywords and (optionally) banner. Name and profile picture are not settable through the API.
-pub fn apply_branding(s: &Settings, description: &str, keywords: &str, banner: Option<&Path>) -> Result<()> {
-    let (id, _) = channel(s)?;
-    let current = get(s, "channels", &[("part", "brandingSettings"), ("id", &id)])?;
-    // brandingSettings is replaced as a whole on update, so start from the current one.
-    let mut b = current["items"][0]["brandingSettings"].clone();
-    b["channel"]["description"] = description.chars().take(1000).collect::<String>().into();
-    b["channel"]["keywords"] = keywords.chars().take(500).collect::<String>().into();
-    if let Some(path) = banner {
-        let jpg = fs::read(path)?;
-        let r: Value = ureq::post("https://www.googleapis.com/upload/youtube/v3/channelBanners/insert")
-            .query("channelId", &id).timeout(API_TIMEOUT)
-            .set("Authorization", &format!("Bearer {}", access_token(s)?))
-            .set("Content-Type", "image/jpeg")
-            .send_bytes(&jpg)
-            .map_err(http_err)?
-            .into_json()?;
-        // channelBanners.insert now sets the banner directly; channels.update ignores image.
-        let expected = r["url"].as_str().context("banner upload returned no url")?;
-        let actual = brand_snapshot(s)?;
-        if actual["channelId"] != id || actual["banner"] != expected {
-            bail!("banner upload succeeded but read-back did not verify it; review Studio");
+/// Returns warnings for the log (a banner YouTube has not shown yet is a warning, never a reason to undo anything).
+pub fn apply_branding(s: &Settings, description: &str, keywords: &str, banner: Option<&Path>) -> Result<Vec<String>> {
+    apply_branding_with(&Live(s), description, keywords, banner)
+}
+
+pub(crate) fn apply_branding_with(api: &dyn BrandingHttp, description: &str, keywords: &str, banner: Option<&Path>) -> Result<Vec<String>> {
+    // Read the banner file first: a missing or unsupported picture stops before anything is written.
+    let picture = match banner {
+        Some(path) => {
+            let bytes = fs::read(path)?;
+            let mime = banner_mime(&bytes)?;
+            Some((bytes, mime))
+        }
+        None => None,
+    };
+    let (id, current) = api.branding()?;
+    let before = current["image"]["bannerExternalUrl"].as_str().unwrap_or("").to_string();
+    // Text first, without `image`: channels.update cannot set the banner (a request carrying only the image is refused).
+    let b = text_branding(&current, Some(&description.chars().take(1000).collect::<String>()), Some(&keywords.chars().take(500).collect::<String>()));
+    api.put_branding(&id, &b)?;
+    let mut warnings = Vec::new();
+    if let Some((bytes, mime)) = picture {
+        // channelBanners.insert uploads the picture and sets it as this channel's banner.
+        api.insert_banner(&bytes, mime).context("the description and keywords were saved, but the banner upload failed")?;
+        match api.branding() {
+            Ok((now, b)) if now == id => {
+                let after = b["image"]["bannerExternalUrl"].as_str().unwrap_or("");
+                if after.is_empty() || after == before {
+                    warnings.push("The banner was uploaded, but YouTube does not show the new one yet (this can take a while). Check it in YouTube Studio.".to_string());
+                }
+            }
+            Ok(_) => warnings.push("The banner was uploaded, but the signed-in channel changed before it could be checked. Check it in YouTube Studio.".to_string()),
+            Err(e) => warnings.push(format!("The banner was uploaded, but it could not be checked ({e:#}). Check it in YouTube Studio.")),
         }
     }
-    send(s, "PUT", &format!("{API}/channels?part=brandingSettings"), &json!({"id": id, "brandingSettings": b}))?;
-    Ok(())
+    Ok(warnings)
 }
 
 fn iso_duration(d: &str) -> u64 {
@@ -1591,34 +1602,228 @@ pub(crate) fn brand_snapshot(s: &Settings) -> Result<Value> {
 }
 
 pub(crate) fn brand_update_field(s: &Settings, field: &str, value: &Value, banner: &Path) -> Result<Value> {
-    let id = crate::settings::active_channel();
-    let current = get(s, "channels", &[("part", "brandingSettings"), ("mine", "true")])?;
-    let c = &current["items"][0];
-    if c["id"] != id { bail!("OAuth channel changed; branding write refused"); }
-    let mut b = c["brandingSettings"].clone();
-    if !b.is_object() { b = json!({"channel":{}}); }
-    let expected = match field {
+    brand_update_field_with(&Live(s), &crate::settings::active_channel(), field, value, banner)
+}
+
+/// One branding field on the OAuth channel `id`. Returns what was sent (text) or the URL the banner upload reported.
+pub(crate) fn brand_update_field_with(api: &dyn BrandingHttp, id: &str, field: &str, value: &Value, banner: &Path) -> Result<Value> {
+    match field {
         "description" | "keywords" => {
             let text = value.as_str().context("branding text missing")?;
-            let limit = if field == "description" {1000} else {500};
-            if text.chars().count() > limit { bail!("{field} exceeds YouTube's limit"); }
-            b["channel"][field] = text.into(); value.clone()
+            let limit = if field == "description" { 1000 } else { 500 };
+            if text.chars().count() > limit {
+                bail!("{field} exceeds YouTube's limit");
+            }
+            let (now, current) = api.branding()?;
+            if now != id {
+                bail!("OAuth channel changed; branding write refused");
+            }
+            let b = if field == "description" { text_branding(&current, Some(text), None) } else { text_branding(&current, None, Some(text)) };
+            api.put_branding(id, &b)?;
+            Ok(value.clone())
         }
         "banner" => {
-            // Current documented API (2026-12-03): insert both uploads and sets the banner.
-            // channels.update ignores brandingSettings.image, so it cannot restore a URL.
-            if !banner.is_file() { bail!("saved banner image unavailable; restore manually in Studio"); }
+            if !banner.is_file() {
+                bail!("saved banner image unavailable; restore manually in Studio");
+            }
             let bytes = fs::read(banner)?;
-            let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {"image/png"} else {"image/jpeg"};
-            debit("writes", 50)?;
-            let r: Value = ureq::post("https://www.googleapis.com/upload/youtube/v3/channelBanners/insert")
-                .query("channelId", &id).timeout(API_TIMEOUT)
-                .set("Authorization", &format!("Bearer {}", access_token(s)?))
-                .set("Content-Type", mime).send_bytes(&bytes).map_err(http_err)?.into_json()?;
-            return Ok(json!(r["url"].as_str().context("banner upload returned no URL")?));
+            let mime = banner_mime(&bytes)?;
+            let (now, _) = api.branding()?;
+            if now != id {
+                bail!("OAuth channel changed; branding write refused");
+            }
+            Ok(json!(api.insert_banner(&bytes, mime)?))
         }
         _ => bail!("unsupported API branding field"),
-    };
-    send(s,"PUT",&format!("{API}/channels?part=brandingSettings"),&json!({"id":id,"brandingSettings":b}))?;
-    Ok(expected)
+    }
+}
+
+/// The calls a branding write makes. A trait so their order and checks are tested without HTTP.
+pub(crate) trait BrandingHttp {
+    /// The OAuth channel's id and its current brandingSettings.
+    fn branding(&self) -> Result<(String, Value)>;
+    /// channels.update with part=brandingSettings.
+    fn put_branding(&self, id: &str, branding: &Value) -> Result<()>;
+    /// channelBanners.insert for the signed-in user's own channel; returns the URL it reports.
+    fn insert_banner(&self, bytes: &[u8], mime: &str) -> Result<String>;
+}
+
+/// No `channelId`: that parameter is only for a delegate acting for another channel.
+const BANNER_INSERT: &str = "https://www.googleapis.com/upload/youtube/v3/channelBanners/insert?uploadType=media";
+
+struct Live<'a>(&'a Settings);
+impl BrandingHttp for Live<'_> {
+    fn branding(&self) -> Result<(String, Value)> {
+        let v = get(self.0, "channels", &[("part", "brandingSettings"), ("mine", "true")])?;
+        let c = &v["items"][0];
+        let id = c["id"].as_str().context("this Google account has no YouTube channel")?;
+        Ok((id.to_string(), c["brandingSettings"].clone()))
+    }
+    fn put_branding(&self, id: &str, branding: &Value) -> Result<()> {
+        send(self.0, "PUT", &format!("{API}/channels?part=brandingSettings"), &json!({"id": id, "brandingSettings": branding}))?;
+        Ok(())
+    }
+    fn insert_banner(&self, bytes: &[u8], mime: &str) -> Result<String> {
+        debit("writes", 50)?;
+        let r: Value = ureq::post(BANNER_INSERT)
+            .timeout(API_TIMEOUT)
+            .set("Authorization", &format!("Bearer {}", access_token(self.0)?))
+            .set("Content-Type", mime)
+            .send_bytes(bytes)
+            .map_err(http_err)
+            .inspect_err(note_quota_error)?
+            .into_json()?;
+        Ok(r["url"].as_str().unwrap_or("").to_string())
+    }
+}
+
+/// The current brandingSettings with new text, minus `image` (the banner only changes through channelBanners.insert).
+fn text_branding(current: &Value, description: Option<&str>, keywords: Option<&str>) -> Value {
+    // brandingSettings is replaced as a whole on update, so start from the current one.
+    let mut b = if current.is_object() { current.clone() } else { json!({}) };
+    if let Some(o) = b.as_object_mut() {
+        o.remove("image");
+    }
+    if !b["channel"].is_object() {
+        b["channel"] = json!({});
+    }
+    if let Some(d) = description {
+        b["channel"]["description"] = d.into();
+    }
+    if let Some(k) = keywords {
+        b["channel"]["keywords"] = k.into();
+    }
+    b
+}
+
+/// The upload type from the picture's own bytes. YouTube takes JPEG or PNG banners up to 6 MiB.
+pub(crate) fn banner_mime(bytes: &[u8]) -> Result<&'static str> {
+    if bytes.len() > 6 * 1024 * 1024 {
+        bail!("the banner is larger than YouTube's 6 MB limit");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Ok("image/jpeg")
+    } else {
+        bail!("the banner must be a JPEG or PNG picture")
+    }
+}
+
+#[cfg(test)]
+mod branding_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Mocked YouTube: insert reports one URL, the channel then reads back another (as the real API does).
+    struct Mock {
+        id: &'static str,
+        calls: RefCell<Vec<String>>,
+        puts: RefCell<Vec<Value>>,
+        banner: RefCell<String>,
+        sticks: bool,
+        fail_insert: bool,
+    }
+    fn mock() -> Mock {
+        Mock { id: "UC_me", calls: RefCell::new(vec![]), puts: RefCell::new(vec![]), banner: RefCell::new("https://yt3.googleusercontent.com/old".into()), sticks: true, fail_insert: false }
+    }
+    impl BrandingHttp for Mock {
+        fn branding(&self) -> Result<(String, Value)> {
+            self.calls.borrow_mut().push("get".into());
+            Ok((self.id.into(), json!({"channel": {"description": "old", "keywords": "old", "unsubscribedTrailer": "keep"}, "image": {"bannerExternalUrl": self.banner.borrow().clone()}})))
+        }
+        fn put_branding(&self, id: &str, b: &Value) -> Result<()> {
+            self.calls.borrow_mut().push(format!("put {id}"));
+            self.puts.borrow_mut().push(b.clone());
+            Ok(())
+        }
+        fn insert_banner(&self, _: &[u8], mime: &str) -> Result<String> {
+            self.calls.borrow_mut().push(format!("insert {mime}"));
+            if self.fail_insert {
+                bail!("HTTP 400: mock refusal");
+            }
+            if self.sticks {
+                *self.banner.borrow_mut() = "https://yt3.googleusercontent.com/read-back-new".into();
+            }
+            Ok("https://yt3.googleusercontent.com/insert-returned".into())
+        }
+    }
+    fn png_file(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("aiyt-banner-{name}-{}.png", std::process::id()));
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(2560u32.to_be_bytes());
+        b.extend(1440u32.to_be_bytes());
+        fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn legacy_rebrand_writes_text_first_without_image_then_inserts() {
+        let api = mock();
+        let file = png_file("order");
+        let warnings = apply_branding_with(&api, "new about", "a b", Some(&file)).unwrap();
+        assert_eq!(*api.calls.borrow(), ["get", "put UC_me", "insert image/png", "get"]);
+        let put = &api.puts.borrow()[0];
+        assert!(put.get("image").is_none(), "the text update must not carry brandingSettings.image");
+        assert_eq!(put["channel"]["description"], "new about");
+        assert_eq!(put["channel"]["keywords"], "a b");
+        assert_eq!(put["channel"]["unsubscribedTrailer"], "keep");
+        // Insert and read-back URLs differ; a changed banner is enough.
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn legacy_unchanged_banner_is_a_warning_and_never_reverted() {
+        let mut api = mock();
+        api.sticks = false;
+        let warnings = apply_branding_with(&api, "new", "k", Some(&png_file("stale"))).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(api.calls.borrow().iter().filter(|c| c.starts_with("insert")).count(), 1);
+        assert_eq!(api.puts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn legacy_failed_banner_upload_errors_after_text_is_saved() {
+        let mut api = mock();
+        api.fail_insert = true;
+        let e = apply_branding_with(&api, "new", "k", Some(&png_file("fail"))).unwrap_err();
+        assert!(format!("{e:#}").contains("description and keywords were saved"));
+        assert_eq!(api.puts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn unsupported_banner_stops_before_any_write() {
+        let api = mock();
+        let p = std::env::temp_dir().join(format!("aiyt-banner-webp-{}.webp", std::process::id()));
+        fs::write(&p, b"RIFF0000WEBPVP8 ").unwrap();
+        assert!(apply_branding_with(&api, "new", "k", Some(&p)).is_err());
+        assert!(api.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn banner_insert_is_for_own_channel_and_typed_from_bytes() {
+        assert!(!BANNER_INSERT.contains("channelId"));
+        assert_eq!(banner_mime(b"\x89PNG\r\n\x1a\n....").unwrap(), "image/png");
+        assert_eq!(banner_mime(&[0xff, 0xd8, 0xff, 0xe0]).unwrap(), "image/jpeg");
+        assert!(banner_mime(b"GIF89a").is_err());
+        let mut big = vec![0xff, 0xd8, 0xff];
+        big.resize(6 * 1024 * 1024 + 1, 0);
+        assert!(banner_mime(&big).is_err());
+    }
+
+    #[test]
+    fn field_update_drops_image_and_checks_the_oauth_channel() {
+        let api = mock();
+        assert_eq!(brand_update_field_with(&api, "UC_me", "keywords", &json!("x y"), Path::new("")).unwrap(), json!("x y"));
+        let put = &api.puts.borrow()[0];
+        assert!(put.get("image").is_none());
+        assert_eq!(put["channel"]["keywords"], "x y");
+        assert_eq!(put["channel"]["description"], "old");
+        assert!(brand_update_field_with(&api, "UC_other", "description", &json!("x"), Path::new("")).is_err());
+        assert!(brand_update_field_with(&api, "UC_other", "banner", &json!(null), &png_file("other")).is_err());
+        assert_eq!(api.puts.borrow().len(), 1);
+        assert!(!api.calls.borrow().iter().any(|c| c.starts_with("insert")));
+        let url = brand_update_field_with(&api, "UC_me", "banner", &json!(null), &png_file("field")).unwrap();
+        assert_eq!(url, "https://yt3.googleusercontent.com/insert-returned");
+    }
 }
