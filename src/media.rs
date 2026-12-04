@@ -57,8 +57,8 @@ pub fn voice(s: &Settings, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
         }
         engine @ ("kokoro" | "piper") => {
             // Never a quiet switch to another voice: say what is missing and how to fix it.
-            if engine == "kokoro" && crate::tools::kokoro_ready().is_none() && s.mac_fallback {
-                crate::tools::kokoro_model(log)?; // a Mac making shorts while the PC is off sets Kokoro up once
+            if engine == "kokoro" && crate::tools::kokoro_ready().is_none() && (s.mac_fallback || (cfg!(target_os = "macos") && !crate::remote::client_mode())) {
+                crate::tools::kokoro_model(log)?; // a Mac making shorts by itself sets Kokoro up once
             }
             if engine == "kokoro" && crate::tools::kokoro_ready().is_none() {
                 bail!("the Kokoro voice {} is not set up on this computer yet. Press ▶ next to Voice to set it up (one 130 MB download, then it runs fully on this computer), or pick another voice in the Voice list", s.kokoro_voice);

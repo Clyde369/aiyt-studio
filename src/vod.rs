@@ -258,6 +258,15 @@ fn verify_link(s: &Settings, src: &VodSource, info: &Value, linked: &[String]) -
     Ok(())
 }
 
+/// Why a clip's narration falls short (None when every planned line was recorded and there was at least one).
+fn narration_gap(planned: usize, recorded: usize) -> Option<String> {
+    match (planned, recorded) {
+        (0, _) => Some("no original narration was written for this clip, so it is close to a plain re-upload; add commentary or approve it yourself".into()),
+        (p, r) if r < p => Some(format!("only {r} of {p} narration lines were recorded (the voice failed); check it before posting")),
+        _ => None,
+    }
+}
+
 /// The description credit. The CC line is the one every CC clip already uses.
 pub fn credit(src: &VodSource, title: &str, channel: &str) -> String {
     let url = &src.path_or_url;
@@ -1519,6 +1528,22 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
             said.push((rel, rel + d, text.to_string()));
         }
     }
+    let planned = lines.iter().filter(|l| l["line"].as_str().is_some_and(|t| !t.trim().is_empty()) && l["at"].as_f64().is_some_and(|at| at - start >= 0.0 && at - start <= dur - 1.0)).count();
+    if let Some(why) = narration_gap(planned, said.len()) {
+        // An unnarrated clip is close to a plain re-upload: it waits for the user instead of posting by itself.
+        log(&format!("  held for review: {why}"));
+        let mut held = script.clone();
+        let mut issues = held["issues"].as_array().cloned().unwrap_or_default();
+        issues.retain(|i| i["kind"] != "narration");
+        issues.push(json!({"severity": "blocker", "kind": "narration", "message": why}));
+        held["issues"] = issues.into();
+        if said.is_empty() {
+            if let Some(d) = held["description"].as_str() {
+                held["description"] = d.replace("trimmed, reframed, captioned and narrated", "trimmed, reframed and captioned").into();
+            }
+        }
+        write_json(&script_path, &held)?;
+    }
     let boxes: Vec<[f64; 4]> = serde_json::from_value(script["hud_boxes"].clone()).unwrap_or_default();
     let margin = caption_margin(&st.layout, &boxes);
     fs::write(dir.join("captions.ass"), media::clip_ass_lines(s, script["hook"].as_str().unwrap_or(""), &said, &speech, dur, margin))?;
@@ -1917,4 +1942,14 @@ fn black_bars_are_cropped_only_when_they_matter() {
     assert_eq!(parse_bars(&frame(1920, 800, 0, 140)).as_deref(), Some("crop=1920:800:0:140")); // letterboxed
     assert_eq!(parse_bars(&frame(1916, 1080, 2, 0)), None); // a sliver: leave it
     assert_eq!(parse_bars(""), None);
+}
+
+#[cfg(test)]
+#[test]
+fn clips_without_their_narration_wait_for_the_user() {
+    assert!(narration_gap(0, 0).is_some());
+    assert!(narration_gap(3, 0).unwrap().contains("0 of 3"));
+    assert!(narration_gap(3, 2).is_some());
+    assert!(narration_gap(2, 2).is_none());
+    assert!(crate::director::has_blocker(&json!({"issues": [{"severity": "blocker", "kind": "narration", "message": "x"}]})));
 }
