@@ -167,7 +167,7 @@ fn keep_plan_at(path: &std::path::Path, v: &Value) -> anyhow::Result<bool> {
     if !plan_ok(v) {
         return Ok(false);
     }
-    let keys = ["on", "target", "making_hours", "posting_hours", "running", "auto_publish", "story", "tz_offset_min"];
+    let keys = ["on", "target", "making_hours", "posting_hours", "running", "auto_publish", "story", "tz_offset_min", "faceless"];
     let mut plan = json!({});
     for k in keys {
         plan[k] = v[k].clone();

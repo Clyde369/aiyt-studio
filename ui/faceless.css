@@ -1,0 +1,78 @@
+/* Channel setup: Faceless VOD Creator wizard. Built on the tokens in style.css and the .ap-* patterns in autopilot.css. */
+#fxCard { padding: var(--s5); }
+.fx-ico { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px; }
+.fx-intro { display: flex; justify-content: space-between; align-items: flex-end; gap: var(--s5); flex-wrap: wrap; }
+.fx-intro h3 { margin: 0; }
+.fx-intro .note { margin-top: var(--s1); max-width: 68ch; }
+.fx-pick { min-width: 320px; }
+.fx-pick select { min-width: 200px; }
+
+.fx-lock { display: flex; align-items: center; gap: var(--s3); padding-bottom: var(--s4); border-bottom: 1px solid var(--border); color: var(--text-muted); flex-wrap: wrap; }
+.fx-lock-id { display: flex; align-items: baseline; gap: var(--s3); flex-wrap: wrap; flex: 1; min-width: 0; }
+.fx-lock-id b { color: var(--text); font-size: var(--t-md); font-weight: 620; }
+.fx-lock code, .fx-dl code, .fx-confirm code { font: var(--t-sm) var(--mono); color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 1px 6px; }
+.fx-ver { font-size: var(--t-xs); font-weight: 600; color: var(--text-muted); }
+.fx-ver::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; box-shadow: inset 0 0 0 1px var(--text-muted); vertical-align: 1px; }
+.fx-ver.on { color: color-mix(in srgb, var(--ok) 70%, var(--text)); }
+.fx-ver.on::before { background: var(--ok); box-shadow: none; }
+.fx-lock-acts { display: flex; gap: var(--s2); }
+.fx-lock button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+.fx-other { margin-top: var(--s3); }
+
+.fx-steps { list-style: none; display: flex; gap: var(--s2); flex-wrap: wrap; margin: var(--s4) 0 var(--s5); padding: 0; }
+.fx-steps button { display: flex; align-items: center; gap: var(--s2); min-height: 30px; padding: 4px 12px 4px 6px; border-radius: var(--r); border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); font-size: var(--t-sm); font-weight: 600; }
+.fx-steps button:hover { border-color: var(--text-muted); color: var(--text); }
+.fx-steps button.sel { border-color: var(--text); background: var(--surface-2); color: var(--text); }
+.fx-dot { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: var(--t-xs); box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--text-muted); }
+.fx-dot.on { background: var(--accent-soft); box-shadow: none; color: var(--accent); }
+.fx-dot .fx-ico { width: 12px; height: 12px; stroke-width: 2.4; }
+
+.fx-busy { display: flex; align-items: center; gap: var(--s2); margin: 0 0 var(--s4); font-size: var(--t-sm); color: var(--text); }
+.fx-body .ap-cols { margin-bottom: var(--s2); }
+.fx-body h3 { margin: var(--s4) 0 var(--s2); font-size: 13px; font-weight: 600; color: var(--text-muted); }
+.fx-body section > h3:first-child { margin-top: 0; }
+.fx-body .ap-table { margin-top: var(--s3); }
+.fx-form { display: grid; gap: var(--s3); margin: var(--s3) 0; }
+.fx-form .grid2, .fx-body .grid2, .fx-body .grid3 { margin: 0; }
+.fx-form .seg { justify-self: start; }
+.fx-autos td:first-child { width: 20px; padding-top: 12px; }
+.fx-autos .ap-dot { display: inline-block; }
+.fx-list { list-style: none; margin: var(--s3) 0 0; padding: 0; }
+.fx-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: var(--s3); align-items: start; padding: var(--s2) 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.fx-list li b { font-weight: 600; overflow-wrap: anywhere; }
+.fx-dl { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 6px var(--s3); margin: 0; font-size: 13px; }
+.fx-dl dt { color: var(--text-muted); }
+.fx-dl dd { margin: 0; }
+
+.fx-opts { display: grid; gap: var(--s2); margin: var(--s3) 0; }
+.fx-rec { margin: var(--s4) 0 0; padding: var(--s3) var(--s4); border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--border); font-size: 13px; max-width: none; }
+.fx-rec.pilot { border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+.fx-score td { vertical-align: middle; }
+.fx-score .fx-why td { padding-top: 0; color: var(--text-muted); }
+.fx-score .fx-why p { margin: 0 0 2px; max-width: none; }
+.fx-score .fx-why p + p { font-size: var(--t-xs); }
+.fx-score tr:not(.fx-why) td { border-bottom: 0; }
+.fx-blocked td { color: var(--text-muted); }
+.fx-bar { display: block; width: 64px; }
+.fx-chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 0 var(--s2) 72px; }
+.fx-pickrow { border-bottom: 1px solid var(--border); }
+.fx-pickrow .ap-slot { border-bottom: 0; }
+.fx-pickrow > p { margin: 0 0 var(--s2) 72px; }
+.fx-mount { min-height: 40px; }
+.fx-confirm { margin-top: var(--s4); gap: var(--s2); font-size: 13px; }
+
+.fx-modes { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: var(--s3); margin-bottom: var(--s4); }
+@media (max-width: 1000px) { .fx-modes { grid-template-columns: 1fr; } }
+.fx-mode { display: grid; gap: var(--s1); align-content: start; text-align: left; padding: var(--s4); min-height: 0; height: auto; border-radius: var(--r-lg); border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); font-size: 13px; font-weight: 400; line-height: 1.45; white-space: normal; }
+.fx-mode b { color: var(--text); font-size: var(--t-md); font-weight: 620; }
+.fx-mode:hover:not(:disabled) { border-color: var(--text-muted); background: var(--surface-2); }
+.fx-mode.main { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.fx-mode.sel { border-color: var(--accent); background: var(--accent-soft); color: var(--text); box-shadow: inset 0 0 0 1px var(--accent); }
+.fx-sched { gap: var(--s3); margin-bottom: var(--s2); }
+.fx-body .ap-more { margin-top: var(--s4); }
+.fx-body .ap-more > h3 { margin-top: 0; }
+.fx-pickrow .ap-slot { grid-template-columns: 62px 82px minmax(0, 1fr) auto; }
+.fx-pilot .ap-slot { grid-template-columns: 96px minmax(0, 1fr) auto; }
+.fx-pilot .ap-arm { text-align: center; }
+.fx-schedules .ap-slot { grid-template-columns: 150px 82px minmax(0, 1fr); }
+.fx-schedules time { white-space: nowrap; }

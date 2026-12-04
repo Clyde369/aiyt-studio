@@ -715,6 +715,34 @@ pub fn video_report(s: &Settings, ids: &[String], start: &str, end: &str) -> Res
     Ok(out)
 }
 
+/// (channel id, title, @handle) of the signed-in channel, as YouTube has it. 1 quota unit.
+pub fn channel_identity(s: &Settings) -> Result<(String, String, String)> {
+    let v = get(s, "channels", &[("part", "snippet"), ("mine", "true")])?;
+    let c = &v["items"][0];
+    let id = c["id"].as_str().context("this Google account has no YouTube channel")?.to_string();
+    Ok((id, c["snippet"]["title"].as_str().unwrap_or("").into(), c["snippet"]["customUrl"].as_str().unwrap_or("").into()))
+}
+
+/// A video's owner channel, licence ("creativeCommon" | "youtube"), length in seconds and title. 1 quota unit.
+pub fn video_rights(s: &Settings, id: &str) -> Result<(String, String, f64, String)> {
+    let v = get(s, "videos", &[("part", "snippet,status,contentDetails"), ("id", id)])?;
+    let it = v["items"].as_array().and_then(|a| a.first()).context("that video was not found")?;
+    Ok((it["snippet"]["channelId"].as_str().unwrap_or("").into(), it["status"]["license"].as_str().unwrap_or("").into(),
+        iso_duration(it["contentDetails"]["duration"].as_str().unwrap_or("")) as f64, it["snippet"]["title"].as_str().unwrap_or("").into()))
+}
+
+/// One of your videos' YouTube Analytics metrics between two days (e.g. engagedViews), as {metric: value}.
+pub fn video_metrics(s: &Settings, video: &str, start: &str, end: &str, metrics: &str) -> Result<Value> {
+    debit("analytics", 0)?;
+    let v: Value = ureq::get("https://youtubeanalytics.googleapis.com/v2/reports")
+        .set("Authorization", &format!("Bearer {}", access_token(s)?))
+        .query("ids", "channel==MINE").query("startDate", start).query("endDate", end).query("metrics", metrics).query("filters", &format!("video=={video}"))
+        .call().map_err(http_err)?.into_json()?;
+    let cols: Vec<String> = v["columnHeaders"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str().map(String::from)).collect();
+    let row = v["rows"].as_array().and_then(|r| r.first()).and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    Ok(Value::Object(cols.into_iter().zip(row).collect()))
+}
+
 /// Recent comments on your channel that you have not answered (or skipped) yet.
 pub fn unanswered_comments(s: &Settings) -> Result<Vec<Value>> {
     let (me, _) = channel(s)?;
