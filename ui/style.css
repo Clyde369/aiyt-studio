@@ -476,3 +476,35 @@ input[type=radio] { width: 18px; height: 18px; min-height: 0; padding: 0; flex-s
 .vc-row.is-blocked .vc-fit b, .vc-row.is-blocked .vc-t time { color: var(--text-muted); }
 .vc-play { display: inline-flex; align-items: center; gap: 6px; }
 .vc-play svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Clips → Long video → Several videos: the list to add, then the video queue (each video's results in its own group) */
+#vodManyHint { display: block; margin: 6px 0 0; font-size: var(--t-sm); }
+.vc-drop.over textarea { border-color: var(--accent); background: var(--accent-soft); }
+.vq-stage { list-style: none; margin: var(--s2) 0 0; padding: 0; display: grid; gap: 6px; }
+.vq-stage:empty { display: none; }
+.vq-srow { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(150px, 220px) auto; gap: var(--s2); align-items: center; max-width: none; }
+.vq-srow input[data-swho] { grid-column: 2 / 4; }
+.vq-srow [data-srm] { grid-row: 1; grid-column: 4; }
+.vq-sname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-sm); }
+.vq-list { list-style: none; margin: var(--s2) 0 0; padding: 0; }
+.vq-item { padding: var(--s3) 0; border-bottom: 1px solid var(--border); max-width: none; }
+.vq-item:last-child { border-bottom: 0; }
+.vq-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: var(--s3); align-items: center; }
+.vq-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); }
+.vq-item.is-running .vq-dot { background: var(--accent); }
+.vq-item.is-done .vq-dot { background: var(--ok); }
+.vq-item.is-refused .vq-dot, .vq-item.is-failed .vq-dot { background: var(--err); }
+.vq-item.is-cancelled .vq-dot { background: var(--border-strong); }
+.vq-name { min-width: 0; display: grid; }
+.vq-name b, .vq-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vq-name b { font-weight: 600; }
+.vq-name small { color: var(--text-muted); font-size: var(--t-xs); }
+.vq-state { font-size: var(--t-sm); color: var(--text-muted); white-space: nowrap; }
+.vq-item.is-done .vq-state { color: var(--ok); }
+.vq-item.is-refused .vq-state, .vq-item.is-failed .vq-state { color: var(--err); }
+.vq-note { margin: 4px 0 0 20px; font-size: var(--t-sm); color: var(--text-muted); line-height: 1.45; overflow-wrap: anywhere; }
+.vq-note:empty { display: none; }
+.vq-note.bad { color: var(--err); }
+.vq-res { margin: var(--s2) 0 0 20px; color: var(--text); }
+.vq-res > summary { font-size: var(--t-sm); width: fit-content; }
+.vq-res .vc-row { margin: 0; }
