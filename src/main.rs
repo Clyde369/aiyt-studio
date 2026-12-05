@@ -28,6 +28,7 @@ mod usage;
 mod vod;
 mod vod_queue;
 mod vod_signals;
+mod vod_drafts;
 mod voice;
 mod watch;
 mod youtube;
@@ -3275,6 +3276,60 @@ async fn vod_trim(report_id: String, index: usize, start: f64, end: f64) -> Res<
     .await
 }
 
+/// Review before rendering: saved drafts, the platform safe zones for the preview, whether an AI writer can draft the
+/// optional analysis, and the default export folder.
+#[tauri::command]
+async fn vod_drafts_get(report_id: String) -> Res<Value> {
+    blocking(move || vod_drafts::state(&Settings::load(), &report_id)).await
+}
+
+/// Saves your edit of one pick (opening shot, in/out, layout, captions, analysis), checked here; returns it as saved.
+#[tauri::command]
+async fn vod_draft_set(report_id: String, index: usize, draft: vod_drafts::Draft) -> Res<vod_drafts::Draft> {
+    blocking(move || {
+        not_a_screen()?;
+        vod_drafts::set(&report_id, index, &draft)
+    })
+    .await
+}
+
+/// Small frames of the video file around a pick's beats (ffmpeg, here), to choose the opening shot.
+#[tauri::command]
+async fn vod_draft_frames(report_id: String, index: usize) -> Res<Vec<Value>> {
+    blocking(move || {
+        not_a_screen()?;
+        vod_drafts::frames(&report_id, index)
+    })
+    .await
+}
+
+/// You moved a pick's in/out or its opening shot: what the new range cuts (a beat, the punchline or a hook/payoff line)
+/// and its score, re-scored by the engine when it can (else marked "not re-scored").
+#[tauri::command]
+async fn vod_rescore(report_id: String, index: usize, source_in: f64, source_out: f64) -> Res<Value> {
+    blocking(move || vod_drafts::rescore(&report_id, index, source_in, source_out)).await
+}
+
+/// The optional original analysis, drafted by the AI writer (only when one is set up; otherwise you write it).
+#[tauri::command]
+async fn vod_draft_analysis(report_id: String, index: usize) -> Res<String> {
+    blocking(move || vod_drafts::draft_analysis(&Settings::load(), &report_id, index)).await
+}
+
+/// Export selected drafts: renders only the ticked drafts to 1080x1920 MP4 + .srt in `folder` ("" = ~/Movies/AIYT
+/// Drafts). Never uploads or publishes.
+#[tauri::command]
+async fn vod_drafts_export(app: AppHandle, report_id: String, picks: Vec<usize>, folder: String) -> Res<Value> {
+    blocking(move || {
+        let report = vod::load_report(&report_id)?;
+        let _pin = settings::pin_channel(&report.source.channel_id);
+        let _busy = Busy::wait(&format!("Export {} draft(s) from a long video", picks.len()))?;
+        let (s, log) = (Settings::load(), logger(app));
+        vod_drafts::export(&s, &report_id, &picks, &folder, &log)
+    })
+    .await
+}
+
 /// Clips → Long video → Several videos: the queue, oldest first (each video with its own rights, channel, count,
 /// length and layout).
 #[tauri::command]
@@ -4122,7 +4177,7 @@ fn main() {
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, delete_unfinished, open_job_folder, upload, autopilot, fetch_comments,
             brand_convert::brand_concepts, brand_convert::brand_backup, brand_convert::brand_review, brand_convert::brand_apply, brand_convert::brand_rollback,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, vod_queue_list, vod_queue_add, vod_queue_start, vod_queue_cancel, vod_queue_remove, vod_make_many, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, vod_drafts_get, vod_draft_set, vod_draft_frames, vod_rescore, vod_draft_analysis, vod_drafts_export, vod_queue_list, vod_queue_add, vod_queue_start, vod_queue_cancel, vod_queue_remove, vod_make_many, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

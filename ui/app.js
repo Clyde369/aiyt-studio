@@ -22,7 +22,7 @@ function endSession() {
 }
 const SIGN_IN = 'Not signed in to the PC: enter the pairing code in Settings → Use on another computer';
 // Work the PC does when this is its screen; while the PC can't be reached, this computer makes it instead.
-const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'vod_queue_add', 'vod_queue_start', 'vod_make_many', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel', 'faceless_style', 'faceless_rank', 'faceless_drafts', 'faceless_pilot_start', 'faceless_approve']);
+const GENERATING = new Set(['generate', 'autopilot', 'auto_run_now', 'story_make', 'story_new', 'make_clips', 'vod_analyze', 'vod_make', 'vod_drafts_export', 'vod_queue_add', 'vod_queue_start', 'vod_make_many', 'flow_plan', 'flow_make', 'rebrand', 'brand_art', 'apply_brand', 'brand_concepts', 'brand_apply', 'quick_batch', 'formula_make', 'director_make', 'news_make', 'retry_job', 'launch_channel', 'faceless_style', 'faceless_rank', 'faceless_drafts', 'faceless_pilot_start', 'faceless_approve']);
 // The PC's automation settings stay its own: while it is off nobody changes them here (this Mac runs its copied plan).
 const AUTOMATION = new Set(['autopilot', 'auto_run_now', 'autopilot_set', 'autopilot_channel', 'brain_on', 'brain_set', 'brain_think', 'formula_auto', 'set_auto_publish']);
 const AUTOMATION_OFF = "Automation runs on the PC. It's off right now; try again when it's back.";
@@ -229,7 +229,7 @@ function toast(msg, isErr) {
 
 // Making/uploading shorts uses the CPU, GPU and your upload quota, so those wait their turn in the app's queue
 // (one at a time, for any channel). Everything else (research, trends, analytics, previews…) runs alongside.
-const HEAVY = new Set(['generate', 'autopilot', 'upload', 'make_clips', 'vod_analyze', 'vod_make', 'vod_make_many', 'retry_job', 'auto_run_now', 'story_make', 'quick_batch', 'formula_make', 'flow_make']);
+const HEAVY = new Set(['generate', 'autopilot', 'upload', 'make_clips', 'vod_analyze', 'vod_make', 'vod_drafts_export', 'vod_make_many', 'retry_job', 'auto_run_now', 'story_make', 'quick_batch', 'formula_make', 'flow_make']);
 let heavyRunning = 0;
 async function call(cmd, args = {}, { quiet } = {}) {
   const heavy = HEAVY.has(cmd);
@@ -1338,23 +1338,40 @@ function renderVod() {
   setText($('#vodTitle'), (src.pathOrUrl || '').split(/[\\/]/).pop().replace(/\.[^.]+$/, '') || 'Long video');
   setText($('#vodInfo'), `${clock(vod.duration || 0)} · ${src.kind === 'url' ? 'YouTube link' : 'video file'} · ${({ own: 'your own', ccby: 'Creative Commons (CC BY)', authorized: `authorized by ${src.authorizedBy || 'the creator'}` })[src.rights] || ''}`);
   setHTML($('#vodNotes'), arr(vod.notes).map((n) => `<li>${esc(n)}</li>`).join(''));
+  vodSelected();
+  const ed = isEditorial(vod);
+  $('#btnVodExport').classList.toggle('hidden', !ed);
+  $('#vodExportRow').classList.toggle('hidden', !ed);
+  if (ed && !$('#vodFolder').value && vod.folder) $('#vodFolder').value = vod.folder;
+  // Keyed by moment: a nudge redraws only its own row; the rest keep their ticks, focus and any player. An open editor
+  // is its own item under its row, drawn once when opened (its fields then change in place).
+  const items = [];
+  for (const i of shownPicks(vod)) {
+    items.push([`${vod.id}:${i}`, vodRow(list[i], i)]);
+    if (vod.ed && vod.ed.i === i) items.push([`${vod.id}:${i}:ed`, vod.ed.html]);
+  }
+  patchList($('#vodList'), items, '<li class="empty">No clips worth making in this video. The notes above say why.</li>');
+}
+function vodSelected() {
   setText($('#vodSel'), `${vod.picked.size} selected`);
   $('#btnVodMake').disabled = !vod.picked.size;
-  // Keyed by moment: a nudge redraws only its own row; the rest keep their ticks, focus and any player.
-  patchList($('#vodList'), list.map((c, i) => [`${vod.id}:${i}`, vodRow(c, i)]), '<li class="empty">No clips worth making in this video. The notes above say why.</li>');
+  $('#btnVodExport').disabled = !vod.picked.size;
 }
 // One moment of a report `g` (the single video, or one video of the queue: {id, candidates, picked}).
-const vodRow = (c, i, g = vod) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}">
-        <input type="checkbox" data-vpick="${i}" ${g.picked.has(i) ? 'checked' : ''} ${c.blocked ? 'disabled' : ''} aria-label="Make a clip from ${clock(c.start)}">
-        <div class="vc-fit" title="Fit score: how well this works as a short for this channel, not a prediction of views"><b>${Math.round(c.fitScore || 0)}</b><small>fit</small></div>
+const vodRow = (c, i, g = vod) => `<li class="vc-row${c.blocked ? ' is-blocked' : ''}${c.editorial ? ' is-ed' : ''}">
+        <input type="checkbox" data-vpick="${i}" ${g.picked.has(i) ? 'checked' : ''} ${c.blocked ? 'disabled' : ''} aria-label="${c.editorial ? 'Select' : 'Make a clip from'} ${clock(c.start)}">
+        ${c.editorial ? `<div class="vc-fit" title="Editorial score out of 100: first-second hook, standalone clarity, payoff and crop/caption readability. A judgement of the edit, not a probability of going viral."><b>${Math.round(((rescoreOf(g, i) || {}).rescored && rescoreOf(g, i).editorial || c.editorial).total || 0)}</b><small>editorial score</small></div>`
+          : `<div class="vc-fit" title="Fit score: how well this works as a short for this channel, not a prediction of views"><b>${Math.round(c.fitScore || 0)}</b><small>fit</small></div>`}
         <div class="vc-body">
           <div class="vc-times"><span class="vc-t"><small>Start</small><time>${clock(c.start)}</time>${c.blocked ? '' : nudges(i, 'start')}</span>
             <span class="vc-t"><small>End</small><time>${clock(c.end)}</time>${c.blocked ? '' : nudges(i, 'end')}</span><span class="vc-len">${Math.round(c.end - c.start)} s</span></div>
           <div class="vc-tags">${c.blocked ? '<span class="vc-tag bad">blocked</span>' : ''}${arr(c.evidence).map((e) => `<span class="vc-tag${GOOD_EVIDENCE.has(e) ? ' good' : ''}">${esc(e)}</span>`).join('')}${arr(c.flags).map((f) => `<span class="vc-tag ${/already used/.test(f) ? 'bad' : 'warn'}">${esc(f)}</span>`).join('')}</div>
+          ${c.editorial ? edDetails(c, i, g) : ''}
           ${arr(c.reasons).length ? `<p class="vc-why">${arr(c.reasons).map(esc).join(' · ')}</p>` : ''}
           <p class="vc-plan">${esc(c.cutPlan)}${arr(c.commentaryPlan).length ? ` · ${arr(c.commentaryPlan).length} narration spot${arr(c.commentaryPlan).length > 1 ? 's' : ''}` : ''}</p>
         </div>
-        <button class="vc-play" data-vplay="${i}" aria-label="Play 10 s from ${clock(c.start)}">${PLAY_ICON}<span>Play 10 s</span></button></li>`;
+        <div class="vc-acts"><button class="vc-play" data-vplay="${i}" aria-label="Play 10 s from ${clock(c.start)}">${PLAY_ICON}<span>Play 10 s</span></button>
+        ${c.editorial && g === vod && !c.blocked ? `<button data-vedit="${i}" aria-expanded="${!!(vod.ed && vod.ed.i === i)}" aria-controls="vcEd-${i}">${vod.drafts && vod.drafts[i] ? 'Edit draft' : 'Edit'}</button>` : ''}</div></li>`;
 let vodTrims = Promise.resolve(); // nudges run one after another, each from the last saved times
 /** Ticks, nudges and Play in a results list. `cur()` is that list's report now ({id, candidates, picked}); `picked()`
     after a tick, `redraw()` after a nudge. */
@@ -1375,7 +1392,7 @@ async function vcClick(e, cur, picked, redraw) {
       const c = g.candidates[+i], start = c.start + (edge === 'start' ? +d : 0), end = c.end + (edge === 'end' ? +d : 0);
       try {
         const r = await call('vod_trim', { reportId: id, index: +i, start, end }, { quiet: true });
-        if (cur() === g) (g.candidates[+i] = r), redraw();
+        if (cur() === g) (g.candidates[+i] = r), redraw(+i);
       } catch (err) {
         toast(`Can't move it: ${err}`, true);
       }
@@ -1402,8 +1419,12 @@ async function vcClick(e, cur, picked, redraw) {
     toast(`Can't play this moment: ${err}`, true);
   }
 }
-$('#vodList').onclick = (e) =>
-  vcClick(e, () => vod, () => (setText($('#vodSel'), `${vod.picked.size} selected`), ($('#btnVodMake').disabled = !vod.picked.size)), renderVod);
+$('#vodList').onclick = (e) => {
+  const ed = e.target.closest('[data-vedit]');
+  if (ed) return toggleEditor(+ed.dataset.vedit);
+  if (e.target.closest('.vc-edit')) return edClick(e);
+  vcClick(e, () => vod, vodSelected, (i) => (trimmed(i), renderVod()));
+};
 $('#btnVod').onclick = () => {
   if (vodKind === 'many') return vqFindAll();
   const rights = vodRight(), path = (vodKind === 'file' ? $('#vodPath') : $('#vodUrl')).value.trim(), who = $('#vodWho').value.trim();
@@ -1417,8 +1438,12 @@ $('#btnVod').onclick = () => {
   stopVodAudio();
   task('Finding clips in the long video…', async () => {
     const r = await call('vod_analyze', { source, opts: vodOpts() });
-    vod = { ...r, picked: new Set(arr(r.candidates).map((c, i) => (c.blocked ? -1 : i)).filter((i) => i >= 0)) };
+    vod = { ...r, picked: new Set(arr(r.candidates).map((c, i) => (c.blocked ? -1 : i)).filter((i) => i >= 0)), drafts: {}, ed: null };
+    if (isEditorial(vod)) vod.picked = new Set(shownPicks(vod).filter((i) => !vod.candidates[i].blocked));
+    vod.orig = arr(vod.candidates).map((c) => [c.start, c.end]);
+    vod.rescore = {};
     renderVod();
+    await loadDrafts(vod);
   });
 };
 $('#btnVodMake').onclick = () => {
@@ -1429,6 +1454,410 @@ $('#btnVodMake').onclick = () => {
     toast('Each clip shows in the Library as it is made; progress is in the activity window (bottom right).');
     const n = await call('vod_make', { reportId: vod.id, picks, opts: vodOpts() });
     toast(`${n}/${picks.length} clips ready. Review them in the Library before posting.`);
+  });
+};
+
+/* Review before rendering (editorial picks). Up to 10 ranked picks, each with its editorial score and breakdown, the chat,
+   audio and visual evidence on their own rows, confidence, missing signals and source timestamps. Edit opens one pick's
+   draft under its row: opening shot (time, length, teaser, a frame to open on), trim, layout, captions, an optional
+   analysis, and a preview with the platform UI zones. Every change is checked and saved by vod_draft_set; Export
+   selected drafts renders only the ticked ones into a folder. Nothing here uploads. */
+const ED_MAX = 10;
+const BREAKDOWN = [['hook', 'Hook', 30], ['clarity', 'Clarity', 25], ['payoff', 'Payoff', 30], ['readability', 'Readability', 15]];
+const isEditorial = (g) => !!g && arr(g.candidates).some((c) => c && c.editorial);
+// The picks shown: an editorial report's best ten by editorial score (fewer when there are fewer; never padded), else all.
+const shownPicks = (g) => {
+  const idx = arr(g.candidates).map((_, i) => i);
+  if (!isEditorial(g)) return idx;
+  const total = (i) => (g.candidates[i].editorial || {}).total || 0;
+  return idx.filter((i) => g.candidates[i].editorial).sort((a, b) => total(b) - total(a) || a - b).slice(0, ED_MAX);
+};
+// "1:02:03.4" / "62.4" / "1:02" -> seconds (NaN when unreadable); and back, to a tenth of a second.
+const parseT = (v) => {
+  const p = String(v).trim().split(':');
+  if (!p[0] || p.length > 3 || p.some((x) => !/^\d+(\.\d+)?$/.test(x.trim()))) return NaN;
+  return p.reduce((t, x) => t * 60 + +x, 0);
+};
+const fmtT = (t) => {
+  const d = Math.round(t * 10) / 10, s = Math.floor(d), f = Math.round((d - s) * 10);
+  return `${clock(s)}.${f}`;
+};
+// One signal for its evidence row: what was measured, or "missing".
+function sigText(kind, x) {
+  if (!x || x.present === false) return '';
+  const n = (v) => (typeof v === 'number' ? String(Math.round(v * 100) / 100) : String(v));
+  const parts = [];
+  if (kind === 'chat') {
+    if (x.count10s != null) parts.push(`${n(x.count10s)} messages in 10 s${x.baseline != null ? ` (usually ${n(x.baseline)})` : ''}`);
+    if (x.uniqueChatters != null) parts.push(`${n(x.uniqueChatters)} chatters`);
+    if (x.offsetUsed != null) parts.push(`offset ${x.offsetUsed >= 0 ? '+' : ''}${n(x.offsetUsed)} s`);
+  } else {
+    for (const [k, v] of Object.entries(x)) if (!['present', 'note'].includes(k) && ['number', 'string', 'boolean'].includes(typeof v) && parts.length < 4) parts.push(`${k} ${n(v)}`);
+  }
+  if (x.note) parts.push(x.note);
+  return parts.join(' · ') || 'present';
+}
+// The re-score of a pick you trimmed, when its range differs from the analysed one (else null).
+const rescoreOf = (g, i) => {
+  const r = g && g.rescore && g.rescore[i], o = g && g.orig && g.orig[i];
+  return r && o && (Math.abs(r.a - o[0]) > 0.05 || Math.abs(r.b - o[1]) > 0.05) ? r : null;
+};
+const edDetails = (c, i, g) => {
+  const rs = rescoreOf(g, i);
+  const e = (rs && rs.rescored && rs.editorial) || c.editorial || {}, sig = c.signals || {}, b = c.beats || {}, fs = c.firstShot;
+  const rows = [['chat', 'Chat'], ['audio', 'Audio'], ['visual', 'Visual'], ['transcript', 'Transcript']].filter(([k]) => k !== 'transcript' || sig.transcript)
+    .map(([k, label]) => { const t = sigText(k, sig[k]); return `<div class="vc-ev-row${t ? '' : ' is-missing'}"><dt>${label}</dt><dd>${t ? esc(t) : 'missing'}</dd></div>`; }).join('');
+  const conf = ['high', 'medium', 'low'].includes(c.confidence) ? c.confidence : '';
+  const beats = [['setup', 'Setup'], ['reveal', 'Reveal'], ['reaction', 'Reaction']].filter(([k]) => Number.isFinite(b[k])).map(([k, l]) => `${l} <time>${clock(b[k])}</time>`);
+  if (fs && Number.isFinite(fs.at)) beats.push(`Opens on <time>${clock(fs.at)}</time>${fs.kind ? ` (${esc(fs.kind)})` : ''}`);
+  return `${rs ? `<div class="vc-tags vc-cuts">${rs.rescored ? '<span class="vc-tag good">re-scored</span>' : '<span class="vc-tag warn" title="The score is still the analysed range\'s: this build cannot score an edited range yet">not re-scored</span>'}${arr(rs.warnings).map((w) => `<span class="vc-tag bad">${esc(w)}</span>`).join('')}</div>` : ''}
+    <dl class="vc-score" aria-label="Editorial score breakdown">${BREAKDOWN.map(([k, l, max]) => { const v = Math.max(0, Math.min(max, Math.round(e[k] || 0)));
+      return `<div><dt>${l}</dt><dd><span class="vc-bar" aria-hidden="true"><i style="width:${Math.round((v / max) * 100)}%"></i></span>${v}/${max}</dd></div>`; }).join('')}</dl>
+    <dl class="vc-ev" aria-label="Evidence">${rows}</dl>
+    <div class="vc-tags">${conf ? `<span class="vc-tag conf-${conf}${conf === 'high' ? ' good' : conf === 'low' ? ' warn' : ''}">${conf} confidence</span>` : ''}${arr(c.missing).map((m) => `<span class="vc-tag warn">no ${esc(m)}</span>`).join('')}</div>
+    ${beats.length ? `<p class="vc-plan vc-beats">Source: ${beats.join(' · ')}</p>` : ''}`;
+};
+
+async function loadDrafts(g) {
+  try {
+    const st = await call('vod_drafts_get', { reportId: g.id }, { quiet: true });
+    if (vod !== g) return;
+    Object.assign(g, { drafts: st.drafts || {}, safe: st.safe, writer: !!st.writer, folder: st.folder || '' });
+    renderVod();
+  } catch {}
+}
+// A pick's draft as the analysis suggests it (before you change anything): its times, opening shot and transcript lines.
+function defaultDraft(c) {
+  const a = c.start, b = c.end, fs = c.firstShot || {}, local = (vod.source || {}).kind === 'file';
+  const useTeaser = local && fs.kind === 'teaser';
+  let at = Number.isFinite(fs.at) && local ? fs.at : a;
+  const len = Math.min(useTeaser ? 3 : 5, Math.max(0.5, Number.isFinite(fs.len) ? fs.len : 1.5));
+  if (!useTeaser && (at < a || at + len > b)) at = a;
+  // Auto-caption censor marks ("[ __ ]") are never shown as words; the line keeps the rest.
+  const captions = arr(c.lines).filter((l) => l.t1 > a && l.t0 < b).map((l) => ({ t0: Math.max(l.t0, a), t1: Math.min(l.t1, b), text: uncensor(l.text), low: !!l.low, ...(l.conf != null ? { conf: l.conf } : {}) })).filter((l) => l.text);
+  return { sourceIn: a, sourceOut: b, firstShot: { at, len }, useTeaser, layout: 'gameplay', captions, hook: '', analysis: '' };
+}
+const uncensor = (t) => String(t || '').replace(/\[(?:\s|\\h|h(?=_))*_+(?:\s|\\h|(?<=_)h)*\]/g, ' ').split(/\s+/).filter(Boolean).join(' ');
+const draftOf = (i) => JSON.parse(JSON.stringify((vod.drafts || {})[i] || defaultDraft(vod.candidates[i])));
+const hasFacecam = (c) => arr(c.layouts).includes('facecam') || arr(c.facecamBox).length === 4;
+
+function toggleEditor(i) {
+  const was = vod.ed && vod.ed.i;
+  vod.ed = null;
+  if (was !== i) openEditor(i);
+  renderVod();
+  edSync();
+  const btn = $(`[data-vedit="${i}"]`);
+  if (was === i) btn && btn.focus();
+  else $('#vodList .vc-edit [data-ed="at"]')?.focus({ preventScroll: true });
+}
+function openEditor(i) {
+  const c = vod.candidates[i], d = draftOf(i);
+  vod.ed = { i, d, frames: [], html: edHTML(c, d, i), safe: false };
+  call('vod_draft_frames', { reportId: vod.id, index: i }, { quiet: true })
+    .then((f) => vod.ed && vod.ed.i === i && ((vod.ed.frames = arr(f)), drawFrames()))
+    .catch((e) => vod.ed && vod.ed.i === i && setHTML($('#vcFrames'), `<p class="hint">${esc(String(e))}</p>`));
+}
+const capRow = (l, k) => `<tr class="${l.low ? 'is-low' : ''}" data-cap="${k}">
+    <td><input data-c="t0" value="${fmtT(l.t0)}" aria-label="Line ${k + 1} from" inputmode="decimal" /></td>
+    <td><input data-c="t1" value="${fmtT(l.t1)}" aria-label="Line ${k + 1} to" inputmode="decimal" /></td>
+    <td><input data-c="text" value="${esc(l.text)}" maxlength="120" aria-label="Line ${k + 1} text${l.low ? ' (unclear: check it)' : ''}"${l.low ? ' aria-describedby="vcLowNote"' : ''} />${l.low ? '<span class="vc-tag warn" title="Whisper was unsure of this line: listen and correct it, or delete it">check</span>' : ''}</td>
+    <td><button class="ghost small" data-ed-act="delcap" data-k="${k}" aria-label="Delete line ${k + 1}">✕</button></td></tr>`;
+const capRows = (d) => d.captions.map((l, k) => [`${k}:${l.t0}:${l.t1}:${l.low}:${l.text}`, capRow(l, k)]);
+function edHTML(c, d, i) {
+  const face = hasFacecam(c);
+  return `<li class="vc-edit" id="vcEd-${i}" role="region" aria-label="Draft for ${clock(c.start)}">
+  <div class="vc-ed-main">
+    <div class="vc-warn" data-ed-warn role="status" aria-live="polite" hidden></div>
+    <fieldset><legend>Opening shot</legend>
+      <div class="vc-ed-line"><label>At <input data-ed="at" value="${fmtT(d.firstShot.at)}" inputmode="decimal" /></label>
+        <label>Length <input data-ed="len" type="number" min="0.5" max="5" step="0.1" value="${d.firstShot.len}" /> s</label>
+        <label class="vc-sw"><span class="switch"><input type="checkbox" data-ed="teaser"${d.useTeaser ? ' checked' : ''} /><span></span></span>Use teaser</label></div>
+      <p class="hint">Opens the short on this shot, then plays the clip. A teaser may come from outside the clip but never shows the punchline.</p>
+      <div class="vc-frames" id="vcFrames" role="group" aria-label="Frames to open on"><p class="hint">Loading frames…</p></div>
+      <div class="vc-ed-line vc-hookline"><label>Hook <input data-ed="hook" class="vc-hook" value="${esc(d.hook || '')}" maxlength="60" placeholder="Automatic, from the transcript" aria-describedby="vcHookNote" /></label>
+        <span class="hint" id="vcHookNote">Up to 7 words, shown at the top for the first seconds.</span></div>
+    </fieldset>
+    <fieldset><legend>Trim</legend>
+      <div class="vc-ed-line"><label>In <input data-ed="in" value="${fmtT(d.sourceIn)}" inputmode="decimal" /></label><label>Out <input data-ed="out" value="${fmtT(d.sourceOut)}" inputmode="decimal" /></label>
+        <span class="muted small" data-ed-len>${Math.round(d.sourceOut - d.sourceIn)} s</span></div>
+      <p class="hint">Type a time (1:02:03.5 or seconds) or use the ±1 / ±5 buttons on the row above.</p>
+    </fieldset>
+    <fieldset><legend>Layout</legend>
+      <span class="seg" role="radiogroup" aria-label="Layout"><button role="radio" data-layout="gameplay" aria-checked="${d.layout !== 'facecam'}" class="${d.layout !== 'facecam' ? 'active' : ''}">Gameplay</button><button role="radio" data-layout="facecam" aria-checked="${d.layout === 'facecam'}" class="${d.layout === 'facecam' ? 'active' : ''}"${face ? '' : ' disabled title="No facecam was found in this moment"'}>Facecam + gameplay</button></span>
+      ${face ? '' : '<p class="hint">No facecam was found in this moment, so it stays gameplay.</p>'}
+    </fieldset>
+    <fieldset><legend>Captions</legend>
+      <table class="vc-caps"><thead><tr><th>From</th><th>To</th><th>Text</th><th><span class="sr">Delete</span></th></tr></thead><tbody id="vcCaps">${capRows(d).map((r) => r[1]).join('')}</tbody></table>
+      <div class="vc-ed-line"><button class="small" data-ed-act="addcap">Add line</button><span class="hint" id="vcLowNote">Lines marked check were unclear to Whisper: correct them by ear or delete them. Nothing is filled in for you.</span></div>
+    </fieldset>
+    <fieldset><legend>Original analysis <span class="hint">optional</span></legend>
+      <textarea data-ed="analysis" rows="2" maxlength="600" placeholder="Why this moment works, in your own words (leave empty for none)">${esc(d.analysis)}</textarea>
+      ${vod.writer ? '<div class="vc-ed-line"><button class="small" data-ed-act="ai">Draft it with AI</button><span class="hint">You edit it before export.</span></div>' : '<p class="hint">No AI writer is set up: write it yourself, or leave it empty.</p>'}
+    </fieldset>
+  </div>
+  <div class="vc-ed-side">
+    <div class="vc-pv" data-pv="${d.layout}" aria-label="Preview of the short">
+      <div class="vc-pv-pic"><img data-pv-img alt="" hidden /></div><div class="vc-pv-cam"><img data-pv-cam alt="" hidden /></div>
+      <div class="vc-pv-hook">Hook</div><div class="vc-pv-cap" data-pv-cap>${esc((d.captions[0] || {}).text || 'Captions sit here')}</div>
+      <div class="vc-safe" data-safe hidden><i class="z-top"></i><i class="z-right"></i><i class="z-bottom"></i></div>
+    </div>
+    <label class="vc-sw"><span class="switch"><input type="checkbox" data-ed="safe" /><span></span></span>Show platform UI zones</label>
+    <p class="hint vc-pv-note">Shaded: Shorts / TikTok / Reels status bar, right rail and bottom bar. The hook and captions stay out of them.</p>
+    <p class="vc-ed-status muted small" data-ed-status role="status" aria-live="polite">${(vod.drafts || {})[i] ? 'Saved' : 'Not saved yet'}</p>
+    <div class="vc-ed-line"><button class="primary" data-ed-act="save">Save draft</button><button data-ed-act="close">Close</button></div>
+  </div></li>`;
+}
+const c0 = (i) => vod.candidates[i] || {};
+const edBox = () => vod && vod.ed && $(`#vcEd-${vod.ed.i}`);
+function drawFrames() {
+  const ed = vod.ed, box = $('#vcFrames');
+  if (!ed || !box) return;
+  if (!ed.frames.length) return setHTML(box, '<p class="hint">No frames could be read here.</p>');
+  setHTML(box, ed.frames.map((f) => `<button class="vc-frame" data-frame="${f.t}" aria-pressed="false" aria-label="Open on ${fmtT(f.t)}${f.label ? ` (${esc(f.label)})` : ''}"><img src="${esc(convertFileSrc(f.path))}" alt="" loading="lazy" /><small>${fmtT(f.t)}${f.label ? ` · ${esc(f.label)}` : ''}</small></button>`).join(''));
+  edSync();
+}
+// The editor's state shown in place (no redraw): frame pressed, preview picture, layout, safe zones, lengths.
+function edSync() {
+  const ed = vod.ed, box = edBox();
+  if (!ed || !box) return;
+  const d = ed.d, near = ed.frames.length ? ed.frames.reduce((a, f) => (Math.abs(f.t - d.firstShot.at) < Math.abs(a.t - d.firstShot.at) ? f : a)) : null;
+  $$('[data-frame]', box).forEach((b) => setAttr(b, 'aria-pressed', String(near && +b.dataset.frame === near.t && Math.abs(near.t - d.firstShot.at) < 0.75)));
+  for (const img of [$('[data-pv-img]', box), $('[data-pv-cam]', box)]) {
+    const src = near ? convertFileSrc(near.path) : '';
+    if (src && img.getAttribute('src') !== src) img.src = src;
+    img.hidden = !src;
+  }
+  setAttr($('.vc-pv', box), 'data-pv', d.layout);
+  $$('[data-layout]', box).forEach((b) => (b.classList.toggle('active', b.dataset.layout === d.layout), setAttr(b, 'aria-checked', String(b.dataset.layout === d.layout))));
+  setText($('[data-ed-len]', box), `${Math.round(d.sourceOut - d.sourceIn)} s${Math.abs(d.firstShot.at - d.sourceIn) > 0.05 ? ` + ${d.firstShot.len} s opening` : ''}`);
+  setText($('[data-pv-cap]', box), (d.captions[0] || {}).text || 'Captions sit here');
+  setText($('.vc-pv-hook', box), d.hook || 'Hook');
+  const rs = rescoreOf(vod, ed.i), warn = $('[data-ed-warn]', box), cuts = rs ? arr(rs.warnings) : [];
+  warn.hidden = !cuts.length && !(rs && !rs.rescored);
+  setHTML(warn, rs ? `${cuts.length ? `<b>This edit ${cuts.map(esc).join('; ')}.</b>` : ''} <span>${rs.rescored ? 'Score updated for the new range.' : `Score not re-scored: ${Math.round((c0(ed.i).editorial || {}).total || 0)} is still the analysed range's.`}</span>` : '');
+  const safe = $('[data-safe]', box), z = vod.safe;
+  safe.hidden = !ed.safe;
+  const pct = (v, of) => `${((v / of) * 100).toFixed(2)}%`;
+  if (z) {
+    // The hook and captions where the render puts them: inside the same zones (from the app, not copied here).
+    const hook = $('.vc-pv-hook', box), cap = $('[data-pv-cap]', box);
+    if (hook.style.top !== pct(z.top + 20, z.h)) hook.style.top = pct(z.top + 20, z.h);
+    if (cap.style.bottom !== pct(z.bottom, z.h)) Object.assign(cap.style, { bottom: pct(z.bottom, z.h), left: pct(z.right, z.w), right: pct(z.right, z.w) });
+  }
+  if (z && ed.safe) {
+    $('.z-top', safe).style.height = pct(z.top, z.h);
+    $('.z-bottom', safe).style.height = pct(z.bottom, z.h);
+    Object.assign($('.z-right', safe).style, { width: pct(z.right, z.w), top: pct(z.top, z.h), bottom: pct(z.bottom, z.h) });
+  }
+}
+// The fields read back into the draft (a field that does not read as a time keeps its last value and says so).
+function edRead() {
+  const ed = vod.ed, box = edBox(), d = ed.d, bad = [];
+  const t = (sel, cur, what) => { const el = $(sel, box), v = parseT(el.value); if (Number.isNaN(v)) bad.push(what); return Number.isNaN(v) ? cur : v; };
+  d.firstShot.at = t('[data-ed="at"]', d.firstShot.at, 'opening shot time');
+  const len = +$('[data-ed="len"]', box).value;
+  if (Number.isFinite(len) && len > 0) d.firstShot.len = len;
+  d.useTeaser = $('[data-ed="teaser"]', box).checked;
+  d.hook = $('[data-ed="hook"]', box).value.trim();
+  d.analysis = $('[data-ed="analysis"]', box).value;
+  d.captions = $$('#vcCaps tr', box).map((tr) => {
+    const k = +tr.dataset.cap, old = d.captions[k] || {};
+    return { t0: t(`[data-cap="${k}"] [data-c="t0"]`, old.t0, `line ${k + 1} start`), t1: t(`[data-cap="${k}"] [data-c="t1"]`, old.t1, `line ${k + 1} end`), text: $('[data-c="text"]', tr).value, low: !!old.low };
+  });
+  return bad;
+}
+let edSaving = Promise.resolve();
+function edStatus(msg, err) {
+  const el = $('[data-ed-status]', edBox() || document);
+  if (!el) return;
+  setText(el, msg);
+  el.classList.toggle('err', !!err);
+}
+// Saves the draft (checked by the app); on success the fields show what was saved.
+function edSave() {
+  const ed = vod.ed;
+  if (!ed) return edSaving;
+  const bad = edRead();
+  if (bad.length) {
+    edStatus(`Not saved: ${bad.join(', ')} is not a time (use 1:02:03.5 or seconds)`, true);
+    return edSaving;
+  }
+  const g = vod, i = ed.i, draft = JSON.parse(JSON.stringify(ed.d));
+  edStatus('Saving…');
+  edSaving = edSaving.then(async () => {
+    try {
+      const saved = await call('vod_draft_set', { reportId: g.id, index: i, draft }, { quiet: true });
+      if (vod !== g) return;
+      const first = !g.drafts[i], was = g.drafts[i];
+      g.drafts[i] = saved;
+      // Re-scored when the range differs from the last one scored (or analysed), or the opening shot moved.
+      const last = g.rescore[i] || { a: g.orig[i][0], b: g.orig[i][1] };
+      if (Math.abs(last.a - saved.sourceIn) > 0.001 || Math.abs(last.b - saved.sourceOut) > 0.001 || (was && moved(was, saved))) rescoreNow(g, i, saved);
+      if (!g.ed || g.ed.i !== i) return;
+      g.ed.d = JSON.parse(JSON.stringify(saved));
+      edFill();
+      edStatus('Saved');
+      if (first) renderVod(); // the row's button now says Edit draft
+    } catch (e) {
+      edStatus(`Not saved: ${e}`, true);
+    }
+  });
+  return edSaving;
+}
+// The draft's values into the fields (only those that differ; after a save, never the one being typed in).
+function edFill(force) {
+  const ed = vod.ed, box = edBox(), d = ed.d;
+  if (!box) return;
+  const put = (el, v) => el && (force || el !== document.activeElement) && el.value !== String(v) && (el.value = v);
+  put($('[data-ed="at"]', box), fmtT(d.firstShot.at));
+  put($('[data-ed="len"]', box), d.firstShot.len);
+  put($('[data-ed="in"]', box), fmtT(d.sourceIn));
+  put($('[data-ed="out"]', box), fmtT(d.sourceOut));
+  $('[data-ed="teaser"]', box).checked = d.useTeaser;
+  put($('[data-ed="hook"]', box), d.hook || '');
+  patchList($('#vcCaps', box), capRows(d));
+  edSync();
+}
+// After a trim: captions outside the new range are dropped or clipped to it (never invented), and an opening shot from
+// inside the clip moves with it.
+function fitDraft(d) {
+  d.captions = d.captions.filter((l) => l.t1 > d.sourceIn && l.t0 < d.sourceOut).map((l) => ({ ...l, t0: Math.max(l.t0, d.sourceIn), t1: Math.min(l.t1, d.sourceOut) }));
+  if (!d.useTeaser && (d.firstShot.at < d.sourceIn || d.firstShot.at + d.firstShot.len > d.sourceOut)) d.firstShot.at = d.sourceIn;
+}
+// A nudge on the row moved the pick: its draft (open or saved) follows.
+function trimmed(i) {
+  const c = vod.candidates[i], open = vod.ed && vod.ed.i === i;
+  if (!open && !(vod.drafts || {})[i]) return rescoreNow(vod, i, { sourceIn: c.start, sourceOut: c.end });
+  if (open) edRead();
+  const d = open ? vod.ed.d : draftOf(i);
+  (d.sourceIn = c.start), (d.sourceOut = c.end);
+  fitDraft(d);
+  if (open) return edFill(true), edSave();
+  const g = vod;
+  call('vod_draft_set', { reportId: g.id, index: i, draft: d }, { quiet: true }).then((s) => ((g.drafts[i] = s), rescoreNow(g, i, s))).catch((e) => toast(`Draft not updated: ${e}`, true));
+}
+// In/out or the opening shot changed between two drafts.
+const moved = (a, b) => ['sourceIn', 'sourceOut'].some((k) => Math.abs(a[k] - b[k]) > 0.001) || Math.abs(a.firstShot.at - b.firstShot.at) > 0.001 || Math.abs(a.firstShot.len - b.firstShot.len) > 0.001 || !!a.useTeaser !== !!b.useTeaser;
+// What the edited range cuts (a beat, the punchline, a hook/payoff line) and its score: on the row and in the editor.
+async function rescoreNow(g, i, d) {
+  const n = ((g.rsq ||= {})[i] = ((g.rsq || {})[i] || 0) + 1);
+  try {
+    const r = await call('vod_rescore', { reportId: g.id, index: i, sourceIn: d.sourceIn, sourceOut: d.sourceOut }, { quiet: true });
+    if (vod !== g || g.rsq[i] !== n) return; // a later edit's answer wins
+    g.rescore[i] = { ...r, a: d.sourceIn, b: d.sourceOut };
+    renderVod();
+    edSync();
+  } catch {}
+}
+// Typed in/out: through the same trim as the nudges (kept near the moment, never over a menu screen), then saved.
+async function edTrim() {
+  const ed = vod.ed, box = edBox(), g = vod, i = ed.i;
+  const a = parseT($('[data-ed="in"]', box).value), b = parseT($('[data-ed="out"]', box).value);
+  if (Number.isNaN(a) || Number.isNaN(b)) return edStatus('Not saved: In and Out must be times (1:02:03.5 or seconds)', true);
+  try {
+    const r = await call('vod_trim', { reportId: g.id, index: i, start: a, end: b }, { quiet: true });
+    if (vod !== g) return;
+    g.candidates[i] = r;
+    if (Math.abs(r.start - a) > 0.05 || Math.abs(r.end - b) > 0.05) toast(`Kept within the moment: ${clock(r.start)} – ${clock(r.end)}`);
+    trimmed(i);
+    renderVod();
+  } catch (e) {
+    edStatus(`Can't trim there: ${e}`, true);
+    edFill();
+  }
+}
+async function edClick(e) {
+  const ed = vod.ed, box = edBox();
+  if (!ed || !box) return;
+  const t = e.target, act = t.closest('[data-ed-act]'), lay = t.closest('[data-layout]'), fr = t.closest('[data-frame]');
+  if (lay && !lay.disabled) return edRead(), (ed.d.layout = lay.dataset.layout), edSync(), edSave();
+  if (fr) {
+    edRead();
+    const at = +fr.dataset.frame;
+    ed.d.firstShot.at = at;
+    // A frame outside the clip can only be a teaser.
+    if (at < ed.d.sourceIn || at + ed.d.firstShot.len > ed.d.sourceOut) (ed.d.useTeaser = true), (ed.d.firstShot.len = Math.min(ed.d.firstShot.len, 3));
+    edFill(true);
+    return edSave();
+  }
+  if (!act) return;
+  const a = act.dataset.edAct;
+  if (a === 'close') return toggleEditor(ed.i);
+  if (a === 'save') return edSave();
+  if (a === 'addcap') {
+    edRead();
+    const last = ed.d.captions[ed.d.captions.length - 1], t0 = last ? Math.min(last.t1, ed.d.sourceOut - 0.5) : ed.d.sourceIn;
+    ed.d.captions.push({ t0, t1: Math.min(t0 + 2, ed.d.sourceOut), text: '', low: false });
+    patchList($('#vcCaps', box), capRows(ed.d));
+    return $('#vcCaps tr:last-child [data-c="text"]', box)?.focus();
+  }
+  if (a === 'delcap') {
+    edRead();
+    const k = +act.dataset.k;
+    ed.d.captions.splice(k, 1);
+    patchList($('#vcCaps', box), capRows(ed.d));
+    ($(`#vcCaps [data-cap="${Math.min(k, ed.d.captions.length - 1)}"] [data-c="text"]`, box) || $('[data-ed-act="addcap"]', box)).focus();
+    return edSave();
+  }
+  if (a === 'ai') {
+    act.disabled = true;
+    edStatus('The AI writer is drafting it…');
+    try {
+      await edSave();
+      const text = await call('vod_draft_analysis', { reportId: vod.id, index: ed.i }, { quiet: true });
+      const ta = $('[data-ed="analysis"]', box);
+      if (ta && !ta.value.trim()) ta.value = text;
+      else if (ta) ta.value = `${ta.value.trim()}\n${text}`;
+      edSave();
+    } catch (err) {
+      edStatus(`No draft: ${err}`, true);
+    } finally {
+      act.disabled = false;
+    }
+  }
+}
+$('#vodList').addEventListener('change', (e) => {
+  if (!vod || !vod.ed || !e.target.closest('.vc-edit')) return;
+  const k = e.target.dataset.ed;
+  if (k === 'safe') return (vod.ed.safe = e.target.checked), edSync();
+  if (k === 'in' || k === 'out') return edTrim();
+  if (k === 'teaser' && !e.target.checked) {
+    edRead();
+    fitDraft(vod.ed.d); // back inside the clip
+    edFill(true);
+  }
+  edSave();
+});
+$('#vodList').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !vod || !vod.ed || !e.target.closest('.vc-edit')) return;
+  e.preventDefault();
+  toggleEditor(vod.ed.i);
+});
+$('#btnVodExport').onclick = () => {
+  if (!vod || !vod.picked.size) return toast('Tick at least one draft', true);
+  const g = vod, shown = new Set(shownPicks(g)), picks = [...g.picked].filter((i) => shown.has(i)).sort((a, b) => a - b);
+  stopVodAudio();
+  task(`Exporting ${picks.length} draft(s)…`, async () => {
+    if (g.ed) await edSave();
+    const ready = [];
+    for (const i of picks) {
+      if (g.drafts[i]) {
+        ready.push(i);
+        continue;
+      }
+      try {
+        g.drafts[i] = await call('vod_draft_set', { reportId: g.id, index: i, draft: defaultDraft(g.candidates[i]) }, { quiet: true });
+        ready.push(i);
+      } catch (e) {
+        toast(`${clock(g.candidates[i].start)}: open Edit first (${e})`, true);
+      }
+    }
+    if (!ready.length) return;
+    const r = (await call('vod_drafts_export', { reportId: g.id, picks: ready, folder: $('#vodFolder').value.trim() })) || {};
+    const done = arr(r.exported).length;
+    toast(`${done}/${picks.length} draft${picks.length > 1 ? 's' : ''} exported to ${r.folder || 'the folder'} (MP4 + .srt). Nothing was uploaded.`, done < picks.length);
+    if (vod === g) renderVod();
   });
 };
 
