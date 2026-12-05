@@ -365,6 +365,18 @@ pub fn create_clip_jobs(url: &str, title: &str, channel: &str, extra_tags: &[Str
     Ok(ids)
 }
 
+/// YouTube says this video is Creative Commons (CC BY): the Data API when signed in, else yt-dlp's licence field (YouTube's
+/// own, not the description), exactly.
+fn youtube_cc(s: &Settings, info: &Value) -> bool {
+    let id = info["id"].as_str().unwrap_or("");
+    if crate::youtube::is_connected() && !id.is_empty() {
+        if let Ok(l) = crate::youtube::video_license(s, id) {
+            return l == "creativeCommon";
+        }
+    }
+    info["license"].as_str() == Some("Creative Commons Attribution license (reuse allowed)")
+}
+
 /// Shared download + moment picks for a clip group (deleted once every part has been cut).
 fn source_dir(group: &str) -> PathBuf {
     out_dir().join("_sources").join(group)
@@ -383,9 +395,18 @@ fn pick_moments(s: &Settings, id: &str, st: &JobState, group: &str, parts: u32, 
         stage(id, 1, 7, &format!("Downloading “{}”…", st.source_title), log);
         crate::tools::download_video(&st.source_url, &src, log)?;
     }
-    let total = media::duration(&src.join("source.mp4"))?;
     // Pasted links arrive without a title or channel: take them from what yt-dlp saved.
     let info: Value = fs::read_to_string(src.join("source.info.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // A YouTube clip is posted with a Creative Commons credit, so the video must really be CC BY: YouTube's own licence
+    // (the API, or yt-dlp's licence field), never the link alone. Anything else is refused and its download removed.
+    if kind == "youtube" && !youtube_cc(s, &info) {
+        let _ = fs::remove_dir_all(&src);
+        bail!(
+            "“{}” is not Creative Commons on YouTube, so it can't be clipped and credited as CC BY. Clip your own videos, or files the creator authorized, in Clips → Long video / stream VOD",
+            info["title"].as_str().unwrap_or("This video")
+        );
+    }
+    let total = media::duration(&src.join("source.mp4"))?;
     let pick = |given: &str, keys: [&str; 2]| if given.is_empty() || given == "Clip" { keys.iter().find_map(|k| info[*k].as_str()).unwrap_or(given).to_string() } else { given.to_string() };
     let (src_title, src_channel) = (pick(&st.source_title, ["title", "fulltitle"]), pick(&st.source_channel, ["uploader", "channel"]));
     let mut transcript = fs::read_dir(&src)?
@@ -905,4 +926,15 @@ fn jobs_made_together_never_share_a_folder() {
     let ids: Vec<String> = (0..20).map(|_| create_job("A very long title that is the same for every clip of one video at 1:00", &[]).unwrap()).collect();
     let unique: std::collections::HashSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len(), "{ids:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_pasted_youtube_link_must_really_be_creative_commons() {
+    let _ = crate::settings::CONFIG_DIR.set(std::env::temp_dir().join(format!("aiyt-cc-pl-{}", std::process::id())));
+    let s = Settings::default();
+    assert!(youtube_cc(&s, &serde_json::json!({"id": "x", "license": "Creative Commons Attribution license (reuse allowed)"})));
+    assert!(!youtube_cc(&s, &serde_json::json!({"id": "x"}))); // a streamer's normal upload: standard licence, no field
+    assert!(!youtube_cc(&s, &serde_json::json!({"id": "x", "license": "Standard YouTube License"})));
+    assert!(!youtube_cc(&s, &serde_json::json!({"id": "x", "description": "Creative Commons Attribution license (reuse allowed)"})));
 }
