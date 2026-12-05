@@ -1005,7 +1005,13 @@ fn accept_lines(lines: &Value, start: f64, end: f64) -> Vec<Value> {
         .flatten()
         .filter_map(|l| {
             let (at, line) = (l["at"].as_f64()?, l["line"].as_str()?.trim());
-            (at >= start && at <= end - 1.5 && !line.is_empty() && line.split_whitespace().count() <= 18).then(|| json!({"at": at, "line": line}))
+            let words = line.split_whitespace().count();
+            if at < start || at >= end || line.is_empty() || words > 18 {
+                return None;
+            }
+            // A line placed too late to be said before the clip ends starts earlier instead (about 3 words a second).
+            let at = at.min(end - (words as f64 / 3.0 + 0.6));
+            (at >= start).then(|| json!({"at": at, "line": line}))
         })
         .take(3)
         .collect()
@@ -1764,6 +1770,11 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
     cut
 }
 
+/// A narration line starting at `at` (clip seconds) and lasting `len` ends before the clip does.
+fn line_fits(at: f64, len: f64, dur: f64) -> bool {
+    at >= 0.0 && at + len <= dur - 0.05
+}
+
 /// yt-dlp's comments file names the people who wrote them: removed as soon as their timestamps are read, and on drop
 /// (an early return, a panic) as well.
 struct RawComments(PathBuf);
@@ -1906,7 +1917,8 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
                 fs::copy(&wav, &paced)?;
             }
         }
-        let d = media::duration(&paced).unwrap_or(0.0).min(dur - rel);
+        // Its real length: a line is moved to fit, never cut off at the end of the clip.
+        let d = media::duration(&paced).unwrap_or(0.0);
         if d > 0.0 {
             made.push((*rel, d, format!("nar-{k}/line.wav"), text.clone(), *intro));
         }
@@ -1916,8 +1928,16 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     let mut placed = clip_style::place_lines(&free, &speech, &energy, dur).into_iter();
     let mut voices: Vec<(f64, String)> = vec![];
     let mut said: Vec<Vec<clip_style::Word>> = vec![];
+    let mut fitted = 0;
     for (rel, d, file, text, intro) in &made {
         let at = if *intro { 0.0 } else { placed.next().unwrap_or(*rel) };
+        if !line_fits(at, *d, dur) {
+            log(&format!("  narration line skipped: it is {d:.1}s long and does not fit before the clip ends: \"{}\"", first_words(text, 5)));
+            continue;
+        }
+        if !*intro {
+            fitted += 1;
+        }
         if (at - rel).abs() > 0.05 {
             log(&format!("  narration moved {:+.1}s into a quieter gap: \"{}\"", at - rel, first_words(text, 5)));
         }
@@ -1925,7 +1945,7 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
         said.push(clip_style::narration_words(text, at, *d));
     }
     let planned = lines.iter().filter(|l| l["line"].as_str().is_some_and(|t| !t.trim().is_empty()) && l["at"].as_f64().is_some_and(|at| at - start >= 0.0 && at - start <= dur - 1.0)).count();
-    let recorded = made.iter().filter(|m| !m.4).count();
+    let recorded = fitted;
     if let Some(why) = narration_gap(planned, recorded) {
         // An unnarrated clip is close to a plain re-upload: it waits for the user instead of posting by itself.
         log(&format!("  held for review: {why}"));
@@ -2654,4 +2674,17 @@ fn the_raw_comments_file_never_outlives_its_step() {
     RawComments(f.clone()).remove().unwrap();
     assert!(!f.exists());
     assert!(RawComments(f.clone()).remove().is_ok()); // already gone is fine
+}
+
+#[cfg(test)]
+#[test]
+fn narration_is_never_cut_off_at_the_end() {
+    // The writer put a 14-word line 2 s before the end of a 32 s clip: it starts early enough to be said in full.
+    let kept = accept_lines(&json!([{"at": 1110.0, "line": "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"}]), 1080.0, 1112.0);
+    let at = kept[0]["at"].as_f64().unwrap();
+    assert!(at <= 1112.0 - 14.0 / 3.0 - 0.5 && at >= 1080.0, "{at}");
+    // A line that cannot be moved inside the clip is dropped (and the clip is then held for review).
+    assert!(accept_lines(&json!([{"at": 1081.0, "line": "word ".repeat(17)}]), 1080.0, 1084.0).is_empty());
+    assert!(line_fits(28.0, 3.5, 32.0));
+    assert!(!line_fits(29.8, 4.4, 32.0));
 }
