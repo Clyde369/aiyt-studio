@@ -11,6 +11,7 @@
 use crate::llm::{command, run};
 use crate::pipeline::{self, stage, JobState};
 use crate::settings::{out_dir, Settings};
+use crate::vod_signals::{self as sig, reaction, top_third};
 use crate::{clip_style, ledger, llm, media, tools};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,15 @@ pub const MAX_CLIPS: usize = 20;
 pub const AUTO_MAX: usize = MAX_CLIPS;
 /// The fit score (out of 100) a moment needs to be offered. Nothing below it is padded in to reach the count.
 pub const VIABLE: u8 = 45;
+/// The share of the fit score that comes from the crowd and reactions: with YouTube's Most replayed (the strongest crowd
+/// signal), with timestamped comments only, and with neither.
+const VIRAL_HEAT: f64 = 0.50;
+const VIRAL_CROWD: f64 = 0.40;
+const VIRAL_SOLO: f64 = 0.25;
+/// How many windows of the whole video are looked at closely, and how many of a link are downloaded small to look at.
+const LOOK: usize = 40;
+const PROBES: usize = 24;
+const PROBE_JOBS: usize = 4;
 /// Chat reacts a few seconds after the moment it reacts to.
 const CHAT_LAG: usize = 6;
 /// Extra seconds fetched around each chosen part of a link, so the cut can start and end exactly.
@@ -161,6 +171,8 @@ pub struct Feat {
     pub used: bool,
     /// Seconds to the nearest part of this source already made into a short.
     pub near_used: f64,
+    /// The crowd, sound and word signals of this window (per-second lists start at `from`).
+    pub sig: sig::Sig,
 }
 
 // ---------- small helpers ----------
@@ -282,97 +294,24 @@ pub fn credit(src: &VodSource, title: &str, channel: &str) -> String {
 
 // ---------- signals ----------
 
-/// ffmpeg astats lines (one frame per second) -> (RMS dB, peak dB) per second; silence and gaps are -90.
-pub fn parse_loudness(text: &str, secs: usize) -> Vec<(f64, f64)> {
-    let mut out = vec![(-90.0, -90.0); secs];
-    let mut at: Option<usize> = None;
-    let db = |v: &str| v.trim().parse::<f64>().ok().map(|x| if x.is_finite() { x.clamp(-90.0, 0.0) } else { -90.0 });
-    for line in text.lines() {
-        if let Some(t) = line.split("pts_time:").nth(1) {
-            at = t.split_whitespace().next().and_then(|x| x.parse::<f64>().ok()).map(|x| x.max(0.0) as usize).filter(|i| *i < secs);
-        } else if let (Some(i), Some((k, v))) = (at, line.split_once('=')) {
-            match (k.ends_with("RMS_level"), k.ends_with("Peak_level"), db(v)) {
-                (true, _, Some(x)) => out[i].0 = x,
-                (_, true, Some(x)) => out[i].1 = x,
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
 /// ffmpeg's scene-change frames (select + metadata=print) -> their times, `offset` added.
 pub fn parse_scenes(text: &str, offset: f64) -> Vec<f64> {
     text.lines().filter_map(|l| l.split("pts_time:").nth(1).and_then(|t| t.split_whitespace().next()).and_then(|x| x.parse::<f64>().ok())).map(|t| offset + t).collect()
 }
 
-/// Words viewers type when something just happened.
-const HYPE: [&str; 18] = ["lol", "lmao", "haha", "kekw", "lul", "omegalul", "pog", "clip", "wtf", "omg", "no way", "lets go", "let's go", "insane", "holy", "😂", "🤣", "💀"];
-
-fn hype(text: &str) -> bool {
-    let t = text.to_lowercase();
-    HYPE.iter().any(|w| t.contains(w)) || t.contains(":face-with-tears-of-joy:") || t.contains(":rolling_on_the_floor_laughing:")
-}
-
-/// yt-dlp's live_chat.json (one JSON object per line) -> chat activity per second of the video, moved back by the time
-/// chat takes to react. A message counts 1, a hype message 2, a paid one 3.
-pub fn chat_rate(jsonl: &str, secs: usize) -> Vec<f64> {
+/// Chat activity per second of the video (messages already moved back by the time chat takes to react). A message
+/// counts 1, a laugh/hype one 2, a paid one 3.
+fn chat_counts(msgs: &[sig::ChatMsg], secs: usize) -> Vec<f64> {
     let mut out = vec![0.0; secs];
-    for line in jsonl.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let replay = &v["replayChatItemAction"];
-        let ms = replay["videoOffsetTimeMsec"].as_str().and_then(|x| x.parse::<i64>().ok()).or(replay["videoOffsetTimeMsec"].as_i64());
-        let Some(ms) = ms.filter(|m| *m >= 0) else { continue };
-        let at = (ms as usize / 1000).saturating_sub(CHAT_LAG);
-        if at >= secs {
-            continue;
-        }
-        for a in replay["actions"].as_array().into_iter().flatten() {
-            let item = &a["addChatItemAction"]["item"];
-            let (msg, paid) = match (&item["liveChatTextMessageRenderer"], &item["liveChatPaidMessageRenderer"]) {
-                (m, _) if m.is_object() => (m, false),
-                (_, m) if m.is_object() => (m, true),
-                _ => continue,
-            };
-            let text: String = msg["message"]["runs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|r| r["text"].as_str().map(String::from).unwrap_or_else(|| r["emoji"]["shortcuts"][0].as_str().unwrap_or("").to_string()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            out[at] += if paid { 3.0 } else if hype(&text) { 2.0 } else { 1.0 };
-        }
+    for m in msgs.iter().filter(|m| m.at < secs) {
+        out[m.at] += if m.paid { 3.0 } else if sig::hype_tokens(&m.text) > 0 { 2.0 } else { 1.0 };
     }
     out
 }
 
-/// Laughter or cheering in a transcript line: a reaction, not just noise.
-fn reaction(text: &str) -> bool {
-    let t = text.to_lowercase();
-    ["[laughter]", "[laughs]", "(laughs)", "(laughter)", "haha", "[applause]", "[cheering]", "[cheers]"].iter().any(|w| t.contains(w))
-}
-
-/// Laughter, cheering, shouting and hype words in the captions, per second.
+/// Laughter, cheering, shouting, hype words and questions answered in the captions, per second.
 pub fn text_cues(segs: &[(f64, f64, String)], secs: usize) -> Vec<f64> {
-    let mut out = vec![0.0; secs];
-    for (a, b, text) in segs {
-        let t = text.to_lowercase();
-        let mut cue = if reaction(text) { 2.0 } else { 0.0 };
-        cue += ["oh my god", "no way", "what the", "let's go", "lets go", "holy", "insane", "clip that", "clip it", "oh no", "are you kidding"].iter().filter(|w| t.contains(*w)).count().min(3) as f64;
-        if text.contains('!') {
-            cue += 0.5;
-        }
-        let shouted = text.split_whitespace().filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !w.chars().any(|c| c.is_lowercase())).count();
-        if shouted >= 2 {
-            cue += 1.0;
-        }
-        if cue > 0.0 {
-            let (from, to) = (a.max(0.0) as usize, (b.ceil().max(*a) as usize + 1).min(secs));
-            out.iter_mut().take(to).skip(from).for_each(|x| *x += cue);
-        }
-    }
-    out
+    sig::word_cues(segs, secs).0
 }
 
 /// How far each value stands above what is typical for this video (robust: median and MAD), 0 to 4.
@@ -396,8 +335,10 @@ fn norm(xs: &[f64]) -> Vec<f64> {
     xs.iter().map(|x| ((x - med) / scale).clamp(0.0, 4.0)).collect()
 }
 
-/// Per-second excitement from every signal there is (loudness, chat, captions), plus each signal on its own. A missing
-/// signal (no chat replay, no captions) leaves the others to decide. Only a first sift: the fit score decides.
+/// Per-second excitement from every signal there is (loudness, chat, captions), plus each signal on its own. Loudness and
+/// chat count against their own local level (the 3 minutes around), not the absolute level: a loud game or a busy chat
+/// is normal for that stream, the jump is the moment. A missing signal (no chat replay, no captions) leaves the others to
+/// decide. Only a first sift: the fit score decides.
 pub fn combine(loud: &[(f64, f64)], chat: &[f64], text: &[f64]) -> (Vec<f64>, [Vec<f64>; 3]) {
     let secs = loud.len().max(chat.len()).max(text.len());
     let pad = |v: Vec<f64>| -> Vec<f64> {
@@ -405,12 +346,11 @@ pub fn combine(loud: &[(f64, f64)], chat: &[f64], text: &[f64]) -> (Vec<f64>, [V
         v.resize(secs, 0.0);
         v
     };
-    let rms = norm(&loud.iter().map(|x| x.0).collect::<Vec<_>>());
-    let peak = norm(&loud.iter().map(|x| x.1).collect::<Vec<_>>());
+    let rms = sig::rolling_spike(&loud.iter().map(|x| x.0).collect::<Vec<_>>(), 90);
+    let peak = sig::rolling_spike(&loud.iter().map(|x| x.1).collect::<Vec<_>>(), 90);
     let l = pad(rms.iter().zip(&peak).map(|(r, p)| r.max(0.75 * p)).collect());
     // Chat is smoothed over 5 seconds: single messages are noise, a burst is a reaction.
-    let smooth: Vec<f64> = (0..chat.len()).map(|i| chat[i.saturating_sub(2)..(i + 3).min(chat.len())].iter().sum::<f64>() / 5.0).collect();
-    let c = pad(norm(&smooth));
+    let c = pad(sig::rolling_spike(&sig::smooth(chat, 5), 90));
     let t = pad(norm(text));
     let has = |raw: bool, v: &[f64]| raw && v.iter().any(|x| *x > 0.0);
     let w = [
@@ -421,17 +361,6 @@ pub fn combine(loud: &[(f64, f64)], chat: &[f64], text: &[f64]) -> (Vec<f64>, [V
     let sum: f64 = w.iter().sum();
     let comb = (0..secs).map(|i| if sum > 0.0 { (w[0] * l[i] + w[1] * c[i] + w[2] * t[i]) / sum } else { 0.0 }).collect();
     (comb, [l, c, t])
-}
-
-/// Mean of the strongest third: a short burst inside a window counts, a long dull stretch does not dilute it to nothing.
-fn top_third(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let mut s = v.to_vec();
-    s.sort_by(|a, b| b.total_cmp(a));
-    let k = s.len().div_ceil(3);
-    s[..k].iter().sum::<f64>() / k as f64
 }
 
 /// A window of the first sift: where, its strongest second and how exciting it is.
@@ -463,31 +392,6 @@ pub fn windows(comb: &[f64], win: usize, hop: usize) -> Vec<Win> {
         s += hop;
     }
     out
-}
-
-/// The best `n` windows, never overlapping each other and spread across the video (at most 3 from any one stretch while
-/// others still have some). Best first.
-pub fn select(cands: &[Win], n: usize, total: f64) -> Vec<Win> {
-    let mut sorted: Vec<&Win> = cands.iter().collect();
-    sorted.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.from.total_cmp(&b.from)));
-    let buckets = n.max(1);
-    let span = (total / buckets as f64).max(1.0);
-    let mut picked: Vec<Win> = vec![];
-    let mut per = vec![0usize; buckets];
-    for capped in [true, false] {
-        for c in &sorted {
-            if picked.len() >= n {
-                break;
-            }
-            let b = ((c.peak / span) as usize).min(buckets - 1);
-            if picked.iter().any(|p| c.from < p.to && p.from < c.to) || (capped && per[b] >= 3) {
-                continue;
-            }
-            per[b] += 1;
-            picked.push((*c).clone());
-        }
-    }
-    picked
 }
 
 fn excerpt(segs: &[(f64, f64, String)], a: f64, b: f64, max: usize) -> String {
@@ -530,19 +434,30 @@ pub fn parse_ocr(out: &str) -> Vec<(String, Vec<OcrLine>)> {
     res
 }
 
-/// What a HUD line means: a mission result, a death, a kill or an objective. Letters only, so "W A S T E D" or
-/// "MISSION  PASSED!" still match.
+/// What a HUD line means: a menu/pause/loading screen, a mission result, a death, a kill or an objective. Letters only,
+/// so "W A S T E D" or "MISSION  PASSED!" still match. A menu screen is never part of a clip.
 pub fn hud_kind(text: &str) -> Option<&'static str> {
     let t = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     let squeezed: String = t.chars().filter(|c| !c.is_whitespace()).collect();
     let has = |w: &str| t.contains(w) || squeezed.contains(&w.replace(' ', ""));
-    const KINDS: [(&str, &[&str]); 4] = [
+    const KINDS: [(&str, &[&str]); 5] = [
+        ("menu", &["paused", "pause menu", "resume game", "resume", "save and quit", "quit to main menu", "main menu", "exit to menu", "loading", "press any key", "press any button", "press start", "checkpoint", "skip cutscene", "hold to skip", "press to skip", "restart mission", "select difficulty", "graphics settings", "audio settings", "controls"]),
         ("fail", &["mission failed", "wasted", "busted", "you died", "game over", "defeat", "you were eliminated"]),
         ("success", &["mission passed", "mission complete", "victory", "you win", "winner", "level complete", "objective complete", "heist complete", "achievement unlocked", "new record"]),
         ("kill", &["headshot", "double kill", "triple kill", "multi kill", "killstreak", "eliminated", "killed"]),
         ("objective", &["objective", "lose the cops", "lose your wanted level", "go to the", "get to the", "deliver the"]),
     ];
     KINDS.iter().find(|(_, words)| words.iter().any(|w| has(w))).map(|(k, _)| *k)
+}
+
+/// A HUD event that can land a clip: a result, a death or a kill (not an objective line or a menu).
+fn lands(kind: &str) -> bool {
+    matches!(kind, "success" | "fail" | "kill")
+}
+
+/// When menu, pause or loading screens were read in this window.
+fn menus(hud: &[Hud]) -> Vec<f64> {
+    hud.iter().filter(|h| h.kind == "menu").map(|h| h.t).collect()
 }
 
 /// HUD events from read frames (time, lines): sure lines only, one per kind and text within 6 seconds.
@@ -675,7 +590,7 @@ pub fn niche_words(profile: Option<&Value>) -> Vec<String> {
 /// The cut inside a window: from a clean opening to just after the payoff (the last HUD result, or the peak), within
 /// the length preset, not ending mid-sentence when that can be helped.
 pub fn plan_cut(f: &Feat, len: (f64, f64), tail: f64) -> (f64, f64) {
-    let event = f.hud.iter().filter(|h| h.kind != "objective" && h.t >= f.from && h.t <= f.to).map(|h| h.t).reduce(f64::max).unwrap_or(f.peak);
+    let event = f.hud.iter().filter(|h| lands(&h.kind) && h.t >= f.from && h.t <= f.to).map(|h| h.t).reduce(f64::max).unwrap_or(f.peak);
     let room = f.to - f.from;
     let target = ((len.0 + len.1) / 2.0).min(room);
     let mut end = (event + tail).min(f.to).max(f.from + target);
@@ -688,20 +603,91 @@ pub fn plan_cut(f: &Feat, len: (f64, f64), tail: f64) -> (f64, f64) {
             end = seg.1;
         }
     }
-    (start.max(end - len.1), end)
+    // Whole sentences: start on the hook's first word, end after the payoff's last.
+    let (start, end) = sig::snap(&f.said, start, end, f.from, f.to, len);
+    let (start, end) = (start.max(end - len.1), end);
+    // Never a menu, pause or loading screen: the cut moves or shrinks to the stretch clear of them.
+    match sig::clear_of(&menus(&f.hud), start, end, f.from, f.to, len) {
+        Some((a, b)) if (a, b) != (start, end) => sig::snap(&f.said, a, b, a, b, len),
+        _ => (start, end),
+    }
+}
+
+/// The crowd and reaction half of the fit score for the cut [start, end): (0-1, whether the crowd spoke for this video,
+/// evidence chips, reasons in plain words, whether it explains a loud stretch).
+fn viral(f: &Feat, start: f64, end: f64, said: &[&(f64, f64, String)]) -> (f64, bool, Vec<&'static str>, Vec<String>, bool) {
+    let g = &f.sig;
+    let i = |t: f64| ((t - f.from).max(0.0) as usize).min(f.excite.len().max(g.heat.len()));
+    let part = |v: &[f64]| -> Vec<f64> { v.get(i(start).min(v.len())..i(end).min(v.len())).map(|x| x.to_vec()).unwrap_or_default() };
+    let peak_at = |v: &[f64]| part(v).iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(k, x)| (start + k as f64, *x)).unwrap_or((start, 0.0));
+    let (mut chips, mut why) = (vec![], vec![]);
+    // The crowd: YouTube's Most replayed, and comments that name a time in here.
+    let heat = top_third(&part(&g.heat));
+    let pct = part(&g.heat_pct).iter().copied().fold(0.0, f64::max);
+    if !g.heat.is_empty() && heat >= 0.35 {
+        chips.push("most replayed");
+        why.push(format!("Viewers replay this part more than {:.0}% of the video (YouTube's Most replayed)", (pct * 100.0).min(99.0)));
+    }
+    let (n, likes, best) = sig::comments_in(&g.pointers, start, end);
+    // Against this video's own most-pointed-at moment (1), so a 600-like comment outweighs three small ones.
+    let cm = part(&g.comments).iter().copied().fold(0.0, f64::max);
+    if n >= 2 || (n == 1 && likes >= 10) {
+        chips.push("comments point here");
+        let quote = best.map(|p| format!(", e.g. \"{}\"", p.text.chars().take(70).collect::<String>())).unwrap_or_default();
+        why.push(format!("{n} timestamped comment{} here ({likes} like{}){quote}", if n == 1 { " points" } else { "s point" }, if likes == 1 { "" } else { "s" }));
+    }
+    let crowd = if g.heat.is_empty() { cm } else { 0.7 * heat + 0.3 * cm };
+    // Reactions: chat laughing, laughter in the room, laughter in the captions.
+    let hype = top_third(&part(&g.hype));
+    if hype >= 1.5 {
+        chips.push("chat hype");
+        why.push("Chat filled with laughs and hype (LOL, KEKW, \"clip it\") well above its usual rate".into());
+    }
+    let (lt, laugh) = peak_at(&g.laugh);
+    let heard_laugh = said.iter().find(|s| reaction(&s.2));
+    if heard_laugh.is_some() || laugh >= 0.6 {
+        chips.push("laughter");
+        why.push(match heard_laugh {
+            Some(s) => format!("Laughter in the captions at {}", hms(s.0)),
+            None => format!("Laughter or excitement in the voice at {} (bursty, breathy sound)", hms(lt)),
+        });
+    }
+    let reaction_score = (hype / 3.0).min(1.0).max(laugh).max(if heard_laugh.is_some() { 1.0 } else { 0.0 });
+    // Setup -> payoff: said ("wait…" then "no way"), or heard (quiet, then a burst).
+    let arc_said = g.arcs.iter().find(|a| a.setup >= start - 0.5 && a.payoff <= end);
+    let (bt, burst) = peak_at(&g.burst);
+    let arc = if let Some(a) = arc_said {
+        why.push(format!("Sets up (\"{}\" at {}) and pays off (\"{}\" at {})", a.setup_words, hms(a.setup), a.payoff_words, hms(a.payoff)));
+        1.0
+    } else if burst >= 0.5 && bt >= start + 2.0 {
+        why.push(format!("Goes quiet, then erupts at {}", hms(bt)));
+        0.7
+    } else {
+        0.0
+    };
+    if arc > 0.0 {
+        chips.push("setup → payoff");
+    }
+    let score = if g.crowd { 0.5 * crowd + 0.3 * reaction_score + 0.2 * arc } else { 0.6 * reaction_score + 0.4 * arc };
+    let explains = crowd >= 0.5 || hype >= 1.5 || arc > 0.0;
+    (score, g.crowd, chips, why, explains)
 }
 
 /// Ranks one window: its cut, fit score, evidence, reasons and flags. Loud alone never wins: shouting without speech,
 /// HUD or chat to explain it costs points.
 pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
-    let (start, end) = plan_cut(f, len, tail);
+    rank_cut(f, plan_cut(f, len, tail), len, niche)
+}
+
+/// Ranks one window for a given cut (the planned one, or the AI's trim of it): fit score, evidence, reasons, flags.
+fn rank_cut(f: &Feat, (start, end): (f64, f64), len: (f64, f64), niche: &[String]) -> Candidate {
     let dur = (end - start).max(1.0);
     let idx = |t: f64| ((t - f.from).max(0.0) as usize).min(f.excite.len());
     let part = |v: &[f64]| -> Vec<f64> { v.get(idx(start)..idx(end).max(idx(start))).map(|x| x.to_vec()).unwrap_or_default() };
     let (exc, loud, chat) = (top_third(&part(&f.excite)), top_third(&part(&f.loud)), top_third(&part(&f.chat)));
     let said: Vec<&(f64, f64, String)> = f.said.iter().filter(|s| s.1 > start && s.0 < end).collect();
     let words: usize = said.iter().filter(|s| !tools::is_cue(&s.2)).map(|s| s.2.split_whitespace().count()).sum();
-    let hud: Vec<&Hud> = f.hud.iter().filter(|h| h.t >= start - 0.5 && h.t <= end).collect();
+    let hud: Vec<&Hud> = f.hud.iter().filter(|h| h.kind != "menu" && h.t >= start - 0.5 && h.t <= end).collect();
     let (mut ev, mut why, mut flags) = (vec![], vec![], vec![]);
 
     // A clear first 2 seconds.
@@ -715,7 +701,7 @@ pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate
         why.push(if speaks { "Speech starts in the first 2 seconds".into() } else { "HUD text is on screen from the start".into() });
     }
     // A payoff the clip itself shows.
-    let mut payoff: f64 = if let Some(h) = hud.iter().rev().find(|h| h.kind != "objective" && h.t >= start + 0.35 * dur) {
+    let mut payoff: f64 = if let Some(h) = hud.iter().rev().find(|h| lands(&h.kind) && h.t >= start + 0.35 * dur) {
         why.push(format!("Pays off on screen: \"{}\" at {}", h.text, hms(h.t)));
         1.0
     } else if let Some(s) = said.iter().find(|s| s.0 >= start + 0.4 * dur && reaction(&s.2)) {
@@ -728,7 +714,7 @@ pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate
         let calm = !after.is_empty() && after.iter().sum::<f64>() / (after.len() as f64) < 0.6 * e.get(k).copied().unwrap_or(0.0);
         if k as f64 >= 0.4 * dur && calm { 0.5 } else { 0.0 }
     };
-    if f.said.iter().any(|s| s.0 < end - 0.3 && s.1 > end + 0.3 && !tools::is_cue(&s.2)) {
+    if f.said.iter().any(|s| s.0 < end - 0.5 && s.1 > end + 0.5 && !tools::is_cue(&s.2)) {
         payoff = (payoff - 0.3).max(0.0);
         add(&mut flags, "ends mid-sentence");
     }
@@ -796,10 +782,23 @@ pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate
     } else {
         1.0
     };
+    // What the crowd and the reactions say.
+    let (vir, crowd, chips, vwhy, explained) = viral(f, start, end, &said);
+    for c in chips {
+        add(&mut ev, c);
+    }
+    why.extend(vwhy);
     let mut penalty = 0.0;
-    if loud >= 2.0 && words < 8 && !hud_ok && chat < 1.5 {
+    if loud >= 2.0 && words < 8 && !hud_ok && chat < 1.5 && !explained {
         penalty += 0.25;
         add(&mut flags, "loud without context");
+    }
+    // Menu, pause or loading screens: a window with them is a worse bet; a cut that still shows one is never offered.
+    let menu = menus(&f.hud);
+    let menu_in_cut = menu.iter().any(|t| *t + sig::MENU_REACH > start && *t - sig::MENU_REACH < end);
+    if !menu.is_empty() {
+        penalty += 0.10;
+        add(&mut flags, if menu_in_cut { "menu screen in the clip" } else { "menu screen" });
     }
     if len.1 > 60.0 {
         add(&mut flags, LONG_CAVEAT);
@@ -807,10 +806,18 @@ pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate
     if !f.heard {
         add(&mut flags, "no transcript");
     }
-    let sum = 0.15 * (exc / 4.0).min(1.0) + 0.15 * hook + 0.20 * payoff + 0.15 * if hud_ok { 1.0 } else { 0.0 } + 0.10 * room + 0.10 * fit_niche + 0.08 * legible + 0.07 * fresh;
-    let fit_score = ((sum - penalty) * 100.0).round().clamp(0.0, 100.0) as u8;
+    let base = 0.15 * (exc / 4.0).min(1.0) + 0.15 * hook + 0.20 * payoff + 0.15 * if hud_ok { 1.0 } else { 0.0 } + 0.10 * room + 0.10 * fit_niche + 0.08 * legible + 0.07 * fresh;
+    // The crowd weighs most when it spoke for this video; otherwise reactions and setup -> payoff still count. (Measured:
+    // a softer blend that spared moments without crowd evidence offered more of them but found half as many of the
+    // video's most replayed moments.)
+    let share = if !f.sig.heat.is_empty() { VIRAL_HEAT } else if crowd { VIRAL_CROWD } else { VIRAL_SOLO };
+    let sum = (1.0 - share) * base + share * vir;
+    let mut fit_score = ((sum - penalty) * 100.0).round().clamp(0.0, 100.0) as u8;
+    if menu_in_cut {
+        fit_score = fit_score.min(VIABLE - 1);
+    }
     let opens = if speaks { "opens on speech" } else if hud_open || cut_open { "opens on a cut or HUD text" } else { "opens mid-action" };
-    let lands = hud.iter().rev().find(|h| h.kind != "objective").map(|h| format!("lands on \"{}\" at {}", h.text, hms(h.t))).unwrap_or_else(|| format!("builds to the peak at {}", hms(f.peak)));
+    let lands = hud.iter().rev().find(|h| lands(&h.kind)).map(|h| format!("lands on \"{}\" at {}", h.text, hms(h.t))).unwrap_or_else(|| format!("builds to the peak at {}", hms(f.peak)));
     Candidate {
         start,
         end,
@@ -849,6 +856,130 @@ pub fn finalize(cands: &[Candidate], count: u32, looked_at: usize) -> (Vec<usize
     (viable.into_iter().chain(blocked).collect(), notes)
 }
 
+/// Two moments that say nearly the same words are one moment told twice: the weaker one is kept out of the offer (and says
+/// why). So are moments whose cuts overlap after trimming, or follow each other within ADJACENT seconds (one fight cut in
+/// two).
+pub fn dedupe(feats: &[Feat], ranked: &mut [Candidate]) {
+    let words: Vec<String> = ranked.iter().zip(feats).map(|(c, f)| f.said.iter().filter(|s| s.1 > c.start && s.0 < c.end).map(|s| s.2.as_str()).collect::<Vec<_>>().join(" ")).collect();
+    let mut order: Vec<usize> = (0..ranked.len()).collect();
+    order.sort_by(|a, b| ranked[*b].fit_score.cmp(&ranked[*a].fit_score));
+    for (n, &k) in order.iter().enumerate() {
+        let twin = order[..n].iter().copied().find(|&j| {
+            let (a, b) = (&ranked[j], &ranked[k]);
+            a.fit_score >= VIABLE && (a.start < b.end + ADJACENT && b.start < a.end + ADJACENT || sig::near_duplicate(&words[j], &words[k]))
+        });
+        if let Some(j) = twin {
+            let c = &mut ranked[k];
+            if c.fit_score >= VIABLE {
+                c.fit_score = VIABLE - 1;
+                let at = hms(feats[j].from);
+                add(&mut c.flags, &format!("repeats the moment at {at}"));
+            }
+        }
+    }
+}
+
+/// Cuts closer than this (seconds) are one moment.
+const ADJACENT: f64 = 10.0;
+
+/// Only the strongest candidates get the AI's look: anything well below the bar would not be offered anyway.
+const RERANK_MIN: u8 = 30;
+const RERANK_MAX: usize = 24;
+const RERANK_BATCH: usize = 8;
+/// How much of the fit score the AI's look decides. It reads words and signals, not the picture or the sound, so it
+/// underrates a scream or a visual gag (measured: alone it lowered agreement with the held-out heatmap).
+const AI_SHARE: f64 = 0.3;
+
+/// The AI's verdict on one candidate, applied: its trim only when it lies inside the window (snapped to whole sentences),
+/// its score blended into the fit score (AI_SHARE), its reason in plain words.
+pub fn apply_verdict(c: &mut Candidate, f: &Feat, v: &sig::Verdict, len: (f64, f64), niche: &[String]) {
+    if let Some((a, b)) = accept_range(v.start, v.end, f.from, f.to, len).and_then(|(a, b)| sig::clear_of(&menus(&f.hud), a, b, f.from, f.to, len)) {
+        let (a, b) = sig::snap(&f.said, a, b, f.from, f.to, len);
+        let (a, b) = sig::clear_of(&menus(&f.hud), a, b, f.from, f.to, len).unwrap_or((a, b));
+        if b - a >= len.0.min(f.to - f.from) - 0.5 && ((a - c.start).abs() >= 1.0 || (b - c.end).abs() >= 1.0) {
+            // The AI's cut is scored and explained afresh: evidence, reasons and narration spots are about it.
+            *c = rank_cut(f, (a, b), len, niche);
+            c.cut_plan = format!("{} – {} ({:.0} s), trimmed by the AI inside its window {} – {}", hms(a), hms(b), b - a, hms(f.from), hms(f.to));
+        }
+    }
+    c.fit_score = ((1.0 - AI_SHARE) * c.fit_score as f64 + AI_SHARE * v.score).round().clamp(0.0, 100.0) as u8;
+    let why = clean_note(&v.why);
+    c.reasons.push(format!("AI review {:.0}/100 (hook {:.0}, payoff {:.0}, clear without context {:.0}, shareable {:.0}){}", v.score, v.hook, v.payoff, v.clarity, v.share, if why.is_empty() { String::new() } else { format!(": {why}") }));
+}
+
+/// The AI's careful look at the strongest candidates, in batches of 8 (all batches at once): from each one's timestamped
+/// words and signal summary it scores hook, payoff, emotional peak, clarity without context and shareability, and may
+/// trim only inside the window. Returns how many it scored; Err when it scored none (the signals alone then decide).
+fn rerank(s: &Settings, title: &str, channel_id: &str, feats: &[Feat], ranked: &mut [Candidate], len: (f64, f64), niche: &[String], log: &dyn Fn(&str)) -> Result<usize> {
+    let mut order: Vec<usize> = (0..ranked.len()).filter(|i| !ranked[*i].blocked && ranked[*i].fit_score >= RERANK_MIN).collect();
+    order.sort_by(|a, b| ranked[*b].fit_score.cmp(&ranked[*a].fit_score));
+    order.truncate(RERANK_MAX);
+    if order.is_empty() {
+        return Ok(0);
+    }
+    llm::check_cancel()?;
+    log(&format!("The AI is looking closely at the {} strongest moments…", order.len()));
+    let batches: Vec<Vec<usize>> = order.chunks(RERANK_BATCH).map(|c| c.to_vec()).collect();
+    let prompts: Vec<String> = batches
+        .iter()
+        .map(|b| {
+            let looks: Vec<sig::Look> = b
+                .iter()
+                .map(|&i| {
+                    let (f, c) = (&feats[i], &ranked[i]);
+                    let mut best: Vec<&sig::Pointer> = f.sig.pointers.iter().filter(|p| !p.text.is_empty()).collect();
+                    best.sort_by(|a, b| b.likes.cmp(&a.likes));
+                    sig::Look {
+                        from: f.from,
+                        to: f.to,
+                        start: c.start,
+                        end: c.end,
+                        fit: c.fit_score,
+                        evidence: c.evidence.clone(),
+                        said: f.said.clone(),
+                        hud: f.hud.iter().map(|h| format!("\"{}\" at {}", h.text, hms(h.t))).collect(),
+                        quotes: best.iter().take(3).map(|p| format!("{} ({} likes)", p.text, p.likes)).collect(),
+                    }
+                })
+                .collect();
+            sig::rerank_prompt(title, &looks, len)
+        })
+        .collect();
+    let answers: Vec<Result<Value>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = prompts
+            .iter()
+            .map(|p| {
+                sc.spawn(move || {
+                    let _pin = crate::settings::pin_channel(channel_id);
+                    llm::generate_json(s, "clips", p)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the AI call crashed")))).collect()
+    });
+    let (mut scored, mut errs) = (0, vec![]);
+    for (b, ans) in batches.iter().zip(answers) {
+        let v = match ans {
+            Ok(v) => v,
+            Err(e) => {
+                errs.push(format!("{e:#}"));
+                continue;
+            }
+        };
+        for (k, verdict) in sig::parse_rerank(&v, b.len()).into_iter().enumerate() {
+            if let Some(vd) = verdict {
+                apply_verdict(&mut ranked[b[k]], &feats[b[k]], &vd, len, niche);
+                scored += 1;
+            }
+        }
+    }
+    llm::check_cancel()?;
+    if scored == 0 {
+        bail!("{}", errs.first().cloned().unwrap_or_else(|| "it scored none of them".into()));
+    }
+    Ok(scored)
+}
+
 // ---------- the writer ----------
 
 /// The writer's range for a pick, if it lies inside the pick's deterministic window: clamped to the window and the length
@@ -884,7 +1015,7 @@ fn accept_lines(lines: &Value, start: f64, end: f64) -> Vec<Value> {
 pub fn fallback_moment(c: &Candidate, w: &Window, src_title: &str) -> Value {
     let said = w.said.iter().filter(|s| s.1 > c.start && s.0 < c.end && !tools::is_cue(&s.2)).map(|s| s.2.clone()).collect::<Vec<_>>().join(" ");
     let sentence = said.split(['.', '?', '!']).map(str::trim).find(|x| x.split_whitespace().count() >= 3).unwrap_or("").to_string();
-    let hud = w.hud.iter().rev().find(|h| h.t >= c.start && h.t <= c.end && h.kind != "objective").map(|h| h.text.to_uppercase());
+    let hud = w.hud.iter().rev().find(|h| h.t >= c.start && h.t <= c.end && lands(&h.kind)).map(|h| h.text.to_uppercase());
     let title: String = match (&hud, sentence.is_empty()) {
         (Some(h), _) => format!("{h} in {src_title}"),
         (None, false) => sentence.clone(),
@@ -898,7 +1029,7 @@ pub fn fallback_moment(c: &Candidate, w: &Window, src_title: &str) -> Value {
         "start": c.start, "end": c.end, "hook": hook, "intro": "", "title": title,
         "description": format!("A moment from \"{src_title}\" at {}.\n#shorts #gaming #clips", hms(c.start)),
         "tags": ["shorts", "gaming", "clips"], "thumbnail_text": first_words(&title, 3).to_uppercase(),
-        "comment": "Which moment should be next?", "commentary": [], "fallback": true,
+        "comment": "Which moment should be next?", "commentary": [], "cta_line": "", "fallback": true,
     })
 }
 
@@ -911,7 +1042,12 @@ pub fn merge_moments(raw: &[Value], picks: &[(Candidate, Window)], len: (f64, f6
         .map(|(i, (c, w))| {
             let found = raw.iter().find(|m| m["candidate"].as_u64() == Some(i as u64) && m["title"].as_str().is_some_and(|t| !t.trim().is_empty()));
             let Some(m) = found else { return fallback_moment(c, w, src_title) };
-            let (start, end) = if w.edited { (c.start, c.end) } else { accept_range(m["start"].as_f64(), m["end"].as_f64(), w.from, w.to, len).unwrap_or((c.start, c.end)) };
+            // Inside the window and clear of menu screens, or the planned cut stays.
+            let (start, end) = if w.edited {
+                (c.start, c.end)
+            } else {
+                accept_range(m["start"].as_f64(), m["end"].as_f64(), w.from, w.to, len).and_then(|(a, b)| sig::clear_of(&menus(&w.hud), a, b, w.from, w.to, len)).unwrap_or((c.start, c.end))
+            };
             let mut m = m.clone();
             let title: String = m["title"].as_str().unwrap_or("").chars().take(100).collect();
             (m["start"], m["end"], m["title"]) = (start.into(), end.into(), title.clone().into());
@@ -927,7 +1063,13 @@ pub fn merge_moments(raw: &[Value], picks: &[(Candidate, Window)], len: (f64, f6
                     m[k] = "".into();
                 }
             }
-            m["intro"] = "".into(); // narration comes from the commentary lines
+            // An optional spoken line before the clip's first second, and an optional end-card line: short, one line.
+            let short = |v: &Value, words: usize| -> String {
+                let t = v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>();
+                if t.len() > words { String::new() } else { t.join(" ") }
+            };
+            m["intro"] = short(&m["intro"], 15).into();
+            m["cta_line"] = short(&m["cta_line"], 6).into();
             m
         })
         .collect()
@@ -940,10 +1082,11 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
         .enumerate()
         .map(|(i, (c, w))| {
             let said = excerpt(&w.said, w.from, w.to, 500);
-            let hud = w.hud.iter().map(|h| format!("\"{}\" at {:.0}s", h.text, h.t)).collect::<Vec<_>>().join(", ");
+            let hud = w.hud.iter().filter(|h| h.kind != "menu").map(|h| format!("\"{}\" at {:.0}s", h.text, h.t)).collect::<Vec<_>>().join(", ");
+            let menu = menus(&w.hud).iter().map(|t| format!("{t:.0}s")).collect::<Vec<_>>().join(", ");
             let spots = c.commentary_plan.iter().filter_map(|x| x["at"].as_f64()).map(|t| format!("{t:.0}s")).collect::<Vec<_>>().join(", ");
             format!(
-                "#{i}: window {:.0}-{:.0}s, planned cut {:.0}-{:.0}s, fit {} ({}). HUD: {}. Pauses for narration at: {}. Said: {}\n",
+                "#{i}: window {:.0}-{:.0}s, planned cut {:.0}-{:.0}s, fit {} ({}). HUD: {}.{} Pauses for narration at: {}. Said: {}\n",
                 w.from,
                 w.to,
                 c.start,
@@ -951,6 +1094,7 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
                 c.fit_score,
                 c.evidence.join(", "),
                 if hud.is_empty() { "none read" } else { &hud },
+                if menu.is_empty() { String::new() } else { format!(" Menu/pause screen at {menu}: the cut must stay 3 s clear of it.") },
                 if spots.is_empty() { "none" } else { &spots },
                 if said.is_empty() { "(no transcript)" } else { &said }
             )
@@ -963,18 +1107,71 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
          The channel is faceless: narration is a voice over the footage.\nSource: \"{}\" by {} ({:.0} seconds long).\n{profile}{formula}\
          These moments were found from the video's sound, chat, captions, scene changes and on-screen HUD text. Seconds are from the start of the video:\n{list}\
          Make one short from EACH moment. You may only trim INSIDE its window: start and end must stay within it, {:.0}-{:.0} seconds long, opening on something clear in the first 2 seconds and ending just after the payoff. \
-         Write up to 3 narration lines per short (max 15 words each), placed in the pauses, adding context or a take, never describing what is plainly visible. \
+         EVERY short MUST have 1-3 original narration lines (max 15 words each) with \"at\" inside its cut, placed in the pauses, adding context or a take, never describing what is plainly visible: \
+         a short without narration is a re-upload and is not posted. Optionally an intro (a spoken line before the clip's first second, max 12 words) and a cta_line (an end-card line, max 6 words). \
          Return ONLY JSON: {{\"moments\": [{{\"candidate\": the moment's # number, \"start\": seconds, \"end\": seconds, \"hook\": on-screen headline, max 7 words, \
-         \"commentary\": [{{\"at\": seconds from the start of the video, \"line\": text}}], \"title\": max 70 characters, \"description\": 2 sentences then 3-5 hashtags including #shorts, \
+         \"commentary\": [{{\"at\": seconds from the start of the video, \"line\": text}}], \"intro\": text or \"\", \"cta_line\": text or \"\", \"title\": max 70 characters, \"description\": 2 sentences then 3-5 hashtags including #shorts, \
          \"tags\": [10-15 tags], \"thumbnail_text\": 2-4 words in ALL CAPS, \"comment\": a first comment that sparks replies, max 150 characters}}]}}",
         b.title, b.channel, b.duration, b.length.0, b.length.1
     )
+}
+
+/// The picks whose short would have no narration: the writer skipped them, or gave no usable line inside the cut.
+pub fn missing_commentary(raw: &[Value], picks: &[(Candidate, Window)], len: (f64, f64), src_title: &str) -> Vec<usize> {
+    merge_moments(raw, picks, len, src_title).iter().enumerate().filter(|(_, m)| m["commentary"].as_array().is_none_or(|a| a.is_empty())).map(|(i, _)| i).collect()
+}
+
+/// The writer's second answer (commentary only) merged into its first: per candidate, its lines replace the empty ones.
+pub fn add_commentary(raw: &mut [Value], extra: &Value) {
+    for e in extra["moments"].as_array().into_iter().flatten() {
+        let (Some(k), Some(lines)) = (e["candidate"].as_u64(), e["commentary"].as_array()) else { continue };
+        if let Some(m) = raw.iter_mut().find(|m| m["candidate"].as_u64() == Some(k)) {
+            m["commentary"] = Value::Array(lines.clone());
+        }
+    }
+}
+
+/// The writer's moments for a batch, asked once more (commentary only) when any short would have no narration: those
+/// are held for review instead of posted. A failed writer gives none (each pick then gets a plain short).
+fn write_moments(s: &Settings, b: &Batch, profile: &str, formula: &str, log: &dyn Fn(&str)) -> Result<Vec<Value>> {
+    let prompt = writer_prompt(b, profile, formula);
+    let mut raw = match llm::generate_json(s, "clips", &prompt) {
+        Ok(v) => v["moments"].as_array().cloned().unwrap_or_default(),
+        Err(e) => {
+            llm::check_cancel()?;
+            log(&format!("  the writer failed ({e:#}): plain titles, no narration"));
+            return Ok(vec![]);
+        }
+    };
+    let missing: Vec<usize> = missing_commentary(&raw, &b.picks, b.length, &b.title).into_iter().filter(|i| raw.iter().any(|m| m["candidate"].as_u64() == Some(*i as u64))).collect();
+    if !missing.is_empty() {
+        log(&format!("  asking the writer again for narration on {} short(s)", missing.len()));
+        let ask = format!(
+            "{prompt}\n\nYour answer gave no usable narration for moment(s) {}. Each needs 1-3 original lines (max 15 words each) with \"at\" inside its cut. \
+             Return ONLY JSON: {{\"moments\": [{{\"candidate\": the # number, \"commentary\": [{{\"at\": seconds from the start of the video, \"line\": text}}]}}]}} for those moments only.",
+            missing.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ")
+        );
+        match llm::generate_json(s, "clips", &ask) {
+            Ok(v) => add_commentary(&mut raw, &v),
+            Err(e) => {
+                llm::check_cancel()?;
+                log(&format!("  no narration on the second try ({e:#})"));
+            }
+        }
+    }
+    Ok(raw)
 }
 
 // ---------- downloads and files ----------
 
 fn ytdlp(dir: &Path, args: &[&str], log: &dyn Fn(&str)) -> Result<()> {
     tools::run_ytdlp(dir, args, log)
+}
+
+/// yt-dlp that gives up after `secs` seconds (an optional extra, like the comments, must never hold up the analysis).
+fn ytdlp_within(dir: &Path, args: &[&str], secs: u64, log: &dyn Fn(&str)) -> Result<()> {
+    let prog = tools::yt_dlp(log)?;
+    llm::run_within(command(&prog).current_dir(dir).args(tools::js_runtime_args()).args(args), "yt-dlp", secs).map(|_| ())
 }
 
 /// yt-dlp arguments for just [start, end] of the video (seconds), up to 1080p, as section.mp4.
@@ -1007,7 +1204,7 @@ fn find(dir: &Path, prefix: &str) -> Option<String> {
 fn captions(dir: &Path) -> Vec<(f64, f64, String)> {
     let mut srts: Vec<String> = fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("source.") && n.ends_with(".srt")).collect();
     srts.sort_by_key(|n| (n != "source.en.srt", n.clone()));
-    srts.first().map(|n| tools::parse_srt(&fs::read_to_string(dir.join(n)).unwrap_or_default())).unwrap_or_default()
+    srts.first().map(|n| sig::unroll(tools::parse_srt(&fs::read_to_string(dir.join(n)).unwrap_or_default()))).unwrap_or_default()
 }
 
 /// The folder for a source: the link's video, or the file (its path, size and date: another recording is another source).
@@ -1100,9 +1297,30 @@ fn parse_bars(text: &str) -> Option<String> {
 
 // ---------- analyze ----------
 
-/// Find clips: rights -> details -> (link: captions, chat, audio only) -> loudness -> the strongest windows -> transcript,
-/// scene changes and HUD text in those windows -> fit scores. No AI is used.
+/// What the analysis may use: everything, normally. The eval holds the heatmap out to check the ranking against it.
+#[derive(Clone, Debug)]
+pub struct Tune {
+    pub heatmap: bool,
+    pub comments: bool,
+    pub rerank: bool,
+    /// Keep the small copies of a link's windows (the eval looks at them).
+    pub keep_probes: bool,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Tune { heatmap: true, comments: true, rerank: true, keep_probes: false }
+    }
+}
+
+/// Find clips: rights -> details -> (link: captions, chat, top comments, audio only, the Most replayed heatmap) -> the
+/// whole video's sound -> the 40 strongest windows, spread out -> transcript, scene changes and HUD text in those
+/// windows -> fit scores -> an AI's careful look at the strongest (it may only trim inside a window) -> no near-duplicates.
 pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -> Result<VodReport> {
+    analyze_tuned(s, src, o, &Tune::default(), log)
+}
+
+pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, log: &dyn Fn(&str)) -> Result<VodReport> {
     let mine = linked();
     check_source(src, &mine)?;
     let file = if src.kind == "file" { Some(local_file(src)?) } else { None };
@@ -1141,7 +1359,8 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
         if !meta.done.iter().any(|d| d == "captions") {
             llm::check_cancel()?;
             log("Fetching captions…");
-            if let Err(e) = ytdlp(&dir, &["--no-playlist", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "en.*,en", "--convert-subs", "srt", "-o", "source.%(ext)s", "--", &url], log) {
+            // Time-boxed: when YouTube rate-limits subtitles, yt-dlp would retry for a long time; Whisper fills in.
+            if let Err(e) = ytdlp_within(&dir, &["--no-playlist", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "en.*,en", "--convert-subs", "srt", "-o", "source.%(ext)s", "--", &url], 120, log) {
                 llm::check_cancel()?;
                 log(&format!("  no captions ({e:#})"));
             }
@@ -1150,11 +1369,30 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
         if (info["was_live"] == true || info["live_status"] == "was_live") && !meta.done.iter().any(|d| d == "chat") {
             llm::check_cancel()?;
             log("Fetching the live chat replay (a few minutes for a long stream)…");
-            if let Err(e) = ytdlp(&dir, &["--no-playlist", "--skip-download", "--write-subs", "--sub-langs", "live_chat", "-o", "source.%(ext)s", "--", &url], log) {
+            if let Err(e) = ytdlp_within(&dir, &["--no-playlist", "--skip-download", "--write-subs", "--sub-langs", "live_chat", "-o", "source.%(ext)s", "--", &url], 900, log) {
                 llm::check_cancel()?;
                 log(&format!("  no chat replay ({e:#})"));
             }
             mark(&dir, &mut meta, "chat")?;
+        }
+        if !meta.done.iter().any(|d| d == "comments") {
+            llm::check_cancel()?;
+            log("Reading the top comments for timestamps viewers point at…");
+            let args = ["--no-playlist", "--skip-download", "--write-comments", "--extractor-args", "youtube:max_comments=400,all,0;comment_sort=top", "-o", "comments.%(ext)s", "--", &url];
+            match ytdlp_within(&dir, &args, 150, log) {
+                Ok(()) => {
+                    let found = read_json::<Value>(&dir.join("comments.info.json")).map(|c| sig::pointers(&c, meta.duration)).unwrap_or_default();
+                    log(&format!("  {} timestamped comment{}", found.len(), if found.len() == 1 { "" } else { "s" }));
+                    write_json(&dir.join("pointers.json"), &found)?;
+                }
+                Err(e) => {
+                    llm::check_cancel()?;
+                    log(&format!("  no comments ({e:#})"));
+                }
+            }
+            // Only each comment's time, likes and words are kept: not who wrote it.
+            let _ = fs::remove_file(dir.join("comments.info.json"));
+            mark(&dir, &mut meta, "comments")?;
         }
         if find(&dir, "audio.").is_none() {
             llm::check_cancel()?;
@@ -1167,38 +1405,69 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
     let total = meta.duration;
     log(&format!("“{}” ({}): {}", meta.title, hms(total), match src.rights.as_str() { "own" => "your own", "ccby" => "Creative Commons (CC BY)", _ => "authorized by the creator" }));
 
-    if !dir.join("loud.txt").exists() {
+    if !dir.join("sound-full.txt").exists() || !dir.join("sound-hf.txt").exists() {
         llm::check_cancel()?;
-        log("Measuring loudness across the whole video…");
-        let af = "aformat=channel_layouts=mono,aresample=8000,asetnsamples=n=8000:p=0,\
-                  astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level+Peak_level,ametadata=mode=print:file=loud.tmp";
-        media::ffmpeg(&dir, &["-i", &input, "-vn", "-af", af, "-f", "null", "-"])?;
-        fs::rename(dir.join("loud.tmp"), dir.join("loud.txt"))?;
+        log("Listening to the whole video (loudness, laughter, quiet then loud)…");
+        let fc = sig::sound_filter("sound-full.tmp", "sound-hf.tmp");
+        media::ffmpeg(&dir, &["-i", &input, "-vn", "-filter_complex", &fc, "-map", "[o1]", "-f", "null", "-", "-map", "[o2]", "-f", "null", "-"])?;
+        fs::rename(dir.join("sound-full.tmp"), dir.join("sound-full.txt"))?;
+        fs::rename(dir.join("sound-hf.tmp"), dir.join("sound-hf.txt"))?;
     }
     let secs = total.ceil() as usize;
-    let loud = parse_loudness(&fs::read_to_string(dir.join("loud.txt"))?, secs);
-    let chat = chat_rate(&fs::read_to_string(dir.join("source.live_chat.json")).unwrap_or_default(), secs);
+    let frames_n = (total / sig::FRAME).ceil() as usize + 1;
+    let full = sig::parse_frames(&fs::read_to_string(dir.join("sound-full.txt"))?, frames_n);
+    let hf: Vec<f64> = sig::parse_frames(&fs::read_to_string(dir.join("sound-hf.txt"))?, frames_n).into_iter().map(|x| x.0).collect();
+    let sound = sig::sound(&full, &hf, secs);
+    let msgs = sig::chat_messages(&fs::read_to_string(dir.join("source.live_chat.json")).unwrap_or_default(), CHAT_LAG);
+    let chat = chat_counts(&msgs, secs);
     let caps = captions(&dir);
-    let (comb, parts) = combine(&loud, &chat, &text_cues(&caps, secs));
-    let want = if o.count == 0 { AUTO_MAX } else { (o.count as usize).min(MAX_CLIPS) };
-    let short = select(&windows(&comb, (len.1 + 15.0) as usize, HOP), (want * 4).clamp(12, 40), total);
+    let info: Option<Value> = if file.is_none() { read_json(&dir.join("source.info.json")) } else { None };
+    let heat = info.as_ref().filter(|_| tune.heatmap).map(|i| sig::heatmap(i, secs)).unwrap_or_default();
+    let pointers: Vec<sig::Pointer> = if tune.comments { read_json(&dir.join("pointers.json")).unwrap_or_default() } else { vec![] };
+    let g = sig::Sig::build(&heat, pointers, sig::chat_hype(&msgs, secs), &sound, &caps, secs);
+    let (_, parts) = combine(&sound.loud, &chat, &text_cues(&caps, secs));
+    let comb = sig::mix(&sig::Mix { loud: &parts[0], chat: &parts[1], text: &parts[2], sig: &g });
+    let short = sig::nms(&windows(&comb, (len.1 + 15.0) as usize, HOP), LOOK, total, len.1);
     let used = ledger::used_ranges(&ledger::source_key(&url));
-    let mut signals = vec!["loudness"];
-    if chat.iter().any(|x| *x > 0.0) {
-        signals.push("chat replay");
+    let mut signals = vec!["loudness against its local level".to_string()];
+    if !heat.is_empty() {
+        signals.push("YouTube's Most replayed".into());
     }
-    signals.push(if caps.is_empty() { "Whisper on the moments" } else { "captions" });
+    if !g.pointers.is_empty() {
+        signals.push(format!("{} timestamped comments", g.pointers.len()));
+    }
+    if chat.iter().any(|x| *x > 0.0) {
+        signals.push("chat replay and its laughs".into());
+    }
+    signals.push(if caps.is_empty() { "Whisper on the moments".into() } else { "captions".into() });
 
     // Pictures: the file itself, or small copies of the strongest windows of a link.
     if file.is_none() {
-        let probes: Vec<(f64, f64)> = short.iter().take(16).map(|w| (w.from, w.to)).collect();
+        let probes: Vec<(f64, f64)> = short.iter().take(PROBES).map(|w| (w.from, w.to)).collect();
         if !probes.iter().all(|(a, _)| find(&dir, &format!("probe-{a:.0}.")).is_some()) {
             llm::check_cancel()?;
             log(&format!("Downloading small copies of the {} strongest moments to look at…", probes.len()));
-            let args = probe_args(&url, &probes);
-            if let Err(e) = ytdlp(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), log) {
-                llm::check_cancel()?;
-                notes.push(format!("Scene and HUD checks skipped: the small copies could not be downloaded ({e:#})."));
+            // YouTube paces each download, so 4 run side by side (each takes every 4th window still missing).
+            let missing: Vec<(f64, f64)> = probes.iter().copied().filter(|(a, _)| find(&dir, &format!("probe-{a:.0}.")).is_none()).collect();
+            let groups: Vec<Vec<(f64, f64)>> = (0..PROBE_JOBS).map(|k| missing.iter().copied().skip(k).step_by(PROBE_JOBS).collect::<Vec<_>>()).filter(|g| !g.is_empty()).collect();
+            let errs: Vec<String> = std::thread::scope(|sc| {
+                let hs: Vec<_> = groups
+                    .iter()
+                    .map(|g| {
+                        let (dir, url) = (&dir, &url);
+                        sc.spawn(move || {
+                            // A stalled section must not hold up the analysis: what arrived in time is used.
+                            let args = probe_args(url, g);
+                            ytdlp_within(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), 60 + 40 * g.len() as u64, &|_| {}).err().map(|e| format!("{e:#}"))
+                        })
+                    })
+                    .collect();
+                hs.into_iter().filter_map(|h| h.join().unwrap_or_else(|_| Some("crashed".into()))).collect()
+            });
+            llm::check_cancel()?;
+            let got = probes.iter().filter(|(a, _)| find(&dir, &format!("probe-{a:.0}.")).is_some()).count();
+            if got < probes.len() {
+                notes.push(format!("Scene and HUD checks skipped for {} of {} moments: their small copies did not arrive in time ({}).", probes.len() - got, probes.len(), errs.first().map(|e| clean_note(e)).unwrap_or_default()));
             }
         }
     }
@@ -1223,18 +1492,29 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
                 None => (vec![], false),
             }
         };
-        let mut f = Feat { from: w.from, to: w.to, peak: w.peak, excite: comb[r.clone()].to_vec(), loud: parts[0][r.clone()].to_vec(), chat: parts[1][r].to_vec(), said, heard, ..Default::default() };
+        // Captions don't exist for a file: the words heard here give this window its setup -> payoff.
+        let mut wsig = g.slice(r.start, r.end);
+        if caps.is_empty() && heard {
+            let (_, arc) = sig::word_cues(&said.iter().map(|x| (x.0 - w.from, x.1 - w.from, x.2.clone())).collect::<Vec<_>>(), r.len());
+            wsig.arc = arc;
+            wsig.arcs = sig::arcs(&said);
+        }
+        let mut f = Feat { from: w.from, to: w.to, peak: w.peak, excite: comb[r.clone()].to_vec(), loud: parts[0][r.clone()].to_vec(), chat: parts[1][r].to_vec(), said, heard, sig: wsig, ..Default::default() };
         if let Some((pic, off)) = picture(w) {
             let (a, b) = if off > 0.0 { (0.0, w.to - w.from) } else { (w.from, w.to) };
             f.scenes = scenes(&dir, &pic, a, b, off);
             f.video = true;
-            let mut t = w.from + 1.0;
-            while t < w.to && frames.iter().filter(|x| x.0 == k).count() < 15 {
-                let name = format!("frame-{:.0}.png", t * 10.0);
-                if dir.join(&name).exists() || media::ffmpeg(&dir, &["-ss", &format!("{:.2}", t - off), "-i", &pic, "-frames:v", "1", "-vf", "scale=1280:-2", &name]).is_ok() {
-                    frames.push((k, t, dir.join(name)));
+            // One pass over the window: a frame every 4 seconds from 1 s in (at most 15), for the OCR.
+            let stem = format!("frame-{:.0}-", w.from);
+            let pattern = format!("{stem}%02d.jpg");
+            if !dir.join(format!("{stem}01.jpg")).exists() {
+                let _ = media::ffmpeg(&dir, &["-ss", &format!("{:.2}", w.from + 1.0 - off), "-t", &format!("{:.2}", w.to - w.from - 1.0), "-i", &pic, "-vf", "fps=1/4:start_time=0,scale=1280:-2", "-frames:v", "15", "-q:v", "3", &pattern]);
+            }
+            for n in 1..=15 {
+                let name = dir.join(format!("{stem}{n:02}.jpg"));
+                if name.exists() {
+                    frames.push((k, w.from + 1.0 + 4.0 * (n - 1) as f64, name));
                 }
-                t += 3.0;
             }
         }
         f.used = ledger::overlaps_used(&used, (w.from, w.to));
@@ -1243,7 +1523,7 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
     }
     let mut boxes: Vec<Vec<[f64; 4]>> = vec![vec![]; feats.len()];
     if !frames.is_empty() {
-        signals.push("scene changes");
+        signals.push("scene changes".into());
         llm::check_cancel()?;
         log(&format!("Reading HUD text in {} frames…", frames.len()));
         match ocr(&frames.iter().map(|f| f.2.clone()).collect::<Vec<_>>()) {
@@ -1256,7 +1536,7 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
                     f.hud = hud_events(&seen);
                     boxes[k] = all.iter().filter(|l| l.conf >= 0.4).map(|l| l.bbox).collect();
                 }
-                signals.push("HUD text");
+                signals.push("HUD text".into());
             }
             Err(e) => notes.push(format!("HUD text check unavailable on this computer ({e:#}); ranked without it.")),
         }
@@ -1264,7 +1544,17 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
 
     let niche = niche_words(o.profile.as_ref());
     let tail = o.profile.as_ref().and_then(|p| p["style"]["payoff_secs"].as_f64()).unwrap_or(3.0).clamp(1.0, 8.0);
-    let ranked: Vec<Candidate> = feats.iter().map(|f| rank(f, len, &niche, tail)).collect();
+    let mut ranked: Vec<Candidate> = feats.iter().map(|f| rank(f, len, &niche, tail)).collect();
+    if tune.rerank {
+        match rerank(s, &meta.title, &src.channel_id, &feats, &mut ranked, len, &niche, log) {
+            Ok(0) => {}
+            Ok(n) => signals.push(format!("an AI's careful look at the top {n}")),
+            Err(e) => notes.push(format!("The AI's careful look was skipped ({}); ranked by the signals alone.", clean_note(&format!("{e:#}")))),
+        }
+    }
+    dedupe(&feats, &mut ranked);
+    let all: Vec<Value> = feats.iter().zip(&ranked).map(|(f, c)| json!({"from": f.from, "to": f.to, "candidate": c})).collect();
+    write_json(&dir.join("ranked.json"), &all)?;
     let (keep, more) = finalize(&ranked, o.count, ranked.len());
     let wins: Vec<Window> = keep.iter().map(|k| Window { from: feats[*k].from, to: feats[*k].to, said: feats[*k].said.clone(), hud: feats[*k].hud.clone(), boxes: boxes[*k].clone(), edited: false }).collect();
     notes.insert(0, format!("Signals: {}. {} moments looked at. The fit score says how well a moment works as a short for this channel, not how many views it will get.", signals.join(", "), ranked.len()));
@@ -1274,7 +1564,7 @@ pub fn analyze(s: &Settings, src: &VodSource, o: &VodOpts, log: &dyn Fn(&str)) -
     write_json(&dir.join("windows.json"), &wins)?;
     for e in fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
         let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with("frame-") || n.starts_with("probe-") {
+        if n.starts_with("frame-") || (n.starts_with("probe-") && !tune.keep_probes) {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -1397,14 +1687,7 @@ fn moments(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<
     let b: Batch = read_json(&dir.join(format!("picks-{batch_id}.json"))).context("this batch's moments are missing: press Find clips again and make them anew")?;
     let profile = fs::read_to_string(dir.join(format!("profile-{batch_id}.txt"))).unwrap_or_default();
     stage(id, 2, 7, &format!("AI is trimming and writing {} short(s)…", b.picks.len()), log);
-    let raw = match llm::generate_json(s, "clips", &writer_prompt(&b, &profile, &st.formula)) {
-        Ok(v) => v["moments"].as_array().cloned().unwrap_or_default(),
-        Err(e) => {
-            llm::check_cancel()?;
-            log(&format!("  the writer failed ({e:#}): plain titles, no narration"));
-            vec![]
-        }
-    };
+    let raw = write_moments(s, &b, &profile, &st.formula, log)?;
     let credit = credit(&b.source, &b.title, &b.channel);
     let mut out = merge_moments(&raw, &b.picks, b.length, &b.title);
     let key = ledger::source_key(&b.source.path_or_url);
@@ -1705,6 +1988,148 @@ mod tests {
         assert!(rank(&quiet_hud_clip(), length_bounds("60-90"), &[], 3.0).flags.contains(&LONG_CAVEAT.to_string()));
     }
 
+    /// A talky window the crowd pointed at: replayed most, comments on it, chat laughing, a setup and a payoff.
+    fn crowd_moment() -> Feat {
+        let secs = 60;
+        let mut heat = vec![0.05; secs];
+        heat.iter_mut().skip(20).take(20).for_each(|v| *v = 1.0);
+        let said = vec![
+            (1.0, 4.0, "Okay wait, watch this.".to_string()),
+            (5.0, 9.0, "I am going to jump the whole gap.".to_string()),
+            (21.0, 23.0, "No way! It worked!".to_string()),
+            (24.0, 27.0, "[Laughter]".to_string()),
+            (28.0, 31.0, "I can not believe that.".to_string()),
+        ];
+        let pointers = vec![sig::Pointer { t: 21.0, likes: 649, text: "the jump lol".into() }, sig::Pointer { t: 22.0, likes: 12, text: "".into() }];
+        let mut hype = vec![0.0; secs];
+        hype.iter_mut().skip(22).take(8).for_each(|v| *v = 3.0);
+        let mut g = sig::Sig::build(&heat, pointers, vec![], &sig::Sound::default(), &said, secs);
+        g.hype = hype;
+        Feat { from: 0.0, to: 60.0, peak: 22.0, excite: vec![0.5; secs], loud: vec![1.0; secs], chat: vec![0.5; secs], said, heard: true, video: true, ocr_conf: Some(0.9), near_used: f64::INFINITY, sig: g, ..Default::default() }
+    }
+
+    #[test]
+    fn the_crowd_and_reactions_explain_and_lift_a_moment() {
+        let len = length_bounds("30-45");
+        let c = rank(&crowd_moment(), len, &[], 3.0);
+        for e in ["most replayed", "comments point here", "chat hype", "laughter", "setup → payoff"] {
+            assert!(c.evidence.contains(&e.to_string()), "{e}: {c:?}");
+        }
+        let why = c.reasons.join(" | ");
+        assert!(why.contains("Most replayed") && why.contains("2 timestamped comments point here (661 likes), e.g. \"the jump lol\""), "{why}");
+        assert!(why.contains("Sets up (\"wait\" at 0:01) and pays off (\"no way\" at 0:21)") && why.contains("Laughter in the captions at 0:24"), "{why}");
+        assert!(c.fit_score >= 70 && c.start == 1.0, "{c:?}");
+        // The same window without its crowd scores lower; the old quiet HUD clip still clears the bar and loud filler
+        // still does not (shouting without context is never filler).
+        let bare = Feat { sig: sig::Sig::default(), ..crowd_moment() };
+        assert!(rank(&bare, len, &[], 3.0).fit_score < c.fit_score);
+        // Loud, few words, no HUD: penalized without context, not when the crowd replays it (a jump scare is the clip).
+        let mut loud = Feat { loud: vec![3.5; 60], excite: vec![3.5; 60], said: vec![(10.0, 11.0, "AAAH".into())], ..crowd_moment() };
+        loud.sig.arcs.clear();
+        loud.sig.pointers.clear();
+        loud.sig.comments.clear();
+        loud.sig.hype = vec![0.0; 60];
+        assert!(!rank(&loud, len, &[], 3.0).flags.contains(&"loud without context".to_string()));
+        loud.sig.heat = vec![];
+        assert!(rank(&loud, len, &[], 3.0).flags.contains(&"loud without context".to_string()));
+    }
+
+    #[test]
+    fn the_ai_rerank_may_only_trim_inside_a_window() {
+        let len = length_bounds("30-45");
+        let f = crowd_moment();
+        let base = rank(&f, len, &[], 3.0);
+        let verdict = |start: f64, end: f64, score: f64| sig::Verdict { hook: 8.0, payoff: 9.0, peak: 7.0, clarity: 6.0, share: 9.0, score, start: Some(start), end: Some(end), why: "A clean jump that lands.".into() };
+        // Outside the window: the trim is ignored, the score still counts.
+        let mut c = base.clone();
+        apply_verdict(&mut c, &f, &verdict(500.0, 540.0, 90.0), len, &[]);
+        assert_eq!((c.start, c.end), (base.start, base.end));
+        assert_eq!(c.fit_score, ((1.0 - AI_SHARE) * base.fit_score as f64 + AI_SHARE * 90.0).round() as u8);
+        assert!(c.reasons.last().unwrap().starts_with("AI review 90/100") && c.reasons.last().unwrap().ends_with("A clean jump that lands"));
+        // Inside: kept, snapped to whole sentences, and its narration spots moved inside it.
+        let mut c = base.clone();
+        apply_verdict(&mut c, &f, &verdict(6.0, 40.0, 40.0), len, &[]); // 6 s is mid-sentence: back to its start
+        assert_eq!((c.start, c.end), (5.0, 40.0));
+        assert!(c.cut_plan.contains("trimmed by the AI inside its window") && c.commentary_plan.iter().all(|x| x["at"].as_f64().unwrap() >= 5.0));
+        // Its reasons are about the new cut: the setup at 0:01 is no longer in it.
+        assert!(!c.reasons.iter().any(|r| r.contains("at 0:01")) && c.reasons.iter().any(|r| r.starts_with("AI review")), "{:?}", c.reasons);
+        assert!(c.fit_score < base.fit_score); // a weak AI score pulls it down
+        // Half outside: clamped to the window by accept_range, never beyond it.
+        let mut c = base.clone();
+        apply_verdict(&mut c, &f, &verdict(-20.0, 30.0, 80.0), len, &[]);
+        assert!(c.start >= f.from && c.end <= f.to, "{c:?}");
+    }
+
+    #[test]
+    fn near_duplicate_moments_are_not_offered_twice() {
+        let words = "so the boss jumps out of the closet and everybody screams at the same time";
+        let f = |from: f64| Feat { from, to: from + 60.0, said: vec![(from + 5.0, from + 9.0, words.into())], ..Default::default() };
+        let feats = vec![f(0.0), f(1000.0), Feat { from: 2000.0, to: 2060.0, said: vec![(2005.0, 2009.0, "a totally different story about the shop and its owner who sings".into())], ..Default::default() }];
+        let c = |start: f64, fit: u8| Candidate { start, end: start + 40.0, fit_score: fit, ..Default::default() };
+        let mut ranked = vec![c(2.0, 70), c(1002.0, 80), c(2002.0, 60)];
+        dedupe(&feats, &mut ranked);
+        assert_eq!(ranked.iter().map(|x| x.fit_score).collect::<Vec<_>>(), vec![VIABLE - 1, 80, 60]);
+        assert_eq!(ranked[0].flags, vec!["repeats the moment at 16:40".to_string()]);
+        let (keep, _) = finalize(&ranked, 3, 3);
+        assert_eq!(keep, vec![1, 2]);
+        // One fight cut in two back-to-back clips: the weaker half is not offered.
+        let f2 = |from: f64, w: &str| Feat { from, to: from + 60.0, said: vec![(from + 5.0, from + 9.0, w.into())], ..Default::default() };
+        let feats = vec![f2(2700.0, "first half of the fight words here and more"), f2(2750.0, "completely other second half different talk entirely")];
+        let mut ranked = vec![Candidate { start: 2714.0, end: 2750.0, fit_score: 55, ..Default::default() }, Candidate { start: 2751.0, end: 2790.0, fit_score: 53, ..Default::default() }];
+        dedupe(&feats, &mut ranked);
+        assert_eq!((ranked[0].fit_score, ranked[1].fit_score), (55, VIABLE - 1));
+    }
+
+    #[test]
+    fn menu_and_pause_screens_are_never_in_a_clip() {
+        for t in ["PAUSED", "RESUME GAME", "SAVE AND QUIT", "Loading...", "PRESS ANY KEY TO CONTINUE", "Checkpoint", "Hold to skip"] {
+            assert_eq!(hud_kind(t), Some("menu"), "{t}");
+        }
+        assert_eq!(hud_kind("MISSION PASSED"), Some("success"));
+        // The Black Ops case: a pause menu read at 40 s inside a window whose loudest moment is at 30 s.
+        let menu = |t: f64| Hud { t, kind: "menu".into(), text: "PAUSED".into() };
+        let f = Feat { hud: vec![menu(40.0), menu(44.0)], ..quiet_hud_clip() };
+        let len = length_bounds("15-30");
+        let (s, e) = plan_cut(&f, len, 3.0);
+        assert!(e <= 40.0 - sig::MENU_REACH && e - s >= 15.0 - 0.5, "{s} {e}");
+        let c = rank(&f, len, &[], 3.0);
+        assert!(c.flags.contains(&"menu screen".to_string()), "{c:?}");
+        // A window that is all menu: whatever it scores, it is never offered.
+        let all = Feat { hud: (0..15).map(|k| menu(2.0 + 4.0 * k as f64)).collect(), ..quiet_hud_clip() };
+        let c = rank(&all, len, &[], 3.0);
+        assert!(c.flags.contains(&"menu screen in the clip".to_string()) && c.fit_score < VIABLE, "{c:?}");
+        // The writer's trim into a menu is refused; one clear of it is kept.
+        let w = Window { from: 0.0, to: 60.0, hud: vec![menu(40.0)], ..Default::default() };
+        let cand = Candidate { start: 5.0, end: 35.0, ..Default::default() };
+        let raw = |a: f64, b: f64| vec![json!({"candidate": 0, "start": a, "end": b, "title": "T", "commentary": [{"at": 20.0, "line": "x"}]})];
+        let into = merge_moments(&raw(20.0, 50.0), &[(cand.clone(), w.clone())], len, "S");
+        assert!(into[0]["end"].as_f64().unwrap() <= 37.5, "{}", into[0]);
+        let clear = merge_moments(&raw(8.0, 36.0), &[(cand, w)], len, "S");
+        assert_eq!((clear[0]["start"].as_f64(), clear[0]["end"].as_f64()), (Some(8.0), Some(36.0)));
+    }
+
+    #[test]
+    fn the_writer_always_narrates_and_keeps_intro_and_cta() {
+        let len = (30.0, 45.0);
+        let pick = |from: f64| (Candidate { start: from + 5.0, end: from + 40.0, ..Default::default() }, Window { from, to: from + 60.0, ..Default::default() });
+        let picks = vec![pick(100.0), pick(500.0)];
+        let mut raw = vec![
+            json!({"candidate": 0, "start": 105.0, "end": 140.0, "title": "One", "commentary": [{"at": 110.0, "line": "He has no idea."}], "intro": "Watch his left hand", "cta_line": "Follow for part two"}),
+            json!({"candidate": 1, "start": 505.0, "end": 540.0, "title": "Two", "commentary": [], "intro": "this intro line is far too long to be spoken before a clip starts at all really", "cta_line": "a cta line that is much too long"}),
+        ];
+        assert_eq!(missing_commentary(&raw, &picks, len, "S"), vec![1]);
+        let out = merge_moments(&raw, &picks, len, "S");
+        assert_eq!((out[0]["intro"].as_str(), out[0]["cta_line"].as_str()), (Some("Watch his left hand"), Some("Follow for part two")));
+        assert_eq!((out[1]["intro"].as_str(), out[1]["cta_line"].as_str()), (Some(""), Some(""))); // too long: dropped
+        // The second answer fills the gap; lines outside the cut still do not count.
+        add_commentary(&mut raw, &json!({"moments": [{"candidate": 1, "commentary": [{"at": 510.0, "line": "This is where it turns."}, {"at": 900.0, "line": "outside"}]}, {"candidate": 7, "commentary": []}]}));
+        assert!(missing_commentary(&raw, &picks, len, "S").is_empty());
+        assert_eq!(merge_moments(&raw, &picks, len, "S")[1]["commentary"], json!([{"at": 510.0, "line": "This is where it turns."}]));
+        // A skipped pick is a plain short: counted as missing narration too.
+        assert_eq!(missing_commentary(&raw[..1], &picks, len, "S"), vec![1]);
+        assert_eq!(fallback_moment(&picks[1].0, &picks[1].1, "S")["cta_line"], "");
+    }
+
     #[test]
     fn cuts_open_clean_and_never_end_mid_sentence() {
         let mut f = quiet_hud_clip();
@@ -1871,10 +2296,10 @@ osascript: some warning
     #[test]
     fn loudness_and_scenes_lines_become_times() {
         let txt = "frame:0    pts:0       pts_time:0\nlavfi.astats.Overall.Peak_level=-37.3\nlavfi.astats.Overall.RMS_level=-41.0\n\
-                   frame:1    pts:8000    pts_time:1\nlavfi.astats.Overall.Peak_level=-inf\nlavfi.astats.Overall.RMS_level=-inf\n\
-                   frame:2    pts:16000   pts_time:2\nlavfi.astats.Overall.Peak_level=-3.3\nlavfi.astats.Overall.RMS_level=-15.0\n\
-                   frame:9    pts:72000   pts_time:9\nlavfi.astats.Overall.RMS_level=-1.0\n";
-        assert_eq!(parse_loudness(txt, 4), vec![(-41.0, -37.3), (-90.0, -90.0), (-15.0, -3.3), (-90.0, -90.0)]);
+                   frame:1    pts:800     pts_time:0.1\nlavfi.astats.Overall.Peak_level=-inf\nlavfi.astats.Overall.RMS_level=-inf\n\
+                   frame:2    pts:1600    pts_time:0.2\nlavfi.astats.Overall.Peak_level=-3.3\nlavfi.astats.Overall.RMS_level=-15.0\n\
+                   frame:9    pts:7200    pts_time:0.9\nlavfi.astats.Overall.RMS_level=-1.0\n";
+        assert_eq!(sig::parse_frames(txt, 4), vec![(-41.0, -37.3), (-90.0, -90.0), (-15.0, -3.3), (-90.0, -90.0)]);
         let sc = "frame:0    pts:1001    pts_time:2.002\nlavfi.scene_score=0.51\nframe:1    pts:9009    pts_time:18.018\nlavfi.scene_score=0.9\n";
         assert_eq!(parse_scenes(sc, 100.0), vec![102.002, 118.018]);
     }
@@ -1890,24 +2315,24 @@ osascript: some warning
         assert_eq!((comb.len(), parts[1].len()), (secs, secs));
         let w = windows(&comb, 45, HOP);
         assert_eq!((w[0].from, w[0].to, w.last().unwrap().to), (0.0, 45.0, secs as f64));
-        let top = select(&w, 2, secs as f64);
+        let top = sig::nms(&w, 2, secs as f64, 0.0);
         assert!(top.iter().any(|c| c.peak >= 200.0 && c.peak < 215.0) && top.iter().any(|c| c.peak >= 800.0 && c.peak < 820.0), "{top:?}");
         assert!(w.iter().find(|c| c.from == 500.0).unwrap().score < top[1].score);
         // Captions alone also find a moment.
         let text = text_cues(&[(1000.0, 1004.0, "[Laughter] NO WAY that just happened!".into())], secs);
         let flat: Vec<(f64, f64)> = (0..secs).map(|i| (-30.0 + (i % 7) as f64 * 0.3, -18.0)).collect();
         let (comb, _) = combine(&flat, &[], &text);
-        let best = select(&windows(&comb, 45, HOP), 1, secs as f64);
+        let best = sig::nms(&windows(&comb, 45, HOP), 1, secs as f64, 0.0);
         assert!(best[0].from <= 1000.0 && best[0].to >= 1004.0, "{best:?}");
         // Bunched strong windows: never overlapping, at most 3 from one stretch while others have some.
         let mut c: Vec<Win> = (0..24).map(|k| Win { from: k as f64 * 5.0, to: k as f64 * 5.0 + 45.0, peak: k as f64 * 5.0 + 20.0, score: 9.0 - k as f64 * 0.01 }).collect();
         c.extend((0..10).map(|k| Win { from: 600.0 + k as f64 * 300.0, to: 645.0 + k as f64 * 300.0, peak: 610.0 + k as f64 * 300.0, score: 2.0 + k as f64 * 0.1 }));
-        let p = select(&c, 6, 3600.0);
+        let p = sig::nms(&c, 6, 3600.0, 0.0);
         assert_eq!(p.len(), 6);
         assert!(p.iter().enumerate().all(|(i, a)| p[i + 1..].iter().all(|b| a.to <= b.from || b.to <= a.from)));
         assert!(p.iter().filter(|x| x.peak < 600.0).count() <= 3);
         let few: Vec<Win> = (0..6).map(|k| Win { from: k as f64 * 50.0, to: k as f64 * 50.0 + 45.0, peak: k as f64 * 50.0, score: 5.0 }).collect();
-        assert_eq!(select(&few, 4, 3600.0).len(), 4); // the spread cap gives way rather than returning fewer
+        assert_eq!(sig::nms(&few, 4, 3600.0, 0.0).len(), 4); // the spread cap gives way rather than returning fewer
     }
 
     #[test]
@@ -1917,7 +2342,7 @@ osascript: some warning
         let paid = r#"{"replayChatItemAction":{"actions":[{"addChatItemAction":{"item":{"liveChatPaidMessageRenderer":{"message":{"runs":[{"text":"gg"}]}}}}}],"videoOffsetTimeMsec":"20000"}}"#;
         let ticker = r#"{"replayChatItemAction":{"actions":[{"addLiveChatTickerItemAction":{"item":{}}}],"videoOffsetTimeMsec":"16000"}}"#;
         let lines = [msg("16100", "hello"), msg("16900", "LMAO"), emoji.into(), paid.into(), ticker.into(), msg("-5000", "early"), "not json".into(), msg("99000", "after the end")];
-        let rate = chat_rate(&lines.join("\n"), 30);
+        let rate = chat_counts(&sig::chat_messages(&lines.join("\n"), CHAT_LAG), 30);
         assert_eq!(rate[16 - CHAT_LAG], 5.0); // a plain message, a hype one and a laughing emoji
         assert_eq!(rate[20 - CHAT_LAG], 3.0); // paid
         assert_eq!(rate.iter().sum::<f64>(), 8.0);
@@ -2121,4 +2546,63 @@ fn a_part_cut_short_is_fetched_again() {
     assert!(section_complete(41.0, 46.0));
     assert!(!section_complete(12.0, 46.0));
     assert!(!section_complete(f64::NAN, 46.0));
+}
+
+/// The viral-moment eval on real CC BY videos whose inputs were fetched beforehand (info JSON with the heatmap,
+/// captions, chat replay, comments, audio): `AIYT_EVAL_DATA=/tmp/vv-eval/data AIYT_EVAL_IDS=id1,id2
+/// AIYT_EVAL_OUT=/tmp/vv-eval/new AIYT_EVAL_VARIANTS=full,noheat cargo test vod_viral_eval -- --ignored --nocapture`.
+/// Each variant's ranked.json, report.json and timing go to AIYT_EVAL_OUT/<id>/<variant>/. Downloads only the small
+/// copies of the windows (and runs Whisper when a video has no captions, and the writer for the AI's look).
+#[cfg(test)]
+#[test]
+#[ignore]
+fn vod_viral_eval() {
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let data = PathBuf::from(env("AIYT_EVAL_DATA", "/tmp/vv-eval/data"));
+    let out = PathBuf::from(env("AIYT_EVAL_OUT", "/tmp/vv-eval/new"));
+    let work = out.join("work");
+    let _ = crate::settings::OUT_DIR.set(work.join("out"));
+    let _ = crate::settings::CONFIG_DIR.set(work.join("cfg"));
+    fs::create_dir_all(out_dir().join(".aiyt-tools")).unwrap();
+    fs::create_dir_all(work.join("cfg")).unwrap();
+    crate::settings::save_channels(&[crate::settings::ChannelEntry { id: "UCeval".into(), title: "Eval".into(), ..Default::default() }]).unwrap();
+    let s = Settings { writer: env("AIYT_EVAL_WRITER", "claude"), caption_language: "en".into(), ..Default::default() };
+    for id in env("AIYT_EVAL_IDS", "").split(',').filter(|x| !x.is_empty()) {
+        for variant in env("AIYT_EVAL_VARIANTS", "full,noheat").split(',') {
+            let tune = match variant {
+                "noheat" => Tune { heatmap: false, keep_probes: true, ..Default::default() },
+                "noheat-norerank" => Tune { heatmap: false, rerank: false, keep_probes: true, ..Default::default() },
+                "nocrowd" => Tune { heatmap: false, comments: false, rerank: false, keep_probes: true, ..Default::default() },
+                "norerank" => Tune { rerank: false, keep_probes: true, ..Default::default() },
+                _ => Tune { keep_probes: true, ..Default::default() },
+            };
+            let dir = out_dir().join("_sources").join(format!("vod-yt-{id}"));
+            fs::create_dir_all(&dir).unwrap();
+            // AIYT_EVAL_FRESH=1: nothing prefilled, every download timed (the performance run).
+            let fresh = std::env::var("AIYT_EVAL_FRESH").is_ok();
+            for e in fs::read_dir(data.join(id)).unwrap().filter_map(|e| e.ok()).filter(|_| !fresh) {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n == "comments.info.json" {
+                    let ps = sig::pointers(&read_json::<Value>(&e.path()).unwrap(), read_json::<Value>(&data.join(id).join("source.info.json")).unwrap()["duration"].as_f64().unwrap());
+                    write_json(&dir.join("pointers.json"), &ps).unwrap();
+                } else if !dir.join(&n).exists() {
+                    fs::copy(e.path(), dir.join(&n)).unwrap();
+                }
+            }
+            if !fresh {
+                write_json(&dir.join("vod.json"), &json!({"done": ["captions", "chat", "comments"]})).unwrap();
+            }
+            let src = VodSource { kind: "url".into(), path_or_url: format!("https://www.youtube.com/watch?v={id}"), rights: "ccby".into(), authorized_by: None, channel_id: "UCeval".into() };
+            let o = VodOpts { count: 10, length: "30-45".into(), layout: "blur".into(), ..Default::default() };
+            let t0 = std::time::Instant::now();
+            let r = analyze_tuned(&s, &src, &o, &tune, &|m| println!("[{id} {variant} {:>4.0}s] {m}", t0.elapsed().as_secs_f64())).unwrap();
+            let secs = t0.elapsed().as_secs_f64();
+            let to = out.join(id).join(variant);
+            fs::create_dir_all(&to).unwrap();
+            fs::copy(dir.join("ranked.json"), to.join("ranked.json")).unwrap();
+            write_json(&to.join("report.json"), &r).unwrap();
+            fs::write(to.join("seconds.txt"), format!("{secs:.1}")).unwrap();
+            println!("[{id} {variant}] {} offered in {secs:.0} s", r.candidates.len());
+        }
+    }
 }

@@ -27,6 +27,7 @@ mod twitch;
 mod usage;
 mod vod;
 mod vod_queue;
+mod vod_signals;
 mod voice;
 mod watch;
 mod youtube;
