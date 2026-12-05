@@ -1635,7 +1635,7 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
 
     // Chat (your file, or the link's replay) and markers: optional, never a blocker.
     let raw_chat: Vec<vod_chat::Msg> = match src.chat_path.as_deref().filter(|p| !p.trim().is_empty()) {
-        Some(p) => match fs::read_to_string(p.trim()).map_err(anyhow::Error::from).and_then(|t| vod_chat::parse_chat(&t)) {
+        Some(p) => match read_capped(p.trim(), 64 << 20).and_then(|t| vod_chat::parse_chat(&t)) {
             Ok(m) => m,
             Err(e) => {
                 notes.push(format!("The chat file could not be read ({}); ranked without chat.", clean_note(&format!("{e:#}"))));
@@ -1651,7 +1651,7 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
         notes.push(format!("Chat: set aside {} (bots, commands, alerts and repeats are not reactions).", d.join(", ")));
     }
     let markers: Vec<vod_chat::Marker> = match src.markers_path.as_deref().filter(|p| !p.trim().is_empty()) {
-        Some(p) => fs::read_to_string(p.trim()).map_err(anyhow::Error::from).and_then(|t| vod_chat::parse_markers(&t)).unwrap_or_else(|e| {
+        Some(p) => read_capped(p.trim(), 4 << 20).and_then(|t| vod_chat::parse_markers(&t)).unwrap_or_else(|e| {
             notes.push(format!("The markers file could not be read ({})", clean_note(&format!("{e:#}"))));
             vec![]
         }),
@@ -2280,6 +2280,21 @@ pub fn check_draft(c: &Candidate, w: &Window, total: f64, link: bool, d: &Draft)
             }
         }
         lines.sort_by(|a, b| a.t0.total_cmp(&b.t0));
+        // Captions never overlap: an earlier line ends where the next one starts; one left under 0.3 s is merged into it.
+        let mut i = 0;
+        while i + 1 < lines.len() {
+            let next_t0 = lines[i + 1].t0;
+            if lines[i].t1 > next_t0 {
+                if next_t0 - lines[i].t0 < 0.3 {
+                    let gone = lines.remove(i);
+                    lines[i].text = format!("{} {}", gone.text, lines[i].text);
+                    lines[i].t0 = gone.t0.min(lines[i].t0);
+                    continue;
+                }
+                lines[i].t1 = next_t0;
+            }
+            i += 1;
+        }
     }
     if let Some(h) = &mut d.hook {
         *h = h.replace(['{', '}', '\\'], " ");
@@ -2622,6 +2637,15 @@ pub fn clip_captions(lines: &[Value], start: f64, end: f64, lead: f64, teaser: O
 /// A narration line starting at `at` (clip seconds) and lasting `len` ends before the clip does.
 fn line_fits(at: f64, len: f64, dur: f64) -> bool {
     at >= 0.0 && at + len <= dur - 0.3
+}
+
+/// A text file you supplied (chat or markers), refused when it is bigger than `max` bytes instead of read into memory.
+fn read_capped(path: &str, max: u64) -> Result<String> {
+    let len = fs::metadata(path).with_context(|| format!("{path} was not found"))?.len();
+    if len > max {
+        bail!("{path} is {} MB; the most this reads is {} MB", len >> 20, max >> 20);
+    }
+    Ok(fs::read_to_string(path)?)
 }
 
 /// yt-dlp's comments file names the people who wrote them: removed as soon as their timestamps are read, and on drop
@@ -3100,6 +3124,21 @@ fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
             ..Default::default()
         };
         (c, Window { from: 90.0, to: 150.0, hud: vec![Hud { t: 100.0, kind: "menu".into(), text: "menu".into() }], ..Default::default() })
+    }
+
+    #[test]
+    fn edited_captions_never_overlap_after_checking() {
+        let (c, w) = editorial_pick();
+        let d = Draft {
+            captions: Some(vec![Line::new(120.0, 123.0, "first line", None), Line::new(122.0, 124.0, "second line", None), Line::new(123.9, 125.0, "third", None), Line::new(124.0, 126.0, "fourth", None)]),
+            ..Default::default()
+        };
+        let out = check_draft(&c, &w, 3600.0, false, &d).unwrap().captions.unwrap();
+        for p in out.windows(2) {
+            assert!(p[0].t1 <= p[1].t0 + 1e-9, "{out:?}");
+        }
+        assert_eq!(out[0].t1, 122.0); // cut where the next begins
+        assert!(out.iter().any(|l| l.text.contains("third") && l.text.contains("fourth")) || out.iter().all(|l| l.t1 > l.t0)); // a sliver merged
     }
 
     #[test]
@@ -4070,4 +4109,14 @@ fn vod_file_run() {
     log("done");
     fs::write(out.join("log.txt"), logf.lock().unwrap().clone()).unwrap();
     fs::write(out.join("report.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn supplied_files_are_size_capped() {
+    let f = std::env::temp_dir().join(format!("aiyt-cap-{}.csv", std::process::id()));
+    fs::write(&f, vec![b'a'; 2048]).unwrap();
+    assert!(read_capped(f.to_str().unwrap(), 1024).is_err());
+    assert!(read_capped(f.to_str().unwrap(), 4096).is_ok());
+    let _ = fs::remove_file(&f);
 }
