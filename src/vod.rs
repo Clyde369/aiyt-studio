@@ -80,6 +80,9 @@ pub struct VodOpts {
     /// Ask the AI writer (the channel's cloud or local writer) for titles, hooks and narration. Off: local titles and
     /// hooks from the transcript and the screen, no narration. Nothing else ever needs a writer.
     pub ai_writer: bool,
+    /// The Whisper model for the whole-VOD transcript: "" or "base" (the one the app downloads), or "small" / "medium" /
+    /// "large-v3" when that ggml model file is already in the tools folder (never downloaded here).
+    pub whisper_model: String,
 }
 
 /// One moment worth a short. start/end: the planned cut, in seconds of the source. commentary_plan: [{at, line}]
@@ -180,13 +183,21 @@ struct Batch {
 #[serde(rename_all = "camelCase", default)]
 pub struct Draft {
     pub first_shot: Option<FirstShot>,
+    /// Open on the teaser (`firstShot`, which may then lie outside the clip); false opens in order. Also read as `teaser`.
+    #[serde(alias = "teaser")]
     pub use_teaser: Option<bool>,
     pub source_in: Option<f64>,
     pub source_out: Option<f64>,
     pub layout: Option<String>,
     pub captions: Option<Vec<Line>>,
+    /// On-screen hook: at most 7 words, no { } or \\.
     pub hook: Option<String>,
     pub title: Option<String>,
+    /// Optional original analysis text (yours or the editor's), kept with the short.
+    pub analysis: Option<String>,
+    /// Anything else the editor keeps in a draft: saved back untouched.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 /// vod.json: the source's details and which download steps are done.
@@ -443,9 +454,20 @@ pub fn windows(comb: &[f64], win: usize, hop: usize) -> Vec<Win> {
     out
 }
 
-fn excerpt(segs: &[(f64, f64, String)], a: f64, b: f64, max: usize) -> String {
-    let text = segs.iter().filter(|s| s.1 > a && s.0 < b && !tools::is_cue(&s.2)).map(|s| s.2.as_str()).collect::<Vec<_>>().join(" ");
-    text.chars().take(max).collect()
+/// The window's transcript for the writer, every line with its time ("[123.4] words"), at most `max` characters: when
+/// it has to be shortened, the lines farthest from the planned cut go first, so the whole cut is always there.
+pub fn timed_excerpt(segs: &[(f64, f64, String)], a: f64, b: f64, cut: (f64, f64), max: usize) -> String {
+    let mut lines: Vec<(f64, String)> = segs.iter().filter(|s| s.1 > a && s.0 < b && !tools::is_cue(&s.2)).map(|s| (s.0, format!("[{:.1}] {}", s.0, clean_text(&s.2)))).collect();
+    let far = |t: f64| if t < cut.0 { cut.0 - t } else if t > cut.1 { t - cut.1 } else { 0.0 };
+    while lines.iter().map(|l| l.1.len() + 1).sum::<usize>() > max && lines.len() > 1 {
+        let k = (0..lines.len()).max_by(|x, y| far(lines[*x].0).total_cmp(&far(lines[*y].0))).unwrap_or(0);
+        if far(lines[k].0) == 0.0 {
+            break;
+        }
+        lines.remove(k);
+    }
+    let text = lines.into_iter().map(|l| l.1).collect::<Vec<_>>().join(" ");
+    text.chars().take(max.max(1)).collect()
 }
 
 // ---------- HUD text (the OS's own OCR) ----------
@@ -1016,7 +1038,7 @@ pub fn accept_range(start: Option<f64>, end: Option<f64>, from: f64, to: f64, le
 }
 
 /// Narration lines the writer gave for this cut: inside it, short, at most 3.
-fn accept_lines(lines: &Value, start: f64, end: f64) -> Vec<Value> {
+fn accept_lines(lines: &Value, start: f64, end: f64, protect: &[(f64, f64)]) -> Vec<Value> {
     lines
         .as_array()
         .into_iter()
@@ -1031,10 +1053,40 @@ fn accept_lines(lines: &Value, start: f64, end: f64) -> Vec<Value> {
             }
             // A line placed too late to be said before the clip ends starts earlier instead (about 3 words a second).
             let at = at.min(end - (words as f64 / 3.0 + 0.6));
-            (at >= start).then(|| json!({"at": at, "line": line}))
+            // Never over the hook, the setup or the payoff: such a line is dropped, not moved.
+            let said = (at, at + words as f64 / 2.6 + 0.3);
+            (at >= start && !overlaps(said, protect)).then(|| json!({"at": at, "line": line}))
         })
         .take(3)
         .collect()
+}
+
+fn overlaps(x: (f64, f64), spans: &[(f64, f64)]) -> bool {
+    spans.iter().any(|(a, b)| x.0 < *b && *a < x.1)
+}
+
+/// What narration never talks over (source seconds): the hook (the first 3 s and the line said there), the payoff (from
+/// the punchline, reveal or HUD result, else the last 6 s, to the end) and every line that sets up, reveals or reacts.
+pub fn protected(c: &Candidate, w: &Window, start: f64, end: f64) -> Vec<(f64, f64)> {
+    let lines: Vec<(f64, f64, String)> = if c.lines.is_empty() { w.said.clone() } else { c.lines.iter().map(|l| (l.t0, l.t1, l.text.clone())).collect() };
+    let spoken: Vec<&(f64, f64, String)> = lines.iter().filter(|l| !tools::is_cue(&l.2) && l.1 > start && l.0 < end).collect();
+    let mut out = vec![(start, (start + 3.0).min(end))];
+    out.extend(spoken.iter().filter(|l| l.0 <= start + 2.0).map(|l| (l.0, l.1)));
+    let pay = c.punchline.map(|p| p[0]).or(c.beats.reveal).or_else(|| payoff_at(&w.hud, start, end)).unwrap_or(end - 6.0).max(start);
+    out.push(((pay - 0.5).max(start), end));
+    if let Some(sx) = c.beats.setup {
+        out.extend(spoken.iter().filter(|l| l.0 <= sx + 0.6 && l.1 > sx).map(|l| (l.0, l.1)));
+    }
+    out.extend(spoken.iter().filter(|l| ed::sets_up(&l.2) || ed::reveals(&l.2) || ed::reacts(&l.2) >= 0.6).map(|l| (l.0, l.1)));
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Where a narration line of `d` seconds wanted at `at` (clip seconds) can go: after the intro (`intro_end`), inside the
+/// clip, never over a protected span (clip seconds). None = dropped.
+pub fn settle(at: f64, d: f64, dur: f64, intro_end: f64, protect: &[(f64, f64)]) -> Option<f64> {
+    let at = if intro_end > 0.0 { at.max(intro_end + 0.15) } else { at };
+    (line_fits(at, d, dur) && !overlaps((at, at + d), protect)).then_some(at)
 }
 
 /// A line meant to be SPOKEN by the narration voice, or None when it reads like a note to an editor. [..] and (..)
@@ -1077,14 +1129,45 @@ pub fn spoken_only(line: &str) -> Option<String> {
     Some(out)
 }
 
+/// Text for a title or hook with transcript junk removed: Whisper/YouTube censor tokens ("[\\h__\\h]", "[ __ ]"),
+/// ASS escapes (\\h, \\N, {…}) and brackets left empty.
+pub fn clean_text(t: &str) -> String {
+    let mut t = t.replace("\\h", " ").replace("\\N", " ").replace("\\n", " ");
+    // {…} override blocks.
+    while let (Some(a), Some(b)) = (t.find('{'), t.find('}')) {
+        if b < a {
+            break;
+        }
+        t.replace_range(a..=b, " ");
+    }
+    // Brackets with no letters or digits left in them ("[ __ ]", "()").
+    let mut out = String::new();
+    let mut rest = t.as_str();
+    while let Some(i) = rest.find(['[', '(']) {
+        out.push_str(&rest[..i]);
+        let close = if rest[i..].starts_with('[') { ']' } else { ')' };
+        match rest[i..].find(close) {
+            Some(j) if !rest[i..i + j].chars().any(|c| c.is_alphanumeric() && c != 'h') || rest[i + 1..i + j].trim_matches(|c: char| c == '_' || c.is_whitespace()).is_empty() => {
+                rest = &rest[i + j + 1..];
+            }
+            _ => {
+                out.push_str(&rest[i..i + 1]);
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A plain short from a pick without any AI: the planned cut, titled from the HUD or what was said, no narration.
 /// Marked `local` (written here from the transcript and the screen, not by a writer); its hook never quotes the
 /// punchline, and `analysis` is the editorial look in plain words.
 pub fn fallback_moment(c: &Candidate, w: &Window, src_title: &str) -> Value {
     let punch = |a: f64, b: f64| c.punchline.is_some_and(|p| a < p[1] && b > p[0]);
-    let said = w.said.iter().filter(|s| s.1 > c.start && s.0 < c.end && !tools::is_cue(&s.2) && !punch(s.0, s.1)).map(|s| s.2.clone()).collect::<Vec<_>>().join(" ");
+    let said = w.said.iter().filter(|s| s.1 > c.start && s.0 < c.end && !tools::is_cue(&s.2) && !punch(s.0, s.1)).map(|s| clean_text(&s.2)).collect::<Vec<_>>().join(" ");
     let sentence = said.split(['.', '?', '!']).map(str::trim).find(|x| x.split_whitespace().count() >= 3).unwrap_or("").to_string();
-    let hud = w.hud.iter().rev().find(|h| h.t >= c.start && h.t <= c.end && lands(&h.kind)).map(|h| h.text.to_uppercase());
+    let hud = w.hud.iter().rev().find(|h| h.t >= c.start && h.t <= c.end && lands(&h.kind)).map(|h| clean_text(&h.text).to_uppercase());
     let title: String = match (&hud, sentence.is_empty()) {
         (Some(h), _) => format!("{h} in {src_title}"),
         (None, false) => sentence.clone(),
@@ -1103,6 +1186,32 @@ pub fn fallback_moment(c: &Candidate, w: &Window, src_title: &str) -> Value {
     })
 }
 
+/// The writer's trim [a, b] made safe: never starting after the hook line the pick was scored on, never starting or
+/// ending inside a line (a line just begun is left out, one under way is finished), never ending before the
+/// punchline. When that no longer fits (60 s at most), the planned cut stays.
+pub fn snap_trim(c: &Candidate, w: &Window, a: f64, b: f64, len: (f64, f64)) -> (f64, f64) {
+    let lines: Vec<(f64, f64, String)> = if c.lines.is_empty() { w.said.clone() } else { c.lines.iter().map(|l| (l.t0, l.t1, l.text.clone())).collect() };
+    let spoken: Vec<&(f64, f64, String)> = lines.iter().filter(|s| !tools::is_cue(&s.2)).collect();
+    let (mut a, mut b) = (a, b);
+    if let Some(h) = spoken.iter().find(|s| s.1 > c.start + 0.3 && s.0 <= c.start + 2.5) {
+        a = a.min(h.0.max(c.start - 0.5));
+    }
+    if let Some(l) = spoken.iter().find(|s| s.0 < a - 0.05 && s.1 > a + 0.05) {
+        a = l.0;
+    }
+    if let Some(p) = c.punchline {
+        b = b.max(p[1] + 0.2);
+    }
+    if let Some(l) = spoken.iter().find(|s| s.0 < b - 0.05 && s.1 > b + 0.05) {
+        b = if b - l.0 < 0.6 && l.0 - 0.05 > a { l.0 - 0.05 } else { l.1 + 0.1 };
+    }
+    // Finishing a line or keeping the punchline may run past the preset, up to 60 s (the story earns it).
+    if c.punchline.is_some_and(|p| b < p[1]) || b - a > len.1.max(ed::LONG) + 0.5 || b - a < len.0.min(w.to - w.from) - 0.5 || a < w.from - 15.0 || b > w.to + 15.0 {
+        return (c.start, c.end);
+    }
+    ((a * 100.0).round() / 100.0, (b * 100.0).round() / 100.0)
+}
+
 /// One short per pick. The writer may only trim inside each pick's window (a range outside it is rejected and the planned
 /// cut stays; a range you set yourself is kept) and write the words; a pick it skipped, or a failed writer, gets a plain short.
 pub fn merge_moments(raw: &[Value], picks: &[(Candidate, Window)], len: (f64, f64), src_title: &str) -> Vec<Value> {
@@ -1112,16 +1221,25 @@ pub fn merge_moments(raw: &[Value], picks: &[(Candidate, Window)], len: (f64, f6
         .map(|(i, (c, w))| {
             let found = raw.iter().find(|m| m["candidate"].as_u64() == Some(i as u64) && m["title"].as_str().is_some_and(|t| !t.trim().is_empty()));
             let Some(m) = found else { return fallback_moment(c, w, src_title) };
-            // Inside the window and clear of menu screens, or the planned cut stays.
+            // An editorial pick's story sets its length (20-60 s); an older one keeps the preset.
+            let len = if c.editorial != Score::default() { (ed::AIM.0.min(len.0), ed::LONG) } else { len };
+            // Inside the window, on whole lines with the hook and punchline kept, clear of menu screens; or the
+            // planned cut stays.
             let (start, end) = if w.edited {
                 (c.start, c.end)
             } else {
-                accept_range(m["start"].as_f64(), m["end"].as_f64(), w.from, w.to, len).and_then(|(a, b)| sig::clear_of(&menus(&w.hud), a, b, w.from, w.to, len)).unwrap_or((c.start, c.end))
+                accept_range(m["start"].as_f64(), m["end"].as_f64(), w.from, w.to, len)
+                    .map(|(a, b)| snap_trim(c, w, a, b, len))
+                    .and_then(|(a, b)| sig::clear_of(&menus(&w.hud), a, b, w.from - 15.0, w.to + 15.0, len).filter(|x| *x == (a, b)))
+                    .unwrap_or((c.start, c.end))
             };
             let mut m = m.clone();
-            let title: String = m["title"].as_str().unwrap_or("").chars().take(100).collect();
+            let title: String = clean_text(m["title"].as_str().unwrap_or("")).chars().take(100).collect();
             (m["start"], m["end"], m["title"]) = (start.into(), end.into(), title.clone().into());
-            m["commentary"] = accept_lines(&m["commentary"], start, end).into();
+            m["hook"] = clean_text(m["hook"].as_str().unwrap_or("")).into();
+            let protect = protected(c, w, start, end);
+            m["commentary"] = accept_lines(&m["commentary"], start, end, &protect).into();
+            m["protect"] = json!(protect);
             if m["hook"].as_str().unwrap_or("").trim().is_empty() {
                 m["hook"] = first_words(&title, 6).into();
             }
@@ -1153,7 +1271,7 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
         .iter()
         .enumerate()
         .map(|(i, (c, w))| {
-            let said = excerpt(&w.said, w.from, w.to, 500);
+            let said = timed_excerpt(&w.said, w.from, w.to, (c.start, c.end), 2400);
             let hud = w.hud.iter().filter(|h| h.kind != "menu").map(|h| format!("\"{}\" at {:.0}s", h.text, h.t)).collect::<Vec<_>>().join(", ");
             let menu = menus(&w.hud).iter().map(|t| format!("{t:.0}s")).collect::<Vec<_>>().join(", ");
             let spots = c.commentary_plan.iter().filter_map(|x| x["at"].as_f64()).map(|t| format!("{t:.0}s")).collect::<Vec<_>>().join(", ");
@@ -1178,8 +1296,8 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
         "You turn long gameplay streams and videos into YouTube Shorts with original commentary, so each short is transformative and not a re-upload. \
          The channel is faceless: narration is a voice over the footage.\nSource: \"{}\" by {} ({:.0} seconds long).\n{profile}{formula}\
          These moments were found from the video's sound, chat, captions, scene changes and on-screen HUD text. Seconds are from the start of the video:\n{list}\
-         Make one short from EACH moment. You may only trim INSIDE its window: start and end must stay within it, {:.0}-{:.0} seconds long, opening on something clear in the first 2 seconds and ending just after the payoff. \
-         EVERY short MUST have 1-3 original narration lines (max 15 words each) with \"at\" inside its cut, placed in the pauses, adding context or a take, never describing what is plainly visible: \
+         Each moment's words are given with their times ([seconds] words). Make one short from EACH moment. You may only trim INSIDE its window: start and end must stay within it, {:.0}-{:.0} seconds long, starting and ending on whole lines (never mid-sentence), keeping the line it opens on and the payoff line. \
+         Each short should have 1-3 original narration lines (max 15 words each) with \"at\" inside its cut, ONLY in the listed pauses (never over the opening line, the setup or the payoff), adding context or a take, never describing what is plainly visible; when a moment lists no pauses, give it no lines (it is held for review): \
          narration, intro and cta_line are READ ALOUD by a voice, so they are spoken words only: no stage directions, editing notes or instructions (never \"mute\", \"pause\", \"cut to\", \"zoom\", \"add music\", \"voiceover\"), no brackets or parentheses, no labels like \"Note:\" or \"VO:\". \
          a short without narration is a re-upload and is not posted. Optionally an intro (a spoken line before the clip's first second, max 12 words) and a cta_line (an end-card line, max 6 words). \
          Return ONLY JSON: {{\"moments\": [{{\"candidate\": the moment's # number, \"start\": seconds, \"end\": seconds, \"hook\": on-screen headline, max 7 words, \
@@ -1497,7 +1615,11 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
     let lines: Vec<Line> = if !caps.is_empty() {
         caps.iter().map(|c| Line::new(c.0, c.1, &c.2, None)).collect()
     } else if whisper {
-        transcript(s, &dir, wav, total, log).map(|mut t| {
+        let (model, note) = whisper_model(&o.whisper_model, &out_dir().join(".aiyt-tools"));
+        if let Some(n) = note {
+            notes.push(n);
+        }
+        transcript(s, &dir, wav, total, &model, log).map(|mut t| {
             ed::tighten(&mut t, &sound.loud.iter().map(|x| x.0).collect::<Vec<_>>());
             t
         }).unwrap_or_else(|e| {
@@ -1597,13 +1719,15 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
             };
             let words_ps = ed::word_signal(&lines, secs);
             let visual_ps = ed::visual_signal(&all_scenes, secs);
-            let noms = ed::nominate(&ed::Signals { audio: &audio_ps, chat: &chat_ps, words: &words_ps, visual: &visual_ps, crowd: &crowd_ps, markers: &markers }, total);
+            // Chat only adds: the moments are found without it, then chat corroborates them or adds its own.
+            let noms = ed::nominate(&ed::Signals { audio: &audio_ps, chat: &[], words: &words_ps, visual: &visual_ps, crowd: &crowd_ps, markers: &markers }, total);
+            let chat_noms = ed::nominate(&ed::Signals { chat: &chat_ps, ..Default::default() }, total);
             let clusters = ed::merge(&noms, total);
-            let mut kinds: Vec<String> = noms.iter().map(|n| n.kind.clone()).collect();
+            let mut kinds: Vec<String> = noms.iter().chain(&chat_noms).map(|n| n.kind.clone()).collect();
             kinds.sort();
             kinds.dedup();
-            log(&format!("{} nominations ({}) merged into {} moments", noms.len(), kinds.join(", "), clusters.len()));
-            ed::shortlist(&clusters, LOOK).into_iter().map(|c| (Win { from: c.from, to: c.to, peak: c.peak, score: c.score }, c.noms)).collect()
+            log(&format!("{} nominations ({}) merged into {} moments", noms.len() + chat_noms.len(), kinds.join(", "), clusters.len()));
+            ed::add_chat(ed::shortlist(&clusters, LOOK), &chat_noms, total, 8).into_iter().map(|c| (Win { from: c.from, to: c.to, peak: c.peak, score: c.score }, c.noms)).collect()
         }
     };
     short.sort_by(|a, b| b.0.score.total_cmp(&a.0.score).then(a.0.from.total_cmp(&b.0.from)));
@@ -1710,13 +1834,20 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
         }
         f.hud.sort_by(|a, b| a.t.total_cmp(&b.t));
         boxes[k] = all.iter().filter(|l| l.conf >= 0.4).map(|l| l.bbox).collect();
+        let changes: Vec<Option<f64>> = seen.iter().enumerate().map(|(i, x)| if i == 0 { None } else { vod_vision::distance(&seen[i - 1].1.print, &x.1.print) }).collect();
+        // Skill and upgrade screens: still pictures full of text in the middle.
+        let still_ui = vod_vision::static_ui(&seen.iter().zip(&changes).map(|(x, c)| (*c, vod_vision::central_text(&x.1.lines))).collect::<Vec<_>>());
+        for (_, (t, _)) in seen.iter().enumerate().filter(|(i, _)| still_ui[*i]) {
+            f.hud.push(Hud { t: *t, kind: "menu".into(), text: "a still screen full of text (skill, upgrade or menu)".into() });
+        }
+        f.hud.sort_by(|a, b| a.t.total_cmp(&b.t));
         let frames: Vec<ed::Frame> = seen
             .iter()
             .enumerate()
             .map(|(i, (t, x))| ed::Frame {
                 t: *t,
-                change: if i == 0 { None } else { vod_vision::distance(&seen[i - 1].1.print, &x.print) },
-                menu: vod_vision::ui_screen(&x.lines) || x.lines.iter().any(|l| l.conf >= 0.4 && hud_kind(&l.text) == Some("menu")),
+                change: changes[i],
+                menu: still_ui[i] || vod_vision::ui_screen(&x.lines) || x.lines.iter().any(|l| l.conf >= 0.4 && hud_kind(&l.text) == Some("menu")),
                 faces: x.faces.iter().filter(|b| facecam.is_none_or(|c| !vod_vision::in_box(b, &c))).count(),
                 cam: facecam.is_some_and(|c| x.faces.iter().any(|b| vod_vision::in_box(b, &c))),
             })
@@ -1749,6 +1880,7 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
     // The editorial look at each moment; the old ranker's evidence (crowd, niche, already used) is kept alongside.
     let niche = niche_words(o.profile.as_ref());
     let ctx = ed::Ctx { chat: series.as_ref(), facecam, transcript: has_words, vision: vision_ok, audio: has_audio };
+    write_json(&dir.join("editorial-ctx.json"), &ed::SavedCtx { chat: series.clone(), facecam, transcript: has_words, vision: vision_ok, audio: has_audio })?;
     let mut ranked: Vec<Candidate> = feats.iter().zip(&moments).map(|(f, m)| editorial_candidate(f, m, &ed::edit(m, &ctx), len, &niche, facecam)).collect();
     if tune.rerank && o.ai_writer {
         // Only when asked for: an AI's look adds its reason; the editorial score stays the rank.
@@ -1912,19 +2044,22 @@ fn cached_look(dir: &Path, from: f64) -> Option<Vec<(f64, vod_vision::Seen)>> {
 
 /// The whole VOD's transcript: Whisper on overlapping CHUNK-second pieces of the extracted sound, each cached with
 /// source timestamps and Whisper's confidence, merged where they overlap (transcript.json).
-fn transcript(s: &Settings, dir: &Path, wav: &str, total: f64, log: &dyn Fn(&str)) -> Result<Vec<Line>> {
-    if let Some(t) = read_json::<Vec<Line>>(&dir.join("transcript.json")) {
+fn transcript(s: &Settings, dir: &Path, wav: &str, total: f64, name: &str, log: &dyn Fn(&str)) -> Result<Vec<Line>> {
+    // The base model keeps the plain cache names; another model has its own.
+    let tag = if name == "base" { String::new() } else { format!("{name}-") };
+    let merged_path = dir.join(format!("transcript{}.json", if tag.is_empty() { String::new() } else { format!("-{name}") }));
+    if let Some(t) = read_json::<Vec<Line>>(&merged_path) {
         return Ok(t);
     }
     let chunks = ed::chunks(total);
-    let model = out_dir().join(".aiyt-tools").join("ggml-base.bin");
+    let model = out_dir().join(".aiyt-tools").join(format!("ggml-{name}.bin"));
     let cli = ["whisper-cli", "whisper-cpp"].into_iter().find(|b| crate::on_path(b));
     let lang: String = s.caption_language.chars().filter(|c| c.is_ascii_alphabetic()).take(8).collect();
     let lang = if lang.is_empty() { "auto".to_string() } else { lang };
     let mut parts = vec![];
     for (k, (a, b)) in chunks.iter().enumerate() {
         llm::check_cancel()?;
-        let cache = dir.join(format!("whisper-{a:.0}.json"));
+        let cache = dir.join(format!("whisper-{tag}{a:.0}.json"));
         let lines: Vec<Line> = match read_json(&cache) {
             Some(l) => l,
             None => {
@@ -1952,8 +2087,21 @@ fn transcript(s: &Settings, dir: &Path, wav: &str, total: f64, log: &dyn Fn(&str
         parts.push((*a, *b, lines));
     }
     let merged = ed::merge_chunks(&parts);
-    write_json(&dir.join("transcript.json"), &merged)?;
+    write_json(&merged_path, &merged)?;
     Ok(merged)
+}
+
+/// The Whisper model to use: the one asked for when its file is already in `tools` (models are never downloaded here),
+/// else base, with a note saying so.
+pub fn whisper_model(asked: &str, tools: &Path) -> (String, Option<String>) {
+    let name: String = asked.trim().to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.').collect();
+    if name.is_empty() || name == "base" {
+        return ("base".into(), None);
+    }
+    if tools.join(format!("ggml-{name}.bin")).is_file() {
+        return (name.clone(), Some(format!("Transcript by the Whisper {name} model.")));
+    }
+    ("base".into(), Some(format!("The Whisper {name} model (ggml-{name}.bin) is not on this computer, so the base model was used: models are not downloaded here. Lines it was unsure of are flagged.")))
 }
 
 /// A saved report.
@@ -1974,7 +2122,38 @@ pub fn preview(id: &str, at: f64) -> Result<String> {
     Ok(dir.join(name).to_string_lossy().into())
 }
 
-/// You moved a pick's start or end: kept within 15 s of its window and 5-90 s long, saved in the report.
+/// A pick re-scored for the range [start, end] (source seconds) you set: score, beats, first shot, signals and reasons
+/// for that range, with a warning when it cuts off the setup or leaves the payoff out (vod_trim saves it; the editor may
+/// call it to preview a range). Err when the analysis has no saved moments (an older report).
+pub fn rescore_range(id: &str, index: usize, start: f64, end: f64) -> Result<Candidate> {
+    let dir = folder(id)?;
+    let r = load_report(id)?;
+    let wins: Vec<Window> = read_json(&dir.join("windows.json")).unwrap_or_default();
+    let (Some(c), Some(w)) = (r.candidates.get(index), wins.get(index)) else { bail!("that moment is not in the analysis") };
+    let moments: Vec<ed::Moment> = read_json(&dir.join("moments.json")).context("this analysis has no saved moments: press Find clips again")?;
+    let saved: ed::SavedCtx = read_json(&dir.join("editorial-ctx.json")).context("this analysis has no saved context: press Find clips again")?;
+    let m = moments.iter().find(|m| (m.from - w.from).abs() < 0.01).context("that moment is not in the saved analysis")?;
+    let (s, e) = clamp_edit(start, end, w.from, w.to, r.duration);
+    // The moment is looked at over the range too (a range may reach past its window by up to 15 s).
+    let mm = ed::Moment { from: m.from.min(s), to: m.to.max(e), ..m.clone() };
+    let ed_ = ed::edit_at(&mm, &saved.ctx(), Some((s, e)));
+    let mut out = c.clone();
+    let keep_flags: Vec<String> = c.flags.iter().filter(|f| f.contains("already used") || f.contains("close to a clip") || f.as_str() == LONG_CAVEAT).cloned().collect();
+    let keep_chips: Vec<String> = c.evidence.iter().filter(|x| ["most replayed", "comments point here", "fits your niche"].contains(&x.as_str())).cloned().collect();
+    (out.start, out.end, out.source_in, out.source_out) = (ed_.source_in, ed_.source_out, ed_.source_in, ed_.source_out);
+    (out.fit_score, out.editorial, out.signals, out.missing, out.confidence) = (ed_.score.total, ed_.score, ed_.signals.clone(), ed_.missing.clone(), ed_.confidence.clone());
+    (out.beats, out.first_shot, out.lines, out.layouts, out.layout) = (ed_.beats.clone(), ed_.first.clone(), ed_.lines.clone(), ed_.layouts.clone(), ed_.layout.clone());
+    out.punchline = ed_.punch.map(|(a, b)| [a, b]);
+    out.reasons = ed_.reasons.iter().chain(m.crowd_why.iter()).cloned().collect();
+    out.evidence = ed_.evidence.iter().chain(keep_chips.iter()).cloned().collect();
+    out.flags = ed_.flags.iter().chain(keep_flags.iter()).cloned().collect();
+    out.commentary_plan = ed_.spots.iter().map(|t| json!({"at": t, "line": ""})).collect();
+    out.cut_plan = format!("{} – {} ({:.0} s), set by you; editorial score {} ({}). Window {} – {}", hms(s), hms(e), e - s, ed_.score.total, ed_.confidence, hms(w.from), hms(w.to));
+    Ok(out)
+}
+
+/// You moved a pick's start or end: kept within 15 s of its window and 5-90 s long, re-scored for the new range (B14)
+/// when the analysis saved its moments, and saved in the report.
 pub fn trim(id: &str, index: usize, start: f64, end: f64) -> Result<Candidate> {
     let dir = folder(id)?;
     let mut r = load_report(id)?;
@@ -1984,12 +2163,17 @@ pub fn trim(id: &str, index: usize, start: f64, end: f64) -> Result<Candidate> {
     if let Some(t) = menus(&w.hud).into_iter().find(|t| *t >= s && *t <= e) {
         bail!("that range shows a menu, pause or loading screen at {}: move the start or end past it", hms(t));
     }
-    (c.start, c.end, w.edited) = (s, e, true);
-    (c.source_in, c.source_out) = (s, e);
-    if c.first_shot.kind == "action" || c.first_shot.at < s || c.first_shot.at >= e {
-        c.first_shot = FirstShot { at: s, len: 2.0f64.min(e - s), kind: "action".into(), reason: format!("Opens in order at {}, where you set it", hms(s)) };
+    w.edited = true;
+    match rescore_range(id, index, s, e) {
+        Ok(fresh) => *c = fresh,
+        Err(_) => {
+            (c.start, c.end, c.source_in, c.source_out) = (s, e, s, e);
+            if c.first_shot.kind == "action" || c.first_shot.at < s || c.first_shot.at >= e {
+                c.first_shot = FirstShot { at: s, len: 2.0f64.min(e - s), kind: "action".into(), reason: format!("Opens in order at {}, where you set it", hms(s)) };
+            }
+            c.cut_plan = format!("{} – {} ({:.0} s), set by you. Window {} – {}", hms(s), hms(e), e - s, hms(w.from), hms(w.to));
+        }
     }
-    c.cut_plan = format!("{} – {} ({:.0} s), set by you. Window {} – {}", hms(s), hms(e), e - s, hms(w.from), hms(w.to));
     let out = c.clone();
     // Kept as your draft's in/out too, so a re-score (a new chat offset) does not undo it.
     let key = draft_key(w.from);
@@ -2024,7 +2208,7 @@ pub fn drafts(id: &str) -> Result<Vec<Option<Draft>>> {
 /// A draft checked against its pick: in/out within 15 s of the window and 5-90 s long, clear of menu screens; the
 /// opening inside the clip and never showing the punchline when it is a teaser; facecam only when one was found;
 /// captions inside the clip, in order, short lines. Returns it as it will be used.
-pub fn check_draft(c: &Candidate, w: &Window, total: f64, d: &Draft) -> Result<Draft> {
+pub fn check_draft(c: &Candidate, w: &Window, total: f64, link: bool, d: &Draft) -> Result<Draft> {
     let mut d = d.clone();
     let (s, e) = clamp_edit(d.source_in.unwrap_or(c.start), d.source_out.unwrap_or(c.end), w.from, w.to, total);
     if let Some(t) = menus(&w.hud).into_iter().find(|t| *t >= s && *t <= e) {
@@ -2043,9 +2227,15 @@ pub fn check_draft(c: &Candidate, w: &Window, total: f64, d: &Draft) -> Result<D
         if f.kind == "action" {
             f.at = s;
         }
-        f.at = f.at.clamp(s, (e - 0.5).max(s));
-        f.len = f.len.clamp(0.5, 4.0).min(e - f.at);
-        if ed::teaser_spoils(f, c.punchline.map(|p| (p[0], p[1]))) {
+        // A teaser may come from outside the clip (anywhere in the source; for a link, within the few seconds fetched
+        // around it), as long as it shows neither the punchline line nor the reveal. Other openings stay inside.
+        let outside_ok = f.kind != "action" && d.use_teaser != Some(false);
+        let (lo, hi) = if !outside_ok { (s, e) } else if link { ((s - PAD).max(0.0), e + PAD) } else { (0.0, if total > 0.0 { total } else { f64::MAX }) };
+        f.len = f.len.clamp(0.5, 4.0);
+        f.at = f.at.clamp(lo, (hi - f.len).max(lo));
+        f.len = f.len.min(hi - f.at);
+        let reveal = c.beats.reveal.map(|r| (r - 0.3, r + 0.5));
+        if ed::teaser_spoils(f, c.punchline.map(|p| (p[0], p[1]))) || reveal.is_some_and(|r| ed::teaser_spoils(f, Some(r))) {
             let said = c.lines.iter().find(|l| c.punchline.is_some_and(|p| (l.t0 - p[0]).abs() < 0.05)).map(|l| format!(" (\"{}\")", l.text)).unwrap_or_default();
             bail!("that opening shows the punchline{said}: a teaser must not give it away, pick another moment");
         }
@@ -2074,7 +2264,13 @@ pub fn check_draft(c: &Candidate, w: &Window, total: f64, d: &Draft) -> Result<D
         }
         lines.sort_by(|a, b| a.t0.total_cmp(&b.t0));
     }
-    for (v, max, what) in [(&mut d.hook, 60usize, "hook"), (&mut d.title, 100, "title")] {
+    if let Some(h) = &mut d.hook {
+        *h = h.replace(['{', '}', '\\'], " ");
+        if h.split_whitespace().count() > 7 {
+            bail!("the hook is longer than 7 words");
+        }
+    }
+    for (v, max, what) in [(&mut d.hook, 60usize, "hook"), (&mut d.title, 100, "title"), (&mut d.analysis, 600, "analysis")] {
         if let Some(t) = v {
             *t = t.split_whitespace().collect::<Vec<_>>().join(" ");
             if t.chars().count() > max {
@@ -2096,7 +2292,7 @@ pub fn set_draft(id: &str, index: usize, draft: &Draft) -> Result<Draft> {
     let r = load_report(id)?;
     let wins: Vec<Window> = read_json(&dir.join("windows.json")).unwrap_or_default();
     let (Some(c), Some(w)) = (r.candidates.get(index), wins.get(index)) else { bail!("that moment is not in the analysis") };
-    let d = check_draft(c, w, r.duration, draft)?;
+    let d = check_draft(c, w, r.duration, r.source.kind == "url", draft)?;
     let mut all = load_drafts(&dir);
     if d == Draft::default() {
         all.remove(&draft_key(w.from));
@@ -2115,7 +2311,7 @@ pub fn apply_draft(c: &Candidate, w: &Window, d: &Draft) -> (Candidate, Window) 
     }
     if let Some(f) = &d.first_shot {
         c.first_shot = f.clone();
-    } else if d.use_teaser == Some(false) || c.first_shot.at < c.start || c.first_shot.at >= c.end {
+    } else if d.use_teaser == Some(false) || (c.first_shot.kind == "action" && (c.first_shot.at < c.start || c.first_shot.at >= c.end)) {
         c.first_shot = FirstShot { at: c.start, len: 2.0f64.min(c.end - c.start), kind: "action".into(), reason: "Opens in order at the in point".into() };
     }
     if c.first_shot.kind == "action" {
@@ -2177,7 +2373,7 @@ pub fn make(s: &Settings, report: &VodReport, picks: &[usize], o: &VodOpts, log:
     for i in picks {
         let (Some(c), Some(w)) = (saved.candidates.get(*i), wins.get(*i)) else { continue };
         // Your draft (opening, in/out, layout, captions), checked again against the pick.
-        let (c, w) = match drafts.get(&draft_key(w.from)).map(|d| check_draft(c, w, saved.duration, d)) {
+        let (c, w) = match drafts.get(&draft_key(w.from)).map(|d| check_draft(c, w, saved.duration, src.kind == "url", d)) {
             Some(Ok(d)) => apply_draft(c, w, &d),
             Some(Err(e)) => {
                 log(&format!("  your draft for {} was not used ({e:#})", hms(c.start)));
@@ -2276,9 +2472,8 @@ fn moments(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<
         // The editorial plan: the opening shot, the layout and its facecam box, and your captions if you edited them.
         let (c, w) = &b.picks[k];
         if c.editorial != Score::default() || w.draft.is_some() {
-            let (start, end) = (m["start"].as_f64().unwrap_or(c.start), m["end"].as_f64().unwrap_or(c.end));
             let f = &c.first_shot;
-            if f.kind != "action" && f.at >= start && f.at + f.len <= end + 0.01 && f.len >= 0.5 {
+            if f.kind != "action" && f.at >= 0.0 && f.len >= 0.5 {
                 m["first_shot"] = json!(f);
             }
             m["layout"] = c.layout.clone().into();
@@ -2289,6 +2484,9 @@ fn moments(s: &Settings, id: &str, st: &JobState, log: &dyn Fn(&str)) -> Result<
                 m["captions"] = json!(lines);
             }
             if let Some(d) = &w.draft {
+                if let Some(a) = d.analysis.as_ref().filter(|a| !a.trim().is_empty()) {
+                    (m["analysis"], m["analysis_by"]) = (a.trim().into(), "you".into());
+                }
                 if let Some(h) = d.hook.as_ref().filter(|h| !h.is_empty()) {
                     m["hook"] = h.clone().into();
                 }
@@ -2572,12 +2770,16 @@ pub fn build(s: &Settings, id: &str, log: &dyn Fn(&str)) -> Result<()> {
     let mut voices: Vec<(f64, String)> = vec![];
     let mut said: Vec<Vec<clip_style::Word>> = vec![];
     let mut fitted = 0;
+    // Never over the intro, the hook, the setup or the payoff (clip seconds).
+    let intro_end = made.iter().find(|m| m.4).map(|m| m.1).unwrap_or(0.0);
+    let protect: Vec<(f64, f64)> = serde_json::from_value::<Vec<(f64, f64)>>(script["protect"].clone()).unwrap_or_default().into_iter().map(|(a, b)| (a - start, b - start)).collect();
     for (rel, d, file, text, intro) in &made {
-        let at = if *intro { 0.0 } else { placed.next().unwrap_or(*rel) };
-        if !line_fits(at, *d, dur) {
-            log(&format!("  narration line skipped: it is {d:.1}s long and does not fit before the clip ends: \"{}\"", first_words(text, 5)));
+        let wanted = if *intro { 0.0 } else { placed.next().unwrap_or(*rel) };
+        let at = if *intro { Some(0.0).filter(|_| line_fits(0.0, *d, dur)) } else { settle(wanted, *d, dur, intro_end, &protect) };
+        let Some(at) = at else {
+            log(&format!("  narration line skipped: it does not fit before the end, or would talk over the intro, the hook, the setup or the payoff: \"{}\"", first_words(text, 5)));
             continue;
-        }
+        };
         if !*intro {
             fitted += 1;
         }
@@ -2886,7 +3088,7 @@ fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
     #[test]
     fn drafts_are_checked_against_their_pick() {
         let (c, w) = editorial_pick();
-        let ok = |d: Draft| check_draft(&c, &w, 3600.0, &d);
+        let ok = |d: Draft| check_draft(&c, &w, 3600.0, false, &d);
         // A teaser that shows the punchline line is refused, saying which line.
         let spoil = Draft { first_shot: Some(FirstShot { at: 127.5, len: 2.0, kind: "teaser".into(), reason: String::new() }), ..Default::default() };
         let e = format!("{:#}", ok(spoil).unwrap_err());
@@ -2905,7 +3107,7 @@ fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
         // Facecam only when one was found; unknown layouts are refused.
         assert!(ok(Draft { layout: Some("facecam".into()), ..Default::default() }).is_ok());
         let no_cam = Candidate { facecam_box: None, ..c.clone() };
-        assert!(check_draft(&no_cam, &w, 3600.0, &Draft { layout: Some("facecam".into()), ..Default::default() }).is_err());
+        assert!(check_draft(&no_cam, &w, 3600.0, false, &Draft { layout: Some("facecam".into()), ..Default::default() }).is_err());
         assert!(ok(Draft { layout: Some("split".into()), ..Default::default() }).is_err());
         // Captions: inside the clip, in order, 1-200 characters; low flags are kept as they were.
         let caps = vec![Line::new(127.0, 129.7, "So it's a  deep tan.", Some(0.8)), Line::new(112.0, 114.0, "We'll push together on three", Some(0.3))];
@@ -2915,6 +3117,25 @@ fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
         assert!(ok(Draft { captions: Some(vec![Line::new(300.0, 301.0, "far away", None)]), ..Default::default() }).is_err());
         assert!(ok(Draft { captions: Some(vec![Line::new(120.0, 119.0, "backwards", None)]), ..Default::default() }).is_err());
         assert!(ok(Draft { hook: Some("x".repeat(61)), ..Default::default() }).is_err());
+        assert!(ok(Draft { hook: Some("one two three four five six seven eight".into()), ..Default::default() }).is_err());
+        assert_eq!(ok(Draft { hook: Some("How {bad} was \\that".into()), ..Default::default() }).unwrap().hook.as_deref(), Some("How bad was that"));
+        // A teaser may come from outside the clip (before its in point here), never over the punchline or the reveal.
+        let before = ok(Draft { first_shot: Some(FirstShot { at: 60.0, len: 2.0, kind: "teaser".into(), reason: String::new() }), use_teaser: Some(true), ..Default::default() }).unwrap();
+        assert_eq!(before.first_shot.unwrap().at, 60.0);
+        let after = ok(Draft { first_shot: Some(FirstShot { at: 140.0, len: 2.0, kind: "reaction".into(), reason: String::new() }), ..Default::default() }).unwrap();
+        assert_eq!(after.first_shot.unwrap().at, 140.0);
+        let with_reveal = Candidate { beats: Beats { reveal: Some(150.0), ..Default::default() }, ..c.clone() };
+        assert!(check_draft(&with_reveal, &w, 3600.0, false, &Draft { first_shot: Some(FirstShot { at: 149.0, len: 2.0, kind: "teaser".into(), reason: String::new() }), ..Default::default() }).is_err());
+        // In order, or a link: kept inside (a link only has a few seconds fetched around the clip).
+        let off = ok(Draft { first_shot: Some(FirstShot { at: 60.0, len: 2.0, kind: "teaser".into(), reason: String::new() }), use_teaser: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(off.first_shot.unwrap().at, 106.0);
+        let link = check_draft(&c, &w, 3600.0, true, &Draft { first_shot: Some(FirstShot { at: 60.0, len: 2.0, kind: "teaser".into(), reason: String::new() }), ..Default::default() }).unwrap();
+        assert_eq!(link.first_shot.unwrap().at, 103.0);
+        // The editor's own fields survive a round trip (and `teaser` is read as use_teaser).
+        let d: Draft = serde_json::from_value(json!({"teaser": true, "analysis": "He walks right into it.", "editorNote": {"x": 1}, "captions": [{"t0": 112.0, "t1": 114.0, "text": "a", "conf": 0.3, "low": true}]})).unwrap();
+        assert_eq!((d.use_teaser, d.analysis.as_deref()), (Some(true), Some("He walks right into it.")));
+        let back = serde_json::to_value(ok(d).unwrap()).unwrap();
+        assert_eq!((back["editorNote"]["x"].as_i64(), back["captions"][0]["low"].as_bool()), (Some(1), Some(true)));
     }
 
     #[test]
@@ -2981,6 +3202,91 @@ fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
         let raw2 = vec![json!({"candidate": 0, "title": "T", "intro": "Watch his left hand (the one on the wheel)", "commentary": []})];
         let pick = (Candidate { start: 100.0, end: 140.0, ..Default::default() }, Window { from: 90.0, to: 150.0, ..Default::default() });
         assert_eq!(merge_moments(&raw2, &[pick], (30.0, 45.0), "S")[0]["intro"], "Watch his left hand");
+    }
+
+    fn regression_pick(start: f64, end: f64, said: Vec<(f64, f64, &str)>) -> (Candidate, Window) {
+        let said: Vec<(f64, f64, String)> = said.into_iter().map(|(a, b, t)| (a, b, t.to_string())).collect();
+        let c = Candidate { start, end, fit_score: 60, ..Default::default() };
+        (c, Window { from: start - 10.0, to: end + 10.0, said, ..Default::default() })
+    }
+
+    #[test]
+    fn b4_a_writer_trim_keeps_the_hook_and_whole_lines() {
+        // Rank 4: the writer moved 2428 -> 2430 (dropping the hook) and ended mid-line at 2473.
+        let (c, w) = regression_pick(2428.0, 2473.0, vec![(2428.0, 2431.5, "Come on then. Box me, son. You want me to hit you?"), (2433.0, 2440.0, "Alright alright."), (2441.0, 2469.0, "and so on and so on for a while here."), (2470.5, 2474.2, "to see how easily he could get mad"), (2475.0, 2477.0, "Next thing.")]);
+        let raw = vec![json!({"candidate": 0, "start": 2430.0, "end": 2473.0, "title": "T", "commentary": []})];
+        let m = &merge_moments(&raw, &[(c.clone(), w.clone())], (30.0, 45.0), "S")[0];
+        assert_eq!((m["start"].as_f64(), m["end"].as_f64()), (Some(2428.0), Some(2474.3)), "{m}");
+        // Rank 2: the end 2619 fell 0.2 s into the next line ("HAVE A GOOD ONE." that nobody said): it ends before it.
+        let (c, w) = regression_pick(2580.0, 2618.71, vec![(2580.0, 2583.0, "So listen to me."), (2610.0, 2618.6, "I gave you one last chance."), (2618.8, 2620.5, "Have a good one.")]);
+        let raw = vec![json!({"candidate": 0, "start": 2580.0, "end": 2619.0, "title": "T", "commentary": []})];
+        let m = &merge_moments(&raw, &[(c, w)], (30.0, 45.0), "S")[0];
+        assert!(m["end"].as_f64().unwrap() <= 2618.8, "{m}");
+        // An editorial pick's punchline is never trimmed off.
+        let (mut c, w) = regression_pick(4130.0, 4175.0, vec![(4130.0, 4133.0, "I got to take my pants off."), (4171.92, 4174.55, "I'm in my underwear now.")]);
+        c.punchline = Some([4171.92, 4174.55]);
+        assert!(snap_trim(&c, &w, 4130.0, 4171.0, (20.0, 60.0)).1 >= 4174.55);
+    }
+
+    #[test]
+    fn b5_the_writer_sees_the_whole_cut_with_times() {
+        let said: Vec<(f64, f64, String)> = (0..120).map(|k| (k as f64, k as f64 + 0.9, format!("line number {k} with a few more words in it"))).collect();
+        let x = timed_excerpt(&said, 0.0, 120.0, (60.0, 100.0), 2400);
+        assert!(x.len() <= 2400 && x.contains("[60.0] line number 60") && x.contains("[99.0] line number 99"), "{x}");
+        assert!(!x.contains("[0.0] ")); // the farthest lines went first
+        let short = timed_excerpt(&said[..5], 0.0, 120.0, (0.0, 5.0), 2400);
+        assert!(short.starts_with("[0.0] line number 0") && short.contains("[4.0]"));
+    }
+
+    #[test]
+    fn b6_narration_never_covers_the_setup_hook_or_payoff() {
+        // Rank 3: a line over "I got to take my pants off… Do you want shorts?" (the setup).
+        let (mut c, w) = regression_pick(4130.0, 4175.0, vec![(4130.0, 4132.0, "Okay here we are."), (4140.0, 4143.0, "I got to take my pants off. Do you want shorts?"), (4150.0, 4152.0, "and we walk."), (4171.9, 4174.5, "I'm in my underwear now.")]);
+        c.punchline = Some([4171.9, 4174.5]);
+        let raw = vec![json!({"candidate": 0, "start": 4130.0, "end": 4175.0, "title": "T", "commentary": [
+            {"at": 4140.5, "line": "He has a plan for the shorts."}, {"at": 4131.0, "line": "This is the opening."}, {"at": 4145.0, "line": "Nobody asked for this."}, {"at": 4172.0, "line": "And there it is."}]})];
+        let m = &merge_moments(&raw, &[(c.clone(), w.clone())], (30.0, 45.0), "S")[0];
+        assert_eq!(m["commentary"], json!([{"at": 4145.0, "line": "Nobody asked for this."}]), "{m}");
+        let p = protected(&c, &w, 4130.0, 4175.0);
+        assert!(p.iter().any(|x| x.0 <= 4140.0 && x.1 >= 4143.0) && p.iter().any(|x| x.0 <= 4171.4 && x.1 >= 4175.0));
+        // At build time a line the placement moved onto a protected span is dropped.
+        assert_eq!(settle(5.0, 2.0, 45.0, 0.0, &[(10.0, 13.0)]), Some(5.0));
+        assert_eq!(settle(9.5, 2.0, 45.0, 0.0, &[(10.0, 13.0)]), None);
+    }
+
+    #[test]
+    fn b12_narration_waits_for_the_intro() {
+        // An intro at 0-3 s; a line wanted at 1.0 s starts after it.
+        assert_eq!(settle(1.0, 2.0, 30.0, 3.0, &[]), Some(3.15));
+        assert_eq!(settle(5.0, 2.0, 30.0, 3.0, &[]), Some(5.0));
+        assert_eq!(settle(27.0, 3.0, 30.0, 3.0, &[]), None); // no longer fits
+    }
+
+    #[test]
+    fn b13_censor_tokens_never_reach_a_title_or_hook() {
+        assert_eq!(clean_text("Holy [\\h__\\h] bro"), "Holy bro");
+        assert_eq!(clean_text("Holy [ __ ] bro"), "Holy bro");
+        assert_eq!(clean_text("{\\i1}Nice\\Nshot"), "Nice shot");
+        assert_eq!(clean_text("He laughs (laughs) a lot"), "He laughs (laughs) a lot");
+        let (c, w) = regression_pick(100.0, 130.0, vec![(100.0, 103.0, "Holy [\\h__\\h] bro, that was way too close.")]);
+        let m = fallback_moment(&c, &w, "S");
+        for k in ["hook", "title"] {
+            let t = m[k].as_str().unwrap();
+            assert!(!t.contains('[') && !t.contains('\\') && t.contains("Holy bro"), "{k}: {t}");
+        }
+    }
+
+    #[test]
+    fn b15_the_whisper_model_is_a_choice_never_a_download() {
+        let tools = std::env::temp_dir().join(format!("aiyt-models-{}", std::process::id()));
+        fs::create_dir_all(&tools).unwrap();
+        assert_eq!(whisper_model("", &tools), ("base".to_string(), None));
+        let (m, note) = whisper_model("small", &tools);
+        assert!(m == "base" && note.unwrap().contains("not on this computer"));
+        fs::write(tools.join("ggml-small.bin"), b"x").unwrap();
+        assert_eq!(whisper_model("Small", &tools).0, "small");
+        assert_eq!(whisper_model("../evil", &tools).0, "base");
+        let _ = fs::remove_dir_all(&tools);
     }
 
     #[test]
@@ -3504,11 +3810,11 @@ fn the_raw_comments_file_never_outlives_its_step() {
 #[test]
 fn narration_is_never_cut_off_at_the_end() {
     // The writer put a 14-word line 2 s before the end of a 32 s clip: it starts early enough to be said in full.
-    let kept = accept_lines(&json!([{"at": 1110.0, "line": "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"}]), 1080.0, 1112.0);
+    let kept = accept_lines(&json!([{"at": 1110.0, "line": "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"}]), 1080.0, 1112.0, &[]);
     let at = kept[0]["at"].as_f64().unwrap();
     assert!(at <= 1112.0 - 14.0 / 3.0 - 0.5 && at >= 1080.0, "{at}");
     // A line that cannot be moved inside the clip is dropped (and the clip is then held for review).
-    assert!(accept_lines(&json!([{"at": 1081.0, "line": "word ".repeat(17)}]), 1080.0, 1084.0).is_empty());
+    assert!(accept_lines(&json!([{"at": 1081.0, "line": "word ".repeat(17)}]), 1080.0, 1084.0, &[]).is_empty());
     assert!(line_fits(28.0, 3.5, 32.0));
     assert!(!line_fits(29.8, 4.4, 32.0));
 }
@@ -3640,7 +3946,7 @@ fn vod_editorial_live() {
     let k = r2.candidates.iter().position(|c| c.start <= 85.0 && c.end >= 86.0).unwrap();
     let c = &r2.candidates[k];
     let caps: Vec<Line> = c.lines.iter().map(|l| Line { text: l.text.to_uppercase(), ..l.clone() }).collect();
-    let d = set_draft(&r2.id, k, &Draft { captions: Some(caps), first_shot: Some(FirstShot { at: c.start + 2.0, len: 2.0, kind: "teaser".into(), reason: String::new() }), ..Default::default() }).unwrap();
+    let d = set_draft(&r2.id, k, &Draft { captions: Some(caps), first_shot: Some(FirstShot { at: (c.start - 20.0).max(0.0), len: 2.0, kind: "teaser".into(), reason: String::new() }), use_teaser: Some(true), ..Default::default() }).unwrap();
     println!("draft {:?}", d.first_shot);
     let ids = make(&s, &r2, &[k], &o, &log).unwrap();
     pipeline::build_job(&s, &ids[0], &log).unwrap();
@@ -3705,4 +4011,36 @@ fn vod_tanning_bench() {
     }
     println!("BENCHMARK {}", if pass { "PASS" } else { "FAIL" });
     assert!(pass);
+}
+
+/// Comparison harness: one local file through analyze, timed per log line, signals only (no AI look).
+/// `AIYT_RUN_FILE=… AIYT_RUN_OUT=… cargo test vod_file_run -- --ignored --nocapture`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn vod_file_run() {
+    let file = PathBuf::from(std::env::var("AIYT_RUN_FILE").expect("AIYT_RUN_FILE"));
+    let out = PathBuf::from(std::env::var("AIYT_RUN_OUT").expect("AIYT_RUN_OUT"));
+    let _ = fs::remove_dir_all(&out);
+    let _ = crate::settings::OUT_DIR.set(out.join("out"));
+    let _ = crate::settings::CONFIG_DIR.set(out.join("cfg"));
+    fs::create_dir_all(out_dir().join(".aiyt-tools")).unwrap();
+    fs::create_dir_all(out.join("cfg")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(PathBuf::from(std::env::var("HOME").unwrap()).join("Movies/AIYT/.aiyt-tools/ggml-base.bin"), out_dir().join(".aiyt-tools/ggml-base.bin")).unwrap();
+    crate::settings::save_channels(&[crate::settings::ChannelEntry { id: "UCtest".into(), title: "Test".into(), ..Default::default() }]).unwrap();
+    let s = Settings { caption_language: "en".into(), ..Default::default() };
+    let src: VodSource = serde_json::from_value(json!({"kind": "file", "pathOrUrl": file.to_string_lossy(), "rights": "authorized", "authorizedBy": "CC BY test copy (licence checked on YouTube)", "channelId": "UCtest"})).unwrap();
+    let o = VodOpts { count: 10, length: "30-45".into(), layout: "blur".into(), ..Default::default() };
+    let t0 = std::time::Instant::now();
+    let logf = std::sync::Mutex::new(String::new());
+    let log = |m: &str| {
+        let line = format!("[{:>7.1}s] {m}", t0.elapsed().as_secs_f64());
+        println!("{line}");
+        logf.lock().unwrap().push_str(&(line + "\n"));
+    };
+    let r = analyze_tuned(&s, &src, &o, &Tune { rerank: false, ..Default::default() }, &log).unwrap();
+    log("done");
+    fs::write(out.join("log.txt"), logf.lock().unwrap().clone()).unwrap();
+    fs::write(out.join("report.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
 }

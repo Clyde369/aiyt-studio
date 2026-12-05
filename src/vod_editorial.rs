@@ -295,7 +295,8 @@ impl Cluster {
 }
 
 /// Nominations within 20 s of each other are one moment; moments whose stretches overlap merge. Each stretch keeps
-/// 25 s before its first nomination (room for the setup) and 15 s after its last (the reaction), at most 100 s.
+/// 25 s before its first nomination (room for the setup) and 25 s after its last (a reaction that goes on), at most
+/// 110 s.
 pub fn merge(noms: &[Nom], total: f64) -> Vec<Cluster> {
     let mut groups: Vec<Vec<Nom>> = vec![];
     for n in noms {
@@ -308,10 +309,10 @@ pub fn merge(noms: &[Nom], total: f64) -> Vec<Cluster> {
     for g in groups {
         let (first, last) = (g[0].t, g.last().map(|x| x.t).unwrap_or(g[0].t));
         let from = (first - 25.0).max(0.0);
-        let to = (last + 15.0).min(total).max(from + 1.0).min(from + 100.0);
+        let to = (last + 25.0).min(total).max(from + 1.0).min(from + 110.0);
         let c = Cluster { from, to, peak: 0.0, score: 0.0, noms: g };
         match out.last_mut() {
-            Some(p) if c.from < p.to && c.to - p.from <= 110.0 => {
+            Some(p) if c.from < p.to && c.to - p.from <= 120.0 => {
                 p.to = p.to.max(c.to);
                 p.noms.extend(c.noms);
             }
@@ -325,6 +326,26 @@ pub fn merge(noms: &[Nom], total: f64) -> Vec<Cluster> {
         c.peak = c.noms.iter().max_by(|a, b| a.strength.total_cmp(&b.strength)).map(|n| n.t).unwrap_or(c.from);
     }
     out
+}
+
+/// Chat only adds: a chat nomination inside a moment already found corroborates it (the moment's stretch does not
+/// move), and chat nominations elsewhere become up to `extra` moments of their own. Moments found without chat are
+/// never shifted or dropped by it.
+pub fn add_chat(mut base: Vec<Cluster>, chat: &[Nom], total: f64, extra: usize) -> Vec<Cluster> {
+    let mut rest = vec![];
+    for n in chat {
+        match base.iter_mut().find(|c| n.t >= c.from && n.t <= c.to) {
+            Some(c) => c.noms.push(n.clone()),
+            None => rest.push(n.clone()),
+        }
+    }
+    // Their stretches may touch a moment already found; that one stays as it is (a repeat is caught later).
+    let mut own: Vec<Cluster> = merge(&rest, total);
+    own.sort_by(|a, b| b.score.total_cmp(&a.score));
+    own.truncate(extra);
+    base.extend(own);
+    base.sort_by(|a, b| a.from.total_cmp(&b.from));
+    base
 }
 
 /// The `n` moments looked at closely: the best by score, but the strongest few of every kind are kept (a quiet line
@@ -415,6 +436,23 @@ pub struct Ctx<'a> {
     pub transcript: bool,
     pub vision: bool,
     pub audio: bool,
+}
+
+/// The VOD-wide context saved with an analysis, so a pick can be re-scored later (a new range, a new chat offset).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct SavedCtx {
+    pub chat: Option<Series>,
+    pub facecam: Option<[f64; 4]>,
+    pub transcript: bool,
+    pub vision: bool,
+    pub audio: bool,
+}
+
+impl SavedCtx {
+    pub fn ctx(&self) -> Ctx<'_> {
+        Ctx { chat: self.chat.as_ref(), facecam: self.facecam, transcript: self.transcript, vision: self.vision, audio: self.audio }
+    }
 }
 
 /// The story beats, in seconds of the source.
@@ -614,13 +652,13 @@ fn cuts_line(lines: &[Line], t: f64) -> bool {
     lines.iter().filter(|l| spoken(l)).any(|l| l.t0 < t - 0.25 && l.t1 > t + 0.25)
 }
 
-/// The reaction strength at second `t`: the sound, chat (offset applied), a reacting line starting there, a HUD result.
-fn reaction_at(m: &Moment, ctx: &Ctx, t: f64) -> f64 {
+/// The reaction strength at second `t`: the sound, a reacting line starting there, a HUD result. Chat plays no part:
+/// it only corroborates (adds to the score), it never moves a beat or the cut.
+fn reaction_at(m: &Moment, _ctx: &Ctx, t: f64) -> f64 {
     let a = m.aud(t).react();
-    let chat = ctx.chat.and_then(|c| c.bins.get((t.max(0.0) / crate::vod_chat::BIN) as usize)).map(|b| (b.lift / 4.0).min(1.0)).unwrap_or(0.0);
     let said = m.lines.iter().filter(|l| l.t0 >= t - 0.5 && l.t0 < t + 1.0).map(|l| reacts(&l.text)).fold(0.0, f64::max);
     let hud = if m.hud.iter().any(|h| lands(&h.kind) && (h.t - t).abs() <= 1.0) { 0.6 } else { 0.0 };
-    (0.55 * a + 0.25 * chat + 0.45 * said + hud).min(1.0)
+    (0.6 * a + 0.45 * said + hud).min(1.0)
 }
 
 /// The strongest reaction in [a, b]: (time, strength).
@@ -674,6 +712,12 @@ fn reveals_in(m: &Moment, ctx: &Ctx) -> Vec<Reveal> {
 
 /// The editorial look at one moment: beats, in/out, first shot, score, signals, confidence and reasons.
 pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
+    edit_at(m, ctx, None)
+}
+
+/// The same look for a range you set yourself (`range` = in/out, source seconds): scored afresh, with a warning when
+/// it cuts off the setup or leaves the payoff out.
+pub fn edit_at(m: &Moment, ctx: &Ctx, range: Option<(f64, f64)>) -> Edit {
     let menus = m.menus();
     let mut e = Edit { layouts: vec!["gameplay".into()], layout: "gameplay".into(), ..Default::default() };
 
@@ -773,6 +817,20 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
     if in_menu(&menus, sout) {
         sout = menus.iter().find(|(a, b)| sout >= *a && sout < *b).map(|x| x.0).unwrap_or(sout);
     }
+    // A reaction still going on (loud, or more reacting lines right after) carries the end on, up to 12 s.
+    let base_out = sout;
+    while sout - base_out < 12.0 && sout < m.to - 0.5 && sout - sin < LONG - 1.0 && !in_menu(&menus, sout + 1.0) {
+        if let Some(l) = m.lines.iter().find(|l| spoken(l) && l.t0 >= sout - 0.3 && l.t0 <= sout + 1.0 && reacts(&l.text) >= 0.6) {
+            sout = (l.t1 + 0.2).min(m.to);
+        } else if m.aud(sout).react() >= 0.4 || m.aud(sout + 1.0).react() >= 0.4 {
+            sout = (sout + 1.0).min(m.to);
+            if let Some(l) = m.lines.iter().find(|l| spoken(l) && l.t0 < sout - 0.25 && l.t1 > sout + 0.25) {
+                sout = (l.t1 + 0.2).min(m.to);
+            }
+        } else {
+            break;
+        }
+    }
 
     // ----- never a menu inside the clip: the in point moves past one before the story, the out point stops before one
     // after it -----
@@ -813,7 +871,25 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
     if sout - sin > LONG {
         sin = starts_ok.iter().copied().filter(|t| sout - t <= LONG && *t <= anchor).reduce(f64::min).unwrap_or(sout - LONG);
     }
+    // The story earns its length: the punchline line (and the reaction to it) stay in, up to 60 s.
+    let need = punch_line.map(|l| l.t1).or(reveal_t).map(|t| t.max(reaction.map(|x| x.0 + 0.5).unwrap_or(t)));
+    if let Some(ne) = need {
+        if sout < ne + 0.2 && ne + 0.2 <= m.to {
+            sout = ne + 0.2;
+            if let Some(l) = m.lines.iter().find(|l| spoken(l) && l.t0 < sout - 0.25 && l.t1 > sout + 0.25 && l.t1 <= m.to) {
+                sout = l.t1 + 0.2;
+            }
+        }
+        if sout - sin > LONG {
+            if let Some(t) = starts_ok.iter().copied().filter(|t| sout - t <= LONG && *t <= reveal_t.unwrap_or(anchor) - 1.0).reduce(f64::min) {
+                sin = t;
+            }
+        }
+    }
     clear(&mut sin, &mut sout);
+    if let Some((a, b)) = range {
+        (sin, sout) = (a, b.max(a + 1.0));
+    }
     let len = sout - sin;
     if len > AIM.1 + 0.5 {
         e.flags.push(format!("{len:.0} s: longer than 40 s because the setup and payoff need it"));
@@ -827,6 +903,30 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
     }
     let (sin, sout) = (e.source_in, e.source_out);
     e.lines = m.lines.iter().filter(|l| l.t1 > sin && l.t0 < sout).cloned().collect();
+    // Only what is inside the clip counts from here on: a payoff outside it is no payoff of this clip (and no reason).
+    let had_reveal = reveal.as_ref().map(|r| (r.t, r.how.clone()));
+    let reveal = reveal.filter(|r| r.t >= sin - 0.3 && r.line.map(|k| m.lines[k].t1).unwrap_or(r.t) <= sout + 0.3);
+    let reaction = reaction.filter(|(t, _)| *t >= sin - 0.3 && *t <= sout);
+    let setup = setup.filter(|t| *t >= sin - 0.6 && *t < sout);
+    let setup_cue = setup_cue.filter(|t| *t >= sin - 0.6 && *t < sout);
+    let punch_line = reveal.as_ref().and_then(|r| r.line).map(|k| &m.lines[k]);
+    let reveal_t = reveal.as_ref().map(|r| r.t);
+    let reveal_end = punch_line.map(|l| l.t1).or(reveal_t);
+    e.beats = Beats { setup, reveal: reveal_t, reaction: reaction.map(|x| x.0) };
+    let lost_payoff = match (&had_reveal, &reveal) {
+        (Some((t, how)), None) => {
+            e.flags.push(format!("the payoff at {} ({}) is outside the clip", hms(*t), quote(how, 8)));
+            true
+        }
+        _ => false,
+    };
+    if range.is_some() {
+        if let Some(s) = e.beats.setup.or(setup_cue).or(m.lines.iter().find(|l| spoken(l) && sets_up(&l.text) && l.t0 < sin - 0.6 && l.t0 >= sin - 20.0).map(|l| l.t0)) {
+            if s < sin - 0.6 {
+                e.flags.push(format!("the setup at {} is cut off", hms(s)));
+            }
+        }
+    }
 
     // ----- the first shot -----
     let action_at = |t: f64| -> (bool, String) {
@@ -1030,11 +1130,13 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
         score.hook = score.hook.min(10);
     }
     score.total = score.hook + score.clarity + score.payoff + score.readability;
+    // A clip whose payoff does not fit is not offered (fewer clips rather than one that stops before the point).
+    if lost_payoff && range.is_none() {
+        below_bar(&mut score);
+    }
     // Shouting nothing explains is not offered as filler (no words, screen, chat or crowd say what happened).
-    if unexplained && score.total >= crate::vod::VIABLE {
-        let over = score.total - (crate::vod::VIABLE - 1);
-        score.hook = score.hook.saturating_sub(over);
-        score.total = score.hook + score.clarity + score.payoff + score.readability;
+    if unexplained {
+        below_bar(&mut score);
     }
     e.score = score;
 
@@ -1146,6 +1248,18 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
         t = t.max(b);
     }
     e
+}
+
+/// Takes points off (payoff first, then hook, clarity, readability) until the total is under the bar to be offered.
+fn below_bar(s: &mut Score) {
+    let bar = crate::vod::VIABLE - 1;
+    let mut over = (s.hook + s.clarity + s.payoff + s.readability).saturating_sub(bar);
+    for part in [&mut s.payoff, &mut s.hook, &mut s.clarity, &mut s.readability] {
+        let take = over.min(*part);
+        *part -= take;
+        over -= take;
+    }
+    s.total = s.hook + s.clarity + s.payoff + s.readability;
 }
 
 fn audio_sig_note(m: &Moment, t: f64) -> Option<String> {
@@ -1354,11 +1468,11 @@ mod tests {
         ];
         let c = merge(&noms, 3600.0);
         assert_eq!(c.len(), 2, "{c:#?}");
-        assert_eq!((c[0].from, c[0].to), (75.0, 135.0));
+        assert_eq!((c[0].from, c[0].to), (75.0, 145.0));
         assert_eq!(c[0].kinds(), vec!["audio", "chat", "transcript"]);
         assert!(c[0].score > c[1].score);
         // 400 and 430 are 30 s apart (two groups) but their stretches overlap: one moment.
-        assert_eq!((c[1].from, c[1].to), (375.0, 445.0));
+        assert_eq!((c[1].from, c[1].to), (375.0, 455.0));
         // Peaks keep their distance and order by strength.
         assert_eq!(peaks(&[0.0, 0.9, 0.8, 0.0, 0.0, 0.7], 0.5, 2.0, 5), vec![(1, 0.9), (5, 0.7)]);
     }
@@ -1453,8 +1567,9 @@ mod tests {
         let chat_ps: Vec<f64> = chat.map(|c| c.per_second(secs).into_iter().map(|x| (x / 4.0).min(1.0)).collect()).unwrap_or_default();
         let words = word_signal(&v.lines, secs);
         let visual = visual_signal(&v.scenes, secs);
-        let noms = nominate(&Signals { audio: &audio_ps, chat: &chat_ps, words: &words, visual: &visual, crowd: &[], markers: &[] }, v.total);
-        let short = shortlist(&merge(&noms, v.total), 40);
+        let noms = nominate(&Signals { audio: &audio_ps, chat: &[], words: &words, visual: &visual, crowd: &[], markers: &[] }, v.total);
+        let chat_noms = nominate(&Signals { chat: &chat_ps, ..Default::default() }, v.total);
+        let short = add_chat(shortlist(&merge(&noms, v.total), 40), &chat_noms, v.total, 8);
         let ctx = Ctx { chat, facecam: None, transcript: true, vision: true, audio: true };
         let mut out: Vec<(Edit, Vec<String>, f64)> = short
             .iter()
@@ -1563,5 +1678,72 @@ mod tests {
                 assert!(f > r && picks[f].0.score.total < crate::vod::VIABLE && picks[f].0.flags.contains(&"loud without context".to_string()), "{:#?}", picks[f].0);
             }
         }
+    }
+
+    #[test]
+    fn b11_chat_only_adds_and_never_moves_a_moment() {
+        let mut msgs = background_chat(600.0);
+        msgs.extend(crowd(108.0, 30, "LUL"));
+        msgs.extend(crowd(240.0, 30, "KEKW")); // a chat-only moment where nothing else happens
+        let s = vod_chat::series(&vod_chat::clean(&msgs).0, 6.0, 600.0);
+        let (with, without) = (run(&vod(), Some(&s)), run(&vod(), None));
+        for w in &without {
+            let c = with.iter().find(|x| x.2 == w.2).expect("a moment found without chat is still there with it");
+            assert_eq!((c.0.source_in, c.0.source_out, &c.0.beats), (w.0.source_in, w.0.source_out, &w.0.beats));
+            assert!(c.0.score.total >= w.0.score.total, "{} < {}", c.0.score.total, w.0.score.total);
+        }
+        assert!(with.iter().any(|x| x.1 == vec!["chat".to_string()]), "chat added a moment of its own");
+        // add_chat itself: a chat nomination inside a moment never moves it.
+        let base = vec![Cluster { from: 75.0, to: 145.0, ..Default::default() }];
+        let out = add_chat(base.clone(), &[Nom { t: 140.0, kind: "chat".into(), strength: 1.0, ..Default::default() }, Nom { t: 400.0, kind: "chat".into(), strength: 0.9, ..Default::default() }], 600.0, 8);
+        assert_eq!((out[0].from, out[0].to, out[0].noms.len()), (75.0, 145.0, 1));
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn b3_the_punchline_stays_in_or_the_pick_is_dropped() {
+        // A long setup: the punchline ends 46 s after the setup line (the old 45 s cap cut it off).
+        let mut lines: Vec<Line> = (0..14).map(|k| l(2.0 + k as f64 * 3.0, 4.6 + k as f64 * 3.0, "and we kept walking along the beach for ages.")).collect();
+        lines[0] = l(2.0, 4.6, "Okay, watch this, I have to change first.");
+        lines.push(l(45.0, 48.0, "Turns out I'm in my underwear now."));
+        lines.push(l(48.5, 50.5, "No way! No way!"));
+        let mut audio = quiet(70);
+        audio[49] = Aud { spike: 3.5, laugh: 0.7, burst: 0.5 };
+        let m = Moment { from: 0.0, to: 70.0, peak: 49.0, lines: lines.clone(), audio: audio.clone(), noms: vec![Nom { t: 49.0, kind: "audio".into(), strength: 1.0, ..Default::default() }], ..Default::default() };
+        let e = edit(&m, &Ctx { transcript: true, audio: true, ..Default::default() });
+        assert!(e.source_in <= 45.0 && e.source_out >= 48.0 && e.source_out - e.source_in <= LONG, "{e:#?}");
+        assert!(e.reasons.iter().any(|r| r.contains("underwear")));
+        // The punchline runs past what was looked at: no payoff in the clip, so no pick, and no reason claims one.
+        let cut = Moment { to: 47.0, lines: lines.iter().filter(|x| x.t0 < 47.0).cloned().collect(), audio: audio[..47].to_vec(), ..m.clone() };
+        let e = edit(&cut, &Ctx { transcript: true, audio: true, ..Default::default() });
+        assert!(e.score.total < crate::vod::VIABLE, "{e:#?}");
+        assert!(e.reasons.iter().all(|r| !r.contains("underwear")), "{:?}", e.reasons);
+        assert!(e.flags.iter().any(|f| f.contains("outside the clip")), "{:?}", e.flags);
+    }
+
+    #[test]
+    fn b10_an_ongoing_reaction_carries_the_end_on() {
+        let mut lines = vec![l(2.0, 4.0, "Wait, what is that thing?"), l(6.0, 9.0, "It's coming right for us."), l(10.0, 12.0, "WAIT, WAIT!"), l(12.5, 14.5, "NO NO NO!"), l(15.0, 17.0, "GET AWAY FROM ME!"), l(17.5, 19.5, "OH MY GOD!"), l(20.0, 22.0, "I'm gonna die!")];
+        lines.push(l(26.0, 29.0, "okay that was a lot."));
+        let mut audio = quiet(40);
+        for t in 10..23 {
+            audio[t] = Aud { spike: 3.0, laugh: 0.3, burst: 0.4 };
+        }
+        let m = Moment { from: 0.0, to: 40.0, peak: 10.0, lines, audio, ..Default::default() };
+        let e = edit(&m, &Ctx { transcript: true, audio: true, ..Default::default() });
+        assert!(e.source_out >= 22.0, "stops in the middle of the panic: {e:#?}");
+    }
+
+    #[test]
+    fn b14_a_range_you_set_is_scored_afresh() {
+        let m = tanning();
+        let auto = edit(&m, &ctx());
+        let mine = edit_at(&m, &ctx(), Some((12.0, 30.0)));
+        assert_eq!((mine.source_in, mine.source_out), (12.0, 30.0));
+        assert!(mine.flags.iter().any(|f| f.contains("setup at") && f.contains("cut off")), "{:?}", mine.flags);
+        assert!(mine.score.clarity < auto.score.clarity);
+        let no_payoff = edit_at(&m, &ctx(), Some((6.0, 18.0)));
+        assert!(no_payoff.flags.iter().any(|f| f.contains("outside the clip")) && no_payoff.reasons.iter().all(|r| !r.contains("deep tan")));
+        assert!(no_payoff.score.payoff < auto.score.payoff);
     }
 }

@@ -130,6 +130,39 @@ pub fn ui_screen(lines: &[OcrLine]) -> bool {
     prompts >= 2 || (prompts >= 1 && screen)
 }
 
+/// Lines of text in the middle of the picture (not the chat overlay or HUD at the edges).
+pub fn central_text(lines: &[OcrLine]) -> usize {
+    lines.iter().filter(|l| l.conf >= 0.3).filter(|l| {
+        let (cx, cy) = (l.bbox[0] + l.bbox[2] / 2.0, l.bbox[1] + l.bbox[3] / 2.0);
+        (0.22..=0.85).contains(&cx) && (0.12..=0.88).contains(&cy)
+    }).count()
+}
+
+/// Skill, upgrade and inventory screens ("RUNIC ATTACKS") have no button words to go by: a picture that stays the same
+/// (feature print change under 0.3) for at least 3 frames in a row while a lot of text (5+ lines) sits in its middle.
+/// `frames`: (change from the frame before, central text lines). Returns which frames are such a screen.
+pub fn static_ui(frames: &[(Option<f64>, usize)]) -> Vec<bool> {
+    let n = frames.len();
+    let mut out = vec![false; n];
+    let still = |i: usize| frames[i].1 >= 4 && (i == 0 || frames[i].0.is_some_and(|c| c < 0.3));
+    let mut i = 0;
+    while i < n {
+        if !(frames[i].1 >= 4) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < n && still(j) {
+            j += 1;
+        }
+        if j - i >= 3 && frames[i..j].iter().filter(|f| f.1 >= 5).count() * 2 >= j - i {
+            out[i..j].iter_mut().for_each(|x| *x = true);
+        }
+        i = j;
+    }
+    out
+}
+
 /// The facecam: a small face that stays in one place in at least 40% of the frames (a webcam overlay, not a character
 /// walking past), widened to the overlay around it and kept inside the picture. [x, y, w, h], 0-1 from the top left.
 pub fn facecam(frames: &[Vec<[f64; 4]>]) -> Option<[f64; 4]> {
@@ -199,6 +232,21 @@ mod tests {
         assert!(!ui_screen(&[line("Uh... it's stuck. We'll push together on three, okay?")]));
         assert!(!ui_screen(&[line("Leave the gym"), line("Jason"), line("I'm waiting outside by the doors")]));
         assert!(!ui_screen(&[line("Go back to the car before it leaves")]));
+    }
+
+    #[test]
+    fn b8_a_still_skill_screen_full_of_text_is_a_menu() {
+        let mid = |n: usize| (0..n).map(|k| OcrLine { text: format!("Runic attack {k}"), conf: 0.9, bbox: [0.4, 0.3 + 0.03 * k as f64, 0.2, 0.02] }).collect::<Vec<_>>();
+        let chat = (0..8).map(|k| OcrLine { text: format!("viewer{k}: lol"), conf: 0.9, bbox: [0.0, 0.1 + 0.03 * k as f64, 0.15, 0.02] }).collect::<Vec<_>>();
+        assert_eq!(central_text(&mid(6)), 6);
+        assert_eq!(central_text(&chat), 0);
+        // RUNIC ATTACKS: still for 4 frames, 6 lines of text in the middle; then play resumes (big change, little text).
+        let f = vec![(None, 1), (Some(0.9), 6), (Some(0.1), 6), (Some(0.12), 7), (Some(0.08), 6), (Some(0.8), 1), (Some(0.4), 0)];
+        assert_eq!(static_ui(&f), vec![false, true, true, true, true, false, false]);
+        // A talking head with chat on screen (no central text) or a busy moving HUD is not a menu.
+        assert!(static_ui(&[(None, 0), (Some(0.1), 0), (Some(0.1), 1), (Some(0.1), 0)]).iter().all(|x| !x));
+        assert!(static_ui(&[(None, 6), (Some(0.5), 6), (Some(0.6), 6), (Some(0.5), 6)]).iter().all(|x| !x));
+        assert!(static_ui(&[(None, 6), (Some(0.1), 6)]).iter().all(|x| !x)); // too short a run
     }
 
     #[test]

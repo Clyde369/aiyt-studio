@@ -450,7 +450,9 @@ pub fn extra_events(look: &Look) -> Vec<String> {
 pub fn clip_ass(look: &Look, speech: &[Word], narration: &[Vec<Word>]) -> String {
     let p = &look.preset;
     let spans: Vec<(f64, f64)> = narration.iter().filter_map(|l| Some((l.first()?.t0, l.last()?.t1))).collect();
-    let heard: Vec<Word> = speech.iter().filter(|w| w.t0 < look.dur && !spans.iter().any(|(a, b)| w.t0 < b + 0.1 && *a - 0.1 < w.t1)).cloned().collect();
+    // Speech and narration captions never show at once: a speech chunk is held 0.35 s after its last word and a
+    // narration chunk likewise, so speech words within 0.45 s of a narration line are left out.
+    let heard: Vec<Word> = speech.iter().filter(|w| w.t0 < look.dur && !spans.iter().any(|(a, b)| w.t0 < b + 0.45 && *a - 0.45 < w.t1)).cloned().collect();
     let mut events = word_events(&heard, look, false);
     for l in narration {
         events.extend(word_events(l, look, true));
@@ -929,4 +931,28 @@ fn two_late_lines_never_crash_the_placement() {
     assert_eq!(at.len(), 2);
     assert!(at[0] + 3.8 <= 36.0 - 0.5 + 1e-9, "{at:?}");
     assert!(at[1] >= at[0] + 3.8, "{at:?}"); // after the first; too late to fit, so the caller drops it
+}
+
+/// B7: speech and narration captions never show at the same time (the regression's rank 5 at 11.50-11.67 s and rank 1
+/// at 18.05-18.29 s / 23.45-23.67 s had both on screen).
+#[cfg(test)]
+#[test]
+fn speech_and_narration_captions_never_overlap() {
+    let look = Look::new(&crate::settings::Settings::default(), "gaming", "", 420, 30.0);
+    // Speech right up to the narration, and starting right after it.
+    let speech = split_words(&[(9.0, 11.4, "you could parry in this game".into()), (11.5, 12.0, "yes".into()), (14.2, 16.0, "oh my god bro".into()), (16.6, 18.0, "keep going".into())]);
+    let narr = vec![narration_words("He wants accountability", 11.67, 2.4)];
+    let ass = clip_ass(&look, &speech, &narr);
+    let t = |x: &str| -> f64 {
+        let p: Vec<f64> = x.split(':').map(|v| v.parse().unwrap()).collect();
+        p[0] * 3600.0 + p[1] * 60.0 + p[2]
+    };
+    let spans = |style: &str| -> Vec<(f64, f64)> { ass.lines().filter(|l| l.starts_with("Dialogue:") && l.split(',').nth(3) == Some(style)).map(|l| { let f: Vec<&str> = l.split(',').collect(); (t(f[1]), t(f[2])) }).collect() };
+    let (sp, nr) = (spans("Default"), spans("Narr"));
+    assert!(!sp.is_empty() && !nr.is_empty());
+    for a in &sp {
+        for b in &nr {
+            assert!(a.1 <= b.0 + 1e-6 || b.1 <= a.0 + 1e-6, "speech {a:?} overlaps narration {b:?}");
+        }
+    }
 }
