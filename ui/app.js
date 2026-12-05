@@ -1293,7 +1293,7 @@ function vodForText() {
 $$('#vodKind button').forEach((b) => (b.onclick = () => ((vodKind = b.dataset.kind), vodForm())));
 $$('input[name="vodRight"]').forEach((r) => (r.onchange = vodForm));
 ['#vodLayout', '#vodLong'].forEach((s) => $(s).addEventListener('change', vodForm));
-const vodOpts = () => ({ count: +$('#vodCount').value, length: $('#vodLength').value, layout: $('#vodLayout').value, facecam: $('#vodLayout').value === 'split' ? $('#vodCorner').value : null, profile: null });
+const vodOpts = () => ({ count: +$('#vodCount').value, length: $('#vodLength').value, layout: $('#vodLayout').value, facecam: $('#vodLayout').value === 'split' ? $('#vodCorner').value : null, profile: null, ...($('#vodStyle').value ? { style: $('#vodStyle').value } : {}) });
 // A file dropped on the window while the long-video form is open: its path (the computer doing the work must have it).
 // Several files dropped at once (or any drop in Several videos) are added to the list instead.
 tauriListen('tauri://drag-drop', (e) => {

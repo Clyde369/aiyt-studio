@@ -72,6 +72,8 @@ pub struct JobState {
     pub vod: String,
     pub layout: String,
     pub corner: String,
+    /// Caption/animation preset picked for this batch of VOD clips ("" = the channel's clip_style).
+    pub clip_style: String,
     /// Why it may be clipped (own | ccby | authorized) and, if authorized, by whom and how.
     pub rights: String,
     pub permission: String,
