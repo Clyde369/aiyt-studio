@@ -289,7 +289,8 @@
       </div>
       <div class="card hidden vc-results" id="vodBox">
         <div class="vc-top"><div><h2 id="vodTitle"></h2><p class="vc-meta" id="vodInfo"></p></div>
-          <div class="row"><span class="muted small" id="vodSel">0 selected</span><button class="primary" id="btnVodMake">Make selected</button></div></div>
+          <div class="row"><span class="muted small" id="vodSel">0 selected</span><button id="btnVodExport" class="hidden" title="Render the ticked drafts to 1080×1920 MP4 + .srt in the folder below. Nothing is uploaded.">Export selected drafts</button><button class="primary" id="btnVodMake">Make selected</button></div></div>
+        <div class="vc-export hidden" id="vodExportRow"><label class="muted small" for="vodFolder">Export to</label><input id="vodFolder" spellcheck="false" autocomplete="off" aria-describedby="vodExportNote" /><span class="hint" id="vodExportNote">Each ticked draft: a 1080×1920 MP4 with its .srt beside it. Nothing is uploaded or posted.</span></div>
         <ul class="vc-notes" id="vodNotes"></ul>
         <ol class="vc-list" id="vodList"></ol>
       </div>

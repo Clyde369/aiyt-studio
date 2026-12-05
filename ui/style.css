@@ -508,3 +508,66 @@ input[type=radio] { width: 18px; height: 18px; min-height: 0; padding: 0; flex-s
 .vq-res { margin: var(--s2) 0 0 20px; color: var(--text); }
 .vq-res > summary { font-size: var(--t-sm); width: fit-content; }
 .vq-res .vc-row { margin: 0; }
+
+/* Long video: editorial review and per-pick draft editor (Clips → Long video). */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.vc-export { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--s2); margin-top: var(--s3); }
+.vc-export input { flex: 1 1 260px; min-width: 0; width: auto; }
+.vc-export .hint { margin-left: 0; font-size: var(--t-xs); flex-basis: 100%; }
+.vc-row.is-ed { grid-template-columns: auto 64px minmax(0, 1fr) auto; }
+.vc-row.is-ed .vc-fit small { text-align: center; line-height: 1.2; }
+.vc-acts { display: grid; gap: 6px; justify-items: stretch; }
+.vc-score { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px var(--s3); margin: var(--s2) 0 0; max-width: 560px; }
+.vc-score div, .vc-score dd { margin: 0; min-width: 0; }
+.vc-score dt { font-size: var(--t-xs); color: var(--text-muted); }
+.vc-score dd { display: flex; align-items: center; gap: 6px; font-size: var(--t-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vc-bar { flex: 1; min-width: 24px; height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+.vc-bar i { display: block; height: 100%; background: var(--accent); }
+.vc-ev { display: grid; gap: 2px; margin: var(--s2) 0 0; font-size: var(--t-sm); }
+.vc-ev-row { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: var(--s2); }
+.vc-ev dt { color: var(--text-muted); } .vc-ev dd { margin: 0; overflow-wrap: anywhere; }
+.vc-ev-row.is-missing dd { color: var(--warn); }
+.vc-beats time { color: var(--text); font-variant-numeric: tabular-nums; }
+.vc-edit { display: flex; flex-wrap: wrap; gap: var(--s4); padding: var(--s3) 0 var(--s4) 30px; border-bottom: 1px solid var(--border); max-width: none; }
+.vc-ed-main { flex: 1 1 420px; min-width: 0; display: grid; gap: var(--s3); }
+.vc-ed-side { flex: 0 0 200px; display: grid; gap: var(--s2); align-content: start; }
+.vc-edit fieldset { border: 1px solid var(--border); border-radius: var(--r); padding: var(--s2) var(--s3) var(--s3); margin: 0; min-width: 0; }
+.vc-edit legend { font-size: var(--t-sm); font-weight: 600; padding: 0 4px; }
+.vc-edit .hint { display: block; margin: 4px 0 0; font-size: var(--t-xs); }
+.vc-ed-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--s3); }
+.vc-ed-line .hint { display: inline; margin: 0; }
+.vc-ed-line label { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-sm); }
+.vc-ed-line input:not([type=checkbox]) { width: 104px; min-height: 30px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
+.vc-ed-line input[type=number] { width: 72px; }
+.vc-sw { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-sm); cursor: pointer; }
+.vc-frames { display: flex; gap: 6px; overflow-x: auto; margin-top: var(--s2); padding-bottom: 4px; }
+.vc-frames > .hint { margin: 0; }
+.vc-frame { flex: 0 0 auto; display: grid; gap: 2px; padding: 3px; min-height: 0; background: var(--surface-2); border: 2px solid transparent; }
+.vc-frame img { display: block; height: 56px; width: auto; max-width: 112px; border-radius: 4px; object-fit: cover; }
+.vc-frame small { font-size: var(--t-xs); color: var(--text-muted); font-weight: 500; }
+.vc-frame[aria-pressed="true"] { border-color: var(--accent); }
+.vc-caps { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: var(--t-sm); }
+.vc-caps th { text-align: left; font-size: var(--t-xs); font-weight: 600; color: var(--text-muted); padding: 0 4px 4px; }
+.vc-caps th:nth-child(1), .vc-caps th:nth-child(2) { width: 88px; } .vc-caps th:nth-child(4) { width: 40px; }
+.vc-caps td { padding: 2px 4px; vertical-align: middle; }
+.vc-caps td:nth-child(3) { display: flex; align-items: center; gap: 6px; }
+.vc-caps input { min-height: 28px; padding: 3px 7px; font-variant-numeric: tabular-nums; }
+.vc-caps tr.is-low input[data-c="text"] { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--bg)); }
+.vc-edit textarea { min-height: 56px; }
+.vc-ed-status.err { color: var(--err); }
+/* The preview: a 9:16 short, its picture laid out as the render will (whole frame over a blur, or gameplay over the
+   facecam), the hook and caption where they render, and the platform zones when switched on. */
+.vc-pv { position: relative; width: 180px; aspect-ratio: 9 / 16; border-radius: var(--r); overflow: hidden; background: #000; border: 1px solid var(--border); font-weight: 800; text-transform: uppercase; }
+.vc-pv-pic, .vc-pv-cam { position: absolute; left: 0; right: 0; overflow: hidden; }
+.vc-pv img { width: 100%; height: 100%; display: block; }
+.vc-pv[data-pv="gameplay"] .vc-pv-pic { inset: 0; display: grid; place-items: center; }
+.vc-pv[data-pv="gameplay"] .vc-pv-pic img { height: auto; aspect-ratio: 16 / 9; object-fit: cover; box-shadow: 0 0 0 200px rgb(30 34 40); }
+.vc-pv[data-pv="gameplay"] .vc-pv-cam { display: none; }
+.vc-pv[data-pv="facecam"] .vc-pv-pic { top: 0; height: 60%; } .vc-pv[data-pv="facecam"] .vc-pv-pic img { object-fit: cover; }
+.vc-pv[data-pv="facecam"] .vc-pv-cam { bottom: 0; height: 40%; } .vc-pv[data-pv="facecam"] .vc-pv-cam img { object-fit: cover; object-position: 100% 100%; transform: scale(2.4); transform-origin: 100% 100%; }
+.vc-pv-hook { position: absolute; top: 11.46%; left: 50%; transform: translateX(-50%); background: #ff2d55; color: #fff; font-size: 8px; padding: 2px 5px; white-space: nowrap; }
+.vc-pv-cap { position: absolute; bottom: 21.875%; left: 12.96%; right: 12.96%; text-align: center; color: #fff; font-size: 9px; line-height: 1.15; text-shadow: 0 0 2px #000, 0 0 2px #000; overflow-wrap: anywhere; max-height: 3.45em; overflow: hidden; }
+.vc-safe i { position: absolute; background: color-mix(in srgb, var(--err) 30%, transparent); outline: 1px dashed color-mix(in srgb, var(--err) 80%, transparent); outline-offset: -1px; }
+.vc-safe .z-top { top: 0; left: 0; right: 0; } .vc-safe .z-bottom { bottom: 0; left: 0; right: 0; } .vc-safe .z-right { right: 0; }
+.vc-pv-note { margin: 0; }
+.vc-edit legend .hint { display: inline; margin: 0 0 0 6px; }
