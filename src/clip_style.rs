@@ -577,7 +577,9 @@ pub fn place_lines(wants: &[(f64, f64)], speech: &[Word], energy: &[f64], dur: f
                 best = Some((t, cost));
             }
         }
-        let t = best.map_or(want.clamp((busy_until + 0.25).max(0.0), latest.max(0.0)), |b| b.0);
+        // No spot inside the clip after the previous line: placed as late as allowed (the caller then drops a line
+        // that does not fit before the end). Never clamp with min > max, which panics.
+        let t = best.map_or(want.min(latest).max(busy_until + 0.25).max(0.0), |b| b.0);
         busy_until = t + len;
         out.push(t);
     }
@@ -918,4 +920,13 @@ fn captions_under_the_picture_stay_under_it() {
     // A very low limit lowers the chunk below it.
     l.top_min = 1450.0;
     assert!(word_events(&w, &l, false)[0].contains("540,1551"), "{:?}", word_events(&w, &l, false));
+}
+
+#[cfg(test)]
+#[test]
+fn two_late_lines_never_crash_the_placement() {
+    let at = place_lines(&[(31.0, 3.8), (31.2, 3.8)], &[], &[], 36.0);
+    assert_eq!(at.len(), 2);
+    assert!(at[0] + 3.8 <= 36.0 - 0.5 + 1e-9, "{at:?}");
+    assert!(at[1] >= at[0] + 3.8, "{at:?}"); // after the first; too late to fit, so the caller drops it
 }

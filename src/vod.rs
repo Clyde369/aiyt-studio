@@ -276,7 +276,7 @@ fn verify_link(s: &Settings, src: &VodSource, info: &Value, linked: &[String]) -
 fn narration_gap(planned: usize, recorded: usize) -> Option<String> {
     match (planned, recorded) {
         (0, _) => Some("no original narration was written for this clip, so it is close to a plain re-upload; add commentary or approve it yourself".into()),
-        (p, r) if r < p => Some(format!("only {r} of {p} narration lines were recorded (the voice failed); check it before posting")),
+        (p, r) if r < p => Some(format!("only {r} of {p} narration lines made it in (the voice failed, or a line did not fit before the clip ends); check it before posting")),
         _ => None,
     }
 }
