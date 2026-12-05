@@ -392,6 +392,19 @@ fn pick_moments(s: &Settings, id: &str, st: &JobState, group: &str, parts: u32, 
     fs::create_dir_all(&src)?;
     let kind = crate::tools::check_clip_url(&st.source_url)?;
     if !src.join("source.mp4").exists() {
+        // The licence is checked from the video's details first: a video that is not Creative Commons is never downloaded.
+        if kind == "youtube" {
+            stage(id, 1, 7, "Checking the video's licence…", log);
+            crate::tools::run_ytdlp(&src, &["--no-playlist", "--skip-download", "--write-info-json", "-o", "source.%(ext)s", "--", &st.source_url], log)?;
+            let info: Value = fs::read_to_string(src.join("source.info.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            if !youtube_cc(s, &info) {
+                let _ = fs::remove_dir_all(&src);
+                bail!(
+                    "“{}” is not Creative Commons on YouTube, so it can't be clipped and credited as CC BY. Clip your own videos, or files the creator authorized, in Clips → Long video / stream VOD",
+                    info["title"].as_str().unwrap_or("This video")
+                );
+            }
+        }
         stage(id, 1, 7, &format!("Downloading “{}”…", st.source_title), log);
         crate::tools::download_video(&st.source_url, &src, log)?;
     }
