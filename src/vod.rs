@@ -1379,9 +1379,13 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
             llm::check_cancel()?;
             log("Reading the top comments for timestamps viewers point at…");
             let args = ["--no-playlist", "--skip-download", "--write-comments", "--extractor-args", "youtube:max_comments=400,all,0;comment_sort=top", "-o", "comments.%(ext)s", "--", &url];
-            match ytdlp_within(&dir, &args, 150, log) {
-                Ok(()) => {
-                    let found = read_json::<Value>(&dir.join("comments.info.json")).map(|c| sig::pointers(&c, meta.duration)).unwrap_or_default();
+            // Only each comment's time, likes and words are kept: the raw file (it names who wrote them) goes on every
+            // way out of this step, an error included.
+            let raw = RawComments(dir.join("comments.info.json"));
+            let got = ytdlp_within(&dir, &args, 150, log).map(|()| read_json::<Value>(&raw.0).map(|c| sig::pointers(&c, meta.duration)).unwrap_or_default());
+            raw.remove()?;
+            match got {
+                Ok(found) => {
                     log(&format!("  {} timestamped comment{}", found.len(), if found.len() == 1 { "" } else { "s" }));
                     write_json(&dir.join("pointers.json"), &found)?;
                 }
@@ -1390,8 +1394,6 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
                     log(&format!("  no comments ({e:#})"));
                 }
             }
-            // Only each comment's time, likes and words are kept: not who wrote it.
-            let _ = fs::remove_file(dir.join("comments.info.json"));
             mark(&dir, &mut meta, "comments")?;
         }
         if find(&dir, "audio.").is_none() {
@@ -1598,6 +1600,9 @@ pub fn trim(id: &str, index: usize, start: f64, end: f64) -> Result<Candidate> {
     let mut wins: Vec<Window> = read_json(&dir.join("windows.json")).unwrap_or_default();
     let (Some(c), Some(w)) = (r.candidates.get_mut(index), wins.get_mut(index)) else { bail!("that moment is not in the analysis") };
     let (s, e) = clamp_edit(start, end, w.from, w.to, r.duration);
+    if let Some(t) = menus(&w.hud).into_iter().find(|t| *t >= s && *t <= e) {
+        bail!("that range shows a menu, pause or loading screen at {}: move the start or end past it", hms(t));
+    }
     (c.start, c.end, w.edited) = (s, e, true);
     c.cut_plan = format!("{} – {} ({:.0} s), set by you. Window {} – {}", hms(s), hms(e), e - s, hms(w.from), hms(w.to));
     let out = c.clone();
@@ -1757,6 +1762,33 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
     let cut = media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &cut_post(crop.as_deref()));
     let _ = fs::remove_file(dir.join(sec)); // also when cutting failed or was cancelled
     cut
+}
+
+/// yt-dlp's comments file names the people who wrote them: removed as soon as their timestamps are read, and on drop
+/// (an early return, a panic) as well.
+struct RawComments(PathBuf);
+
+impl RawComments {
+    fn remove(&self) -> Result<()> {
+        match fs::remove_file(&self.0) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("could not delete the downloaded comments file"),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for RawComments {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Raw comments files left by a crash in any source folder are removed (at start-up and before an analysis).
+pub fn forget_raw_comments() {
+    let Ok(rd) = fs::read_dir(out_dir().join("_sources")) else { return };
+    for d in rd.filter_map(|e| e.ok()) {
+        let _ = fs::remove_file(d.path().join("comments.info.json"));
+    }
 }
 
 /// A downloaded part is usable when it holds at least 90% of what was asked for (yt-dlp cuts on keyframes, so a little
@@ -2605,4 +2637,21 @@ fn vod_viral_eval() {
             println!("[{id} {variant}] {} offered in {secs:.0} s", r.candidates.len());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_raw_comments_file_never_outlives_its_step() {
+    let dir = std::env::temp_dir().join(format!("aiyt-rawc-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("comments.info.json");
+    fs::write(&f, b"{\"comments\": [{\"author\": \"someone\"}]}").unwrap();
+    {
+        let _raw = RawComments(f.clone()); // an early return: dropped
+    }
+    assert!(!f.exists());
+    fs::write(&f, b"{}").unwrap();
+    RawComments(f.clone()).remove().unwrap();
+    assert!(!f.exists());
+    assert!(RawComments(f.clone()).remove().is_ok()); // already gone is fine
 }

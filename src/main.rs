@@ -3919,6 +3919,7 @@ fn main() {
             let _ = settings::OUT_DIR.set(out);
             keep_old_voices(); // needs the folders above
             news::unstick();
+            vod::forget_raw_comments();
             // The long-video queue picks up where it was (never on a screen: its PC does the work).
             let _ = vod_queue::STARTER.set(vod_queue_kick);
             if not_a_screen().is_ok() && vod_queue::Store::open().resume().unwrap_or(0) > 0 {

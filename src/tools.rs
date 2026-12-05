@@ -116,10 +116,13 @@ fn keep_fresh(exe: &Path, log: &dyn Fn(&str)) {
     }
     let _ = fs::write(&stamp, b"");
     log("Updating yt-dlp…");
-    if run(command(&exe.to_string_lossy()).arg("-U"), "yt-dlp update").is_err() {
+    if crate::llm::run_within(command(&exe.to_string_lossy()).arg("-U"), "yt-dlp update", 90).is_err() {
         log("  yt-dlp could not update itself; using the copy we have");
     }
 }
+
+/// Longest one yt-dlp try may run: room for the audio of a long stream on a slow line, not for a stalled download.
+const YTDLP_DEADLINE_SECS: u64 = 45 * 60;
 
 /// YouTube refused or throttled the request (an old yt-dlp, too many downloads, or a bot check).
 pub(crate) fn youtube_refused(err: &str) -> bool {
@@ -131,14 +134,15 @@ pub(crate) fn youtube_refused(err: &str) -> bool {
 /// then says plainly what happened.
 pub(crate) fn run_ytdlp(dir: &Path, args: &[&str], log: &dyn Fn(&str)) -> Result<()> {
     let prog = yt_dlp(log)?;
-    let first = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp");
+    // Each try has a deadline (a stalled YouTube download gives up instead of holding the queue for hours).
+    let first = crate::llm::run_within(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp", YTDLP_DEADLINE_SECS);
     let Err(e) = first else { return Ok(()) };
     if !youtube_refused(&format!("{e:#}")) || !args.iter().any(|a| a.contains("youtube.com") || a.contains("youtu.be")) {
         return Err(e);
     }
     log("  YouTube refused the download; trying again as another YouTube app…");
     std::thread::sleep(std::time::Duration::from_secs(5));
-    let retry = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(["--extractor-args", "youtube:player_client=tv,web_safari"]).args(args), "yt-dlp");
+    let retry = crate::llm::run_within(command(&prog).current_dir(dir).args(js_runtime_args()).args(["--extractor-args", "youtube:player_client=tv,web_safari"]).args(args), "yt-dlp", YTDLP_DEADLINE_SECS);
     retry.map(|_| ()).map_err(|e2| anyhow::anyhow!("YouTube is refusing or slowing downloads right now (this happens after many downloads in a row). Try again in a while. ({e2:#})"))
 }
 
