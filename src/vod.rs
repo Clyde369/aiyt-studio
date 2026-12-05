@@ -674,7 +674,11 @@ fn viral(f: &Feat, start: f64, end: f64, said: &[&(f64, f64, String)]) -> (f64, 
 /// Ranks one window: its cut, fit score, evidence, reasons and flags. Loud alone never wins: shouting without speech,
 /// HUD or chat to explain it costs points.
 pub fn rank(f: &Feat, len: (f64, f64), niche: &[String], tail: f64) -> Candidate {
-    let (start, end) = plan_cut(f, len, tail);
+    rank_cut(f, plan_cut(f, len, tail), len, niche)
+}
+
+/// Ranks one window for a given cut (the planned one, or the AI's trim of it): fit score, evidence, reasons, flags.
+fn rank_cut(f: &Feat, (start, end): (f64, f64), len: (f64, f64), niche: &[String]) -> Candidate {
     let dur = (end - start).max(1.0);
     let idx = |t: f64| ((t - f.from).max(0.0) as usize).min(f.excite.len());
     let part = |v: &[f64]| -> Vec<f64> { v.get(idx(start)..idx(end).max(idx(start))).map(|x| x.to_vec()).unwrap_or_default() };
@@ -882,17 +886,14 @@ const AI_SHARE: f64 = 0.3;
 
 /// The AI's verdict on one candidate, applied: its trim only when it lies inside the window (snapped to whole sentences),
 /// its score blended into the fit score (AI_SHARE), its reason in plain words.
-pub fn apply_verdict(c: &mut Candidate, f: &Feat, v: &sig::Verdict, len: (f64, f64)) {
+pub fn apply_verdict(c: &mut Candidate, f: &Feat, v: &sig::Verdict, len: (f64, f64), niche: &[String]) {
     if let Some((a, b)) = accept_range(v.start, v.end, f.from, f.to, len).and_then(|(a, b)| sig::clear_of(&menus(&f.hud), a, b, f.from, f.to, len)) {
         let (a, b) = sig::snap(&f.said, a, b, f.from, f.to, len);
         let (a, b) = sig::clear_of(&menus(&f.hud), a, b, f.from, f.to, len).unwrap_or((a, b));
         if b - a >= len.0.min(f.to - f.from) - 0.5 && ((a - c.start).abs() >= 1.0 || (b - c.end).abs() >= 1.0) {
-            (c.start, c.end) = (a, b);
+            // The AI's cut is scored and explained afresh: evidence, reasons and narration spots are about it.
+            *c = rank_cut(f, (a, b), len, niche);
             c.cut_plan = format!("{} – {} ({:.0} s), trimmed by the AI inside its window {} – {}", hms(a), hms(b), b - a, hms(f.from), hms(f.to));
-            c.commentary_plan.retain(|x| x["at"].as_f64().is_some_and(|t| t >= a && t <= b - 1.5));
-            if c.commentary_plan.is_empty() {
-                c.commentary_plan.push(json!({"at": ((a + 0.3) * 10.0).round() / 10.0, "line": ""}));
-            }
         }
     }
     c.fit_score = ((1.0 - AI_SHARE) * c.fit_score as f64 + AI_SHARE * v.score).round().clamp(0.0, 100.0) as u8;
@@ -903,7 +904,7 @@ pub fn apply_verdict(c: &mut Candidate, f: &Feat, v: &sig::Verdict, len: (f64, f
 /// The AI's careful look at the strongest candidates, in batches of 8 (all batches at once): from each one's timestamped
 /// words and signal summary it scores hook, payoff, emotional peak, clarity without context and shareability, and may
 /// trim only inside the window. Returns how many it scored; Err when it scored none (the signals alone then decide).
-fn rerank(s: &Settings, title: &str, channel_id: &str, feats: &[Feat], ranked: &mut [Candidate], len: (f64, f64), log: &dyn Fn(&str)) -> Result<usize> {
+fn rerank(s: &Settings, title: &str, channel_id: &str, feats: &[Feat], ranked: &mut [Candidate], len: (f64, f64), niche: &[String], log: &dyn Fn(&str)) -> Result<usize> {
     let mut order: Vec<usize> = (0..ranked.len()).filter(|i| !ranked[*i].blocked && ranked[*i].fit_score >= RERANK_MIN).collect();
     order.sort_by(|a, b| ranked[*b].fit_score.cmp(&ranked[*a].fit_score));
     order.truncate(RERANK_MAX);
@@ -961,7 +962,7 @@ fn rerank(s: &Settings, title: &str, channel_id: &str, feats: &[Feat], ranked: &
         };
         for (k, verdict) in sig::parse_rerank(&v, b.len()).into_iter().enumerate() {
             if let Some(vd) = verdict {
-                apply_verdict(&mut ranked[b[k]], &feats[b[k]], &vd, len);
+                apply_verdict(&mut ranked[b[k]], &feats[b[k]], &vd, len, niche);
                 scored += 1;
             }
         }
@@ -1540,7 +1541,7 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
     let tail = o.profile.as_ref().and_then(|p| p["style"]["payoff_secs"].as_f64()).unwrap_or(3.0).clamp(1.0, 8.0);
     let mut ranked: Vec<Candidate> = feats.iter().map(|f| rank(f, len, &niche, tail)).collect();
     if tune.rerank {
-        match rerank(s, &meta.title, &src.channel_id, &feats, &mut ranked, len, log) {
+        match rerank(s, &meta.title, &src.channel_id, &feats, &mut ranked, len, &niche, log) {
             Ok(0) => {}
             Ok(n) => signals.push(format!("an AI's careful look at the top {n}")),
             Err(e) => notes.push(format!("The AI's careful look was skipped ({}); ranked by the signals alone.", clean_note(&format!("{e:#}")))),
@@ -1939,19 +1940,21 @@ mod tests {
         let verdict = |start: f64, end: f64, score: f64| sig::Verdict { hook: 8.0, payoff: 9.0, peak: 7.0, clarity: 6.0, share: 9.0, score, start: Some(start), end: Some(end), why: "A clean jump that lands.".into() };
         // Outside the window: the trim is ignored, the score still counts.
         let mut c = base.clone();
-        apply_verdict(&mut c, &f, &verdict(500.0, 540.0, 90.0), len);
+        apply_verdict(&mut c, &f, &verdict(500.0, 540.0, 90.0), len, &[]);
         assert_eq!((c.start, c.end), (base.start, base.end));
         assert_eq!(c.fit_score, ((1.0 - AI_SHARE) * base.fit_score as f64 + AI_SHARE * 90.0).round() as u8);
         assert!(c.reasons.last().unwrap().starts_with("AI review 90/100") && c.reasons.last().unwrap().ends_with("A clean jump that lands"));
         // Inside: kept, snapped to whole sentences, and its narration spots moved inside it.
         let mut c = base.clone();
-        apply_verdict(&mut c, &f, &verdict(6.0, 40.0, 40.0), len); // 6 s is mid-sentence: back to its start
+        apply_verdict(&mut c, &f, &verdict(6.0, 40.0, 40.0), len, &[]); // 6 s is mid-sentence: back to its start
         assert_eq!((c.start, c.end), (5.0, 40.0));
         assert!(c.cut_plan.contains("trimmed by the AI inside its window") && c.commentary_plan.iter().all(|x| x["at"].as_f64().unwrap() >= 5.0));
+        // Its reasons are about the new cut: the setup at 0:01 is no longer in it.
+        assert!(!c.reasons.iter().any(|r| r.contains("at 0:01")) && c.reasons.iter().any(|r| r.starts_with("AI review")), "{:?}", c.reasons);
         assert!(c.fit_score < base.fit_score); // a weak AI score pulls it down
         // Half outside: clamped to the window by accept_range, never beyond it.
         let mut c = base.clone();
-        apply_verdict(&mut c, &f, &verdict(-20.0, 30.0, 80.0), len);
+        apply_verdict(&mut c, &f, &verdict(-20.0, 30.0, 80.0), len, &[]);
         assert!(c.start >= f.from && c.end <= f.to, "{c:?}");
     }
 
