@@ -977,6 +977,19 @@ $('#jobs').onclick = $('#pubJobs').onclick = async (e) => {
   }
   if (act === 'del') return removeJob(id, renderJobs);
 };
+$('#btnDelUnfinished').onclick = async () => {
+  const look = await call('delete_unfinished', { delete: false }).catch((e) => (toast(String(e), true), null));
+  if (!look) return;
+  const found = arr(look.found), skipped = arr(look.skipped);
+  if (!found.length) return toast(skipped.length ? `Nothing to delete: ${skipped.length} kept (${skipped[0].why})` : 'No failed or unfinished shorts on this channel');
+  const failed = found.filter((f) => f.kind === 'failed').length, unfinished = found.length - failed;
+  const list = found.slice(0, 12).map((f) => `• ${f.title}`).join('\n') + (found.length > 12 ? `\n…and ${found.length - 12} more` : '');
+  const kept = skipped.length ? `\n\nKept (${skipped.length}): ${skipped.slice(0, 3).map((k) => `${k.title}: ${k.why}`).join('; ')}${skipped.length > 3 ? '…' : ''}` : '';
+  if (!confirm(`Delete ${found.length} short${found.length > 1 ? 's' : ''} from this channel's Library (${failed} failed, ${unfinished} never finished)? Their files go; nothing on YouTube changes.\n\n${list}${kept}`)) return;
+  const r = await call('delete_unfinished', { delete: true }).catch((e) => (toast(String(e), true), null));
+  if (!r) return;
+  toast(`Deleted ${r.deleted} short${r.deleted === 1 ? '' : 's'}${arr(r.skipped).length ? `; kept ${arr(r.skipped).length} (${arr(r.skipped)[0].why})` : ''}`);
+};
 $('#btnOpenOut').onclick = () => call('open_job_folder', { id: '' });
 
 function selectedJobs() {

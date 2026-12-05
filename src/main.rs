@@ -2235,6 +2235,61 @@ async fn delete_job(app: AppHandle, id: String) -> Res<()> {
     .await
 }
 
+/// Failed shorts and ones that never finished (no video made), for the Library's "Delete failed & unfinished": with
+/// `delete` false only lists them. Never touches a short that reached YouTube or may have (an upload left unfinished),
+/// one being made or uploaded right now, or, while a task runs, the ones still waiting in it.
+#[tauri::command]
+async fn delete_unfinished(app: AppHandle, delete: bool) -> Res<Value> {
+    blocking(move || {
+        let busy = BUSY.load(Ordering::SeqCst) || !QUEUE.lock().unwrap().is_empty();
+        let (mut found, mut skipped, mut deleted) = (vec![], vec![], 0usize);
+        for j in pipeline::list_jobs() {
+            let id = j["id"].as_str().unwrap_or("").to_string();
+            let status = j["status"].as_str().unwrap_or("");
+            let Ok(dir) = pipeline::job_dir(&id) else { continue };
+            let made = dir.join("short.mp4").exists();
+            let kind = match status {
+                "failed" => "failed",
+                "queued" | "generating" | "planned" if !made => "unfinished",
+                _ => continue,
+            };
+            let title = j["title"].as_str().or(j["topic"].as_str()).unwrap_or(&id).to_string();
+            let why = if !j["video_id"].as_str().unwrap_or("").is_empty() {
+                Some("it is on YouTube")
+            } else if dir.join(youtube::UNFINISHED).exists() {
+                Some("an upload was left unfinished: it may be on YouTube; delete it on its own to check")
+            } else if active::state(&id).is_some() {
+                Some("it is being made or uploaded right now")
+            } else if kind == "unfinished" && busy {
+                Some("a task is running and it may still be waiting in it; try again when the app is idle")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                skipped.push(json!({"id": id, "title": title, "why": why}));
+                continue;
+            }
+            found.push(json!({"id": id, "title": title, "kind": kind}));
+            if delete {
+                // Held while it goes, so nothing can start on it.
+                let Ok(_hold) = active::start(&id) else {
+                    skipped.push(json!({"id": id, "title": title, "why": "it started just now"}));
+                    continue;
+                };
+                match pipeline::erase(&id) {
+                    Ok(()) => deleted += 1,
+                    Err(e) => skipped.push(json!({"id": id, "title": title, "why": format!("could not delete it: {e:#}")})),
+                }
+            }
+        }
+        if delete && deleted > 0 {
+            let _ = app.emit("jobs-changed", ());
+        }
+        Ok(json!({"found": found, "skipped": skipped, "deleted": deleted}))
+    })
+    .await
+}
+
 /// Stops making or uploading one short; it stays in the Library and can be tried again.
 #[tauri::command]
 fn stop_job(app: AppHandle, id: String) -> bool {
@@ -4065,7 +4120,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
-            generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
+            generate, retry_job, list_jobs, save_job_meta, delete_job, delete_unfinished, open_job_folder, upload, autopilot, fetch_comments,
             brand_convert::brand_concepts, brand_convert::brand_backup, brand_convert::brand_review, brand_convert::brand_apply, brand_convert::brand_rollback,
             reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, vod_queue_list, vod_queue_add, vod_queue_start, vod_queue_cancel, vod_queue_remove, vod_make_many, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
