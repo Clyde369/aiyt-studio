@@ -974,8 +974,7 @@ fn writer_prompt(b: &Batch, profile: &str, formula: &str) -> String {
 // ---------- downloads and files ----------
 
 fn ytdlp(dir: &Path, args: &[&str], log: &dyn Fn(&str)) -> Result<()> {
-    let prog = tools::yt_dlp(log)?;
-    run(command(&prog).current_dir(dir).args(tools::js_runtime_args()).args(args), "yt-dlp").map(|_| ())
+    tools::run_ytdlp(dir, args, log)
 }
 
 /// yt-dlp arguments for just [start, end] of the video (seconds), up to 1080p, as section.mp4.
@@ -1445,18 +1444,42 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
     }
     let total = read_json::<Meta>(&folder(&st.vod)?.join("vod.json")).map(|m| m.duration).unwrap_or(0.0);
     let (a, b) = ((start - PAD).max(0.0), if total > 0.0 { (end + PAD).min(total) } else { end + PAD });
-    if find(dir, "section.").is_none() {
-        stage(id, 3, 7, &format!("Downloading only {} – {} of the video…", hms(a), hms(b)), log);
-        let args = section_args(&st.source_url, a, b);
-        ytdlp(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), log)?;
+    // A part can come back cut short or unreadable when YouTube throttles: check it and fetch it once more.
+    let mut sec_len = None;
+    for attempt in 0..2 {
+        if find(dir, "section.").is_none() {
+            stage(id, 3, 7, &format!("Downloading only {} – {} of the video…", hms(a), hms(b)), log);
+            let args = section_args(&st.source_url, a, b);
+            ytdlp(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), log)?;
+        }
+        let sec = find(dir, "section.").context("yt-dlp did not save that part of the video")?;
+        match media::duration(&dir.join(&sec)) {
+            Ok(d) if section_complete(d, b - a) => {
+                sec_len = Some((sec, d));
+                break;
+            }
+            got => {
+                let _ = fs::remove_file(dir.join(&sec));
+                if attempt == 1 {
+                    bail!("YouTube sent that part of the video broken or cut short twice ({}); try again later", got.map(|d| format!("{d:.0} of {:.0} s", b - a)).unwrap_or_else(|e| format!("{e:#}")));
+                }
+                log("  that part came back broken or cut short; downloading it again…");
+            }
+        }
     }
-    let sec = find(dir, "section.").context("yt-dlp did not save that part of the video")?;
-    let off = section_offset(start, a, b, media::duration(&dir.join(&sec))?);
+    let (sec, sec_dur) = sec_len.context("yt-dlp did not save that part of the video")?;
+    let off = section_offset(start, a, b, sec_dur);
     stage(id, 3, 7, &format!("Cutting {} – {}…", hms(start), hms(end)), log);
     let crop = bars(dir, &sec, off, end - start);
     let cut = media::encode(s, dir, ["-ss", &format!("{off:.2}"), "-i", &sec, "-t", &len].map(String::from).to_vec(), &cut_post(crop.as_deref()));
     let _ = fs::remove_file(dir.join(sec)); // also when cutting failed or was cancelled
     cut
+}
+
+/// A downloaded part is usable when it holds at least 90% of what was asked for (yt-dlp cuts on keyframes, so a little
+/// less is normal).
+fn section_complete(got: f64, want: f64) -> bool {
+    got.is_finite() && got >= want * 0.9 - 0.5
 }
 
 /// Output arguments for cut.mp4, with the black-bar crop when the source has bars.
@@ -2015,6 +2038,8 @@ fn vod_live() {
 #[cfg(test)]
 #[test]
 fn cc_without_the_api_needs_youtubes_exact_licence() {
+    // Runs alone too: a config folder of its own (no channel is signed in there, so the API is never asked).
+    let _ = crate::settings::CONFIG_DIR.set(std::env::temp_dir().join(format!("aiyt-cc-test-{}", std::process::id())));
     let s = Settings::default();
     let src = VodSource { kind: "url".into(), path_or_url: "https://www.youtube.com/watch?v=x".into(), rights: "ccby".into(), authorized_by: None, channel_id: "UCme".into() };
     let info = |l: &str| json!({"id": "x", "channel": "Them", "license": l});
@@ -2087,4 +2112,13 @@ fn clip_style_demo() {
         fs::copy(dir.join("short.mp4"), out.join(format!("{tag}-{name}.mp4"))).unwrap();
         fs::copy(dir.join("captions.ass"), out.join(format!("{tag}-{name}.ass"))).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_part_cut_short_is_fetched_again() {
+    assert!(section_complete(44.0, 46.0));
+    assert!(section_complete(41.0, 46.0));
+    assert!(!section_complete(12.0, 46.0));
+    assert!(!section_complete(f64::NAN, 46.0));
 }

@@ -100,20 +100,57 @@ pub(crate) fn yt_dlp(log: &dyn Fn(&str)) -> Result<String> {
         log("Downloading yt-dlp (one time)…");
         download(YT_DLP_URL, &exe)?;
         make_runnable(&exe);
+    } else {
+        keep_fresh(&exe, log);
     }
     Ok(exe.to_string_lossy().into())
+}
+
+/// YouTube changes often and an old yt-dlp gets refused: the copy the app downloaded updates itself every 3 days
+/// (best effort; a failed update keeps the old one).
+fn keep_fresh(exe: &Path, log: &dyn Fn(&str)) {
+    let stamp = exe.with_extension("checked");
+    let fresh = fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(3 * 24 * 3600));
+    if fresh {
+        return;
+    }
+    let _ = fs::write(&stamp, b"");
+    log("Updating yt-dlp…");
+    if run(command(&exe.to_string_lossy()).arg("-U"), "yt-dlp update").is_err() {
+        log("  yt-dlp could not update itself; using the copy we have");
+    }
+}
+
+/// YouTube refused or throttled the request (an old yt-dlp, too many downloads, or a bot check).
+pub(crate) fn youtube_refused(err: &str) -> bool {
+    let e = err.to_lowercase();
+    ["403", "forbidden", "sign in to confirm", "429", "too many requests", "requested format is not available", "unable to download video data"].iter().any(|k| e.contains(k))
+}
+
+/// Runs yt-dlp in `dir`. When YouTube refuses, it tries once more as other YouTube apps (the TV and Safari players),
+/// then says plainly what happened.
+pub(crate) fn run_ytdlp(dir: &Path, args: &[&str], log: &dyn Fn(&str)) -> Result<()> {
+    let prog = yt_dlp(log)?;
+    let first = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp");
+    let Err(e) = first else { return Ok(()) };
+    if !youtube_refused(&format!("{e:#}")) || !args.iter().any(|a| a.contains("youtube.com") || a.contains("youtu.be")) {
+        return Err(e);
+    }
+    log("  YouTube refused the download; trying again as another YouTube app…");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let retry = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(["--extractor-args", "youtube:player_client=tv,web_safari"]).args(args), "yt-dlp");
+    retry.map(|_| ()).map_err(|e2| anyhow::anyhow!("YouTube is refusing or slowing downloads right now (this happens after many downloads in a row). Try again in a while. ({e2:#})"))
 }
 
 /// Downloads the clip as `source.mp4` (≤1080p) plus any subtitles YouTube has, into `dir`.
 pub fn download_video(url: &str, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
     check_clip_url(url)?;
-    let prog = yt_dlp(log)?;
     let format = "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4][height<=1080]/bv*[height<=1080]+ba/b";
     let args = [
         "--no-playlist", "--ignore-errors", "-f", format, "--merge-output-format", "mp4", "-o", "source.%(ext)s",
         "--write-info-json", "--write-subs", "--write-auto-subs", "--sub-langs", "en.*,en", "--convert-subs", "srt", "--", url,
     ];
-    let r = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp");
+    let r = run_ytdlp(dir, &args, log);
     if !dir.join("source.mp4").exists() {
         r?;
         bail!("yt-dlp did not produce a video (if this keeps happening, delete {} so a fresh yt-dlp is downloaded)", tools_dir().display());
@@ -469,12 +506,11 @@ fn whisper_cli(dir: &Path, input: &str, out_srt: &str, model: &Path, lang: &str,
 /// For analysis only: first 10 minutes at up to 720p, plus its info (title, views, likes). Any site yt-dlp supports.
 pub fn download_for_analysis(url: &str, dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
     crate::watch::check_watch_url(url)?;
-    let prog = yt_dlp(log)?;
     let args = [
         "--no-playlist", "-f", "bv*[height<=720]+ba/b[height<=720]/b", "--merge-output-format", "mp4", "-o", "source.%(ext)s",
         "--write-info-json", "--download-sections", "*0-600", "--", url,
     ];
-    let r = run(command(&prog).current_dir(dir).args(js_runtime_args()).args(args), "yt-dlp");
+    let r = run_ytdlp(dir, &args, log);
     if !dir.join("source.mp4").exists() {
         r?;
         bail!("could not download that video (private, age-restricted, or the site changed; try again later)");
@@ -1032,4 +1068,13 @@ mod mac_smoke {
         let mps = command(&comfy_python().to_string_lossy()).args(["-c", "import torch; print(torch.backends.mps.is_built())"]).output().unwrap();
         println!("TORCH MPS built: {}", String::from_utf8_lossy(&mps.stdout).trim());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn youtube_refusals_are_recognised() {
+    assert!(youtube_refused("yt-dlp failed: ERROR: unable to download video data: HTTP Error 403: Forbidden"));
+    assert!(youtube_refused("ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+    assert!(youtube_refused("HTTP Error 429: Too Many Requests"));
+    assert!(!youtube_refused("ERROR: Private video"));
 }
