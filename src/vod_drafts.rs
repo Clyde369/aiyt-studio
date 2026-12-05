@@ -463,8 +463,9 @@ pub fn cut_warnings(c: &Value, a: f64, b: f64) -> Vec<String> {
 
 /// The engine's re-score of an edited range (Agent E's function plugs in here once merged: it returns the pick's new
 /// editorial score, evidence and reasons for in/out). None = this build has no re-score, so the old score stays, marked.
-fn engine_rescore(_id: &str, _index: usize, _a: f64, _b: f64) -> Option<Value> {
-    None
+fn engine_rescore(id: &str, index: usize, a: f64, b: f64) -> Option<Value> {
+    // The engine's own scoring of the edited range (reads the saved analysis, writes nothing).
+    crate::vod::rescore_range(id, index, a, b).ok().and_then(|c| serde_json::to_value(c).ok())
 }
 
 /// vod_rescore: the warnings for an edited in/out, and the score for it (re-scored by the engine when it can, else the

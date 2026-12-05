@@ -373,7 +373,7 @@ mod tests {
     }
 
     fn link(url: &str, rights: &str, ch: &str) -> NewItem {
-        NewItem { source: VodSource { kind: "url".into(), path_or_url: url.into(), rights: rights.into(), authorized_by: None, channel_id: ch.into() }, opts: VodOpts { count: 2, length: "30-45".into(), layout: "blur".into(), ..Default::default() } }
+        NewItem { source: VodSource { kind: "url".into(), path_or_url: url.into(), rights: rights.into(), authorized_by: None, channel_id: ch.into(), ..Default::default() }, opts: VodOpts { count: 2, length: "30-45".into(), layout: "blur".into(), ..Default::default() } }
     }
 
     fn report(id: &str) -> VodReport {
@@ -610,7 +610,7 @@ fn vodq_real() {
         .split(',')
         .filter(|u| !u.trim().is_empty())
         .map(|u| NewItem {
-            source: VodSource { kind: "url".into(), path_or_url: u.trim().into(), rights: "ccby".into(), authorized_by: None, channel_id: channel.clone() },
+            source: VodSource { kind: "url".into(), path_or_url: u.trim().into(), rights: "ccby".into(), authorized_by: None, channel_id: channel.clone(), ..Default::default() },
             opts: VodOpts { count: per as u32, length: env("AIYT_VODQ_LENGTH", "30-45"), layout: env("AIYT_VODQ_LAYOUT", "blur"), ..Default::default() },
         })
         .collect();

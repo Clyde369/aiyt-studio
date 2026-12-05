@@ -265,33 +265,9 @@ pub struct ChatMsg {
     pub paid: bool,
 }
 
-/// yt-dlp's live_chat.json (one JSON object per line) -> messages, each moved back `lag` seconds.
-pub fn chat_messages(jsonl: &str, lag: usize) -> Vec<ChatMsg> {
-    let mut out = vec![];
-    for line in jsonl.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        let replay = &v["replayChatItemAction"];
-        let ms = replay["videoOffsetTimeMsec"].as_str().and_then(|x| x.parse::<i64>().ok()).or(replay["videoOffsetTimeMsec"].as_i64());
-        let Some(ms) = ms.filter(|m| *m >= 0) else { continue };
-        let at = (ms as usize / 1000).saturating_sub(lag);
-        for a in replay["actions"].as_array().into_iter().flatten() {
-            let item = &a["addChatItemAction"]["item"];
-            let (msg, paid) = match (&item["liveChatTextMessageRenderer"], &item["liveChatPaidMessageRenderer"]) {
-                (m, _) if m.is_object() => (m, false),
-                (_, m) if m.is_object() => (m, true),
-                _ => continue,
-            };
-            let text: String = msg["message"]["runs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|r| r["text"].as_str().map(String::from).unwrap_or_else(|| r["emoji"]["shortcuts"][0].as_str().unwrap_or("").to_string()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            out.push(ChatMsg { at, text, paid });
-        }
-    }
-    out
+/// Chat messages (see vod_chat) -> the second each reacts to, moved back `offset` seconds (never before 0).
+pub fn chat_at(msgs: &[crate::vod_chat::Msg], offset: f64) -> Vec<ChatMsg> {
+    msgs.iter().filter(|m| m.t.is_finite()).map(|m| ChatMsg { at: (m.t - offset).max(0.0) as usize, text: m.text.clone(), paid: m.paid }).collect()
 }
 
 /// Laugh and hype tokens in a chat message (distinct kinds, at most 3): LOL, LMAO, KEKW, OMEGALUL, crying-laughing
@@ -919,7 +895,7 @@ mod tests {
         }
         let line = |ms: u64, text: &str| format!(r#"{{"replayChatItemAction":{{"actions":[{{"addChatItemAction":{{"item":{{"liveChatTextMessageRenderer":{{"message":{{"runs":[{{"text":"{text}"}}]}}}}}}}}}}],"videoOffsetTimeMsec":"{ms}"}}}}"#);
         let jsonl = [line(10_000, "hi"), line(16_000, "LMAO"), line(16_500, "KEKW 😂"), line(3_000, "early"), "junk".to_string()].join("\n");
-        let msgs = chat_messages(&jsonl, 6);
+        let msgs = chat_at(&crate::vod_chat::from_live_chat(&jsonl), 6.0);
         assert_eq!(msgs.iter().map(|m| m.at).collect::<Vec<_>>(), vec![4, 10, 10, 0]);
         let h = chat_hype(&msgs, 20);
         assert_eq!((h[4], h[10], h.iter().sum::<f64>()), (0.0, 3.0, 3.0));
