@@ -580,6 +580,17 @@ impl Moment {
                 _ => out.push((a, b)),
             }
         }
+        // Where a shot change was measured between the last menu frame and the next frame, the menu ends there
+        // (and starts at one measured before its first frame).
+        for (a, b) in out.iter_mut() {
+            let (first, last) = (*a + STEP / 2.0, *b - STEP / 2.0);
+            if let Some(c) = self.scenes.iter().copied().filter(|c| *c > last && *c <= last + STEP).reduce(f64::min) {
+                *b = c;
+            }
+            if let Some(c) = self.scenes.iter().copied().filter(|c| *c < first && *c >= first - STEP).reduce(f64::max) {
+                *a = c;
+            }
+        }
         out
     }
 
@@ -702,7 +713,15 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
     let (starts, ends) = edges(&m.lines);
     let ok_start = |t: f64| t >= m.from - 0.01 && !in_menu(&menus, t) && !cuts_line(&m.lines, t);
     let after_menu = |t: f64| menus.iter().filter(|(a, b)| t >= *a - 0.01 && t < *b).map(|x| x.1).fold(t, f64::max);
-    let setup_cue = m.lines.iter().filter(|l| spoken(l) && l.t0 >= anchor - 25.0 && l.t0 <= anchor - 3.0 && sets_up(&l.text) && ok_start(l.t0)).map(|l| l.t0).reduce(f64::min);
+    // A line whose first word or so falls in a menu's last 0.6 s opens where the menu ends (the picture leads).
+    let open_at = |t: f64| -> Option<f64> {
+        if ok_start(t) {
+            return Some(t);
+        }
+        let past = after_menu(t);
+        (in_menu(&menus, t) && past - t <= 0.6).then_some(past)
+    };
+    let setup_cue = m.lines.iter().filter(|l| spoken(l) && l.t0 >= anchor - 25.0 && l.t0 <= anchor - 3.0 && sets_up(&l.text)).filter_map(|l| open_at(l.t0)).reduce(f64::min);
     // The thread of speech leading into the reveal: back through lines with pauses under 2.5 s, up to 25 s.
     let thread = {
         let before: Vec<&Line> = m.lines.iter().filter(|l| spoken(l) && l.t0 < anchor && l.t0 >= anchor - 25.0).collect();
@@ -718,11 +737,12 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
     };
     let scene_setup = m.scenes.iter().copied().filter(|s| *s >= anchor - 20.0 && *s <= anchor - 5.0 && ok_start(*s)).reduce(f64::min);
     let mut setup = setup_cue.or(thread.filter(|t| anchor - t >= 3.0)).or(scene_setup);
-    // A setup line on a menu screen: the first sentence start after the menu, if it is still before the reveal.
+    // A setup line on a menu screen: it opens where the menu ends when it began just before that (its first word or
+    // so is said over the menu's last moment), else the first sentence start after the menu.
     if let Some(s) = setup {
         if in_menu(&menus, s) {
             let past = after_menu(s);
-            setup = starts.iter().copied().filter(|t| *t >= past - 0.01 && *t <= anchor - 2.0 && ok_start(*t)).reduce(f64::min).or_else(|| (past < anchor - 3.0).then_some(past));
+            setup = starts.iter().copied().filter(|t| *t >= s && *t <= anchor - 2.0).filter_map(open_at).filter(|t| *t >= past - 0.01).reduce(f64::min).or_else(|| (past < anchor - 3.0).then_some(past));
         }
     }
     e.beats.setup = setup;
@@ -822,7 +842,7 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
             _ => (false, words("a still picture")),
         }
     };
-    let speech_opens = m.lines.iter().any(|l| spoken(l) && l.t0 >= sin - 0.3 && l.t0 <= sin + 2.0);
+    let speech_opens = m.lines.iter().any(|l| spoken(l) && l.t0 >= sin - 0.6 && l.t0 <= sin + 2.0);
     let menu_open = m.frame_at(sin).is_some_and(|f| f.menu) || in_menu(&menus, sin + 0.5);
     let (action, what) = action_at(sin);
     let hook_of = |action: bool, speech: bool, menu: bool, loud: bool| -> f64 {
@@ -948,7 +968,7 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
     });
 
     // ----- the score -----
-    let complete_in = !cuts_line(&m.lines, sin);
+    let complete_in = !cuts_line(&m.lines, sin) || m.lines.iter().any(|l| spoken(l) && l.t0 < sin && sin - l.t0 <= 0.6);
     let complete_out = !cuts_line(&m.lines, sout);
     let tconf = match (ctx.transcript, mean_conf) {
         (false, _) => 2.0,
@@ -1074,7 +1094,7 @@ pub fn edit(m: &Moment, ctx: &Ctx) -> Edit {
 
     // ----- in plain words -----
     if let Some(s) = setup {
-        let l = m.lines.iter().find(|l| (l.t0 - s).abs() < 0.05);
+        let l = m.lines.iter().find(|l| spoken(l) && l.t0 <= s + 0.05 && l.t0 >= s - 0.6);
         e.reasons.push(match l {
             Some(l) => format!("Setup at {}: \"{}\"", hms(s), quote(&l.text, 10)),
             None => format!("Setup at {}: a new shot", hms(s)),

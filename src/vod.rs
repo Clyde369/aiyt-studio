@@ -1870,8 +1870,9 @@ fn look_at(dir: &Path, pic: &str, from: f64, to: f64, off: f64) -> Result<Vec<(f
     let n = (((to - from - 1.0) / ed::STEP).ceil() as usize).clamp(1, 60);
     let pattern = format!("{stem}%02d.jpg");
     if !dir.join(format!("{stem}01.jpg")).exists() {
-        let vf = format!("fps=1/{:.0}:start_time=0,scale=960:-2", ed::STEP);
-        let _ = media::ffmpeg(dir, &["-ss", &format!("{:.2}", from + 1.0 - off), "-t", &format!("{:.2}", to - from - 1.0), "-i", pic, "-vf", &vf, "-frames:v", &n.to_string(), "-q:v", "4", &pattern]);
+        // Frames at exactly 0, STEP, 2·STEP… s from the start (fps= would hand back the frame a step later).
+        let vf = format!("select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,{:.3})',scale=960:-2", ed::STEP - 0.001);
+        let _ = media::ffmpeg(dir, &["-ss", &format!("{:.2}", from + 1.0 - off), "-t", &format!("{:.2}", to - from - 1.0), "-i", pic, "-vf", &vf, "-fps_mode", "vfr", "-frames:v", &n.to_string(), "-q:v", "4", &pattern]);
     }
     let mut times = vec![];
     let mut files = vec![];
@@ -3653,4 +3654,55 @@ fn vod_editorial_live() {
     let d_short = media::duration(&dir.join("short.mp4")).unwrap();
     assert!((d_short - (c.end - c.start + 2.0)).abs() < 0.6, "teaser + story: {d_short}");
     println!("short: {} ({d_short:.1} s) in {:.0} s", dir.join("short.mp4").display(), t0.elapsed().as_secs_f64());
+}
+
+/// The tanning-bed benchmark: the published clip's 37 s source cut (a read-only copy in a temp folder) run as if it
+/// were a short VOD. Pass: the opening beat is on the tanning bed or the reaction, not the in-game phone menu, and the
+/// "deep tan" line is kept whole. `AIYT_BENCH_FILE=/tmp/ve-bench/cut.mp4 cargo test vod_tanning_bench -- --ignored
+/// --nocapture`; the opening frame is saved next to the file as first-shot.jpg.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn vod_tanning_bench() {
+    let file = PathBuf::from(std::env::var("AIYT_BENCH_FILE").unwrap_or_else(|_| "/tmp/ve-bench/cut.mp4".into()));
+    let tmp = std::env::temp_dir().join("aiyt-ve-bench");
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = crate::settings::OUT_DIR.set(tmp.join("out"));
+    let _ = crate::settings::CONFIG_DIR.set(tmp.join("cfg"));
+    fs::create_dir_all(out_dir().join(".aiyt-tools")).unwrap();
+    fs::create_dir_all(tmp.join("cfg")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(PathBuf::from(std::env::var("HOME").unwrap()).join("Movies/AIYT/.aiyt-tools/ggml-base.bin"), out_dir().join(".aiyt-tools/ggml-base.bin")).unwrap();
+    crate::settings::save_channels(&[crate::settings::ChannelEntry { id: "UCtest".into(), title: "Test".into(), ..Default::default() }]).unwrap();
+    let s = Settings { caption_language: "en".into(), ..Default::default() };
+    let src = VodSource { kind: "file".into(), path_or_url: file.to_string_lossy().into(), rights: "authorized".into(), authorized_by: Some("benchmark: a copy of the user's own published clip".into()), channel_id: "UCtest".into(), ..Default::default() };
+    let t0 = std::time::Instant::now();
+    let r = analyze(&s, &src, &VodOpts { length: "30-45".into(), ..Default::default() }, &|m| println!("[{:>5.1}s] {m}", t0.elapsed().as_secs_f64())).unwrap();
+    for n in &r.notes {
+        println!("NOTE {n}");
+    }
+    let dir = folder(&r.id).unwrap();
+    let lines: Vec<Line> = read_json(&dir.join("transcript.json")).unwrap_or_default();
+    for l in &lines {
+        println!("  {:>5.1}-{:>5.1} {:.2} {}", l.t0, l.t1, l.conf.unwrap_or(0.0), l.text);
+    }
+    let deep = lines.iter().find(|l| l.text.to_lowercase().contains("deep tan")).expect("Whisper heard the deep tan line");
+    let mut pass = false;
+    for c in &r.candidates {
+        println!("{:.1}-{:.1} {:?} {} first {:?} beats {:?}\n   {}", c.start, c.end, c.editorial, c.confidence, c.first_shot, c.beats, c.reasons.join(" | "));
+        let whole = c.start <= deep.t0 + 0.05 && c.end >= deep.t1 - 0.05;
+        // The opening frame itself, read by Vision: the phone menu shows "SELECT X" / "BACK O".
+        let at = c.first_shot.at + 0.1;
+        media::ffmpeg(file.parent().unwrap(), &["-y", "-ss", &format!("{at:.2}"), "-i", &file.to_string_lossy(), "-frames:v", "1", "-vf", "scale=960:-2", "first-shot.jpg"]).unwrap();
+        let seen = vod_vision::look(&[file.parent().unwrap().join("first-shot.jpg")]).unwrap();
+        println!("   opening frame at {at:.1} s reads {:?}", seen[0].lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
+        let opens_on_menu = vod_vision::ui_screen(&seen[0].lines);
+        println!("   deep tan whole: {whole}; opens on the menu: {opens_on_menu}; layouts {:?} facecam {:?}", c.layouts, c.facecam_box);
+        pass |= whole && !opens_on_menu;
+        if pass {
+            break;
+        }
+    }
+    println!("BENCHMARK {}", if pass { "PASS" } else { "FAIL" });
+    assert!(pass);
 }
