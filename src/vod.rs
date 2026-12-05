@@ -855,7 +855,8 @@ pub fn finalize(cands: &[Candidate], count: u32, looked_at: usize) -> (Vec<usize
 }
 
 /// Two moments that say nearly the same words are one moment told twice: the weaker one is kept out of the offer (and says
-/// why). So are moments whose cuts overlap after trimming.
+/// why). So are moments whose cuts overlap after trimming, or follow each other within ADJACENT seconds (one fight cut in
+/// two).
 pub fn dedupe(feats: &[Feat], ranked: &mut [Candidate]) {
     let words: Vec<String> = ranked.iter().zip(feats).map(|(c, f)| f.said.iter().filter(|s| s.1 > c.start && s.0 < c.end).map(|s| s.2.as_str()).collect::<Vec<_>>().join(" ")).collect();
     let mut order: Vec<usize> = (0..ranked.len()).collect();
@@ -863,7 +864,7 @@ pub fn dedupe(feats: &[Feat], ranked: &mut [Candidate]) {
     for (n, &k) in order.iter().enumerate() {
         let twin = order[..n].iter().copied().find(|&j| {
             let (a, b) = (&ranked[j], &ranked[k]);
-            a.fit_score >= VIABLE && (a.start < b.end && b.start < a.end || sig::near_duplicate(&words[j], &words[k]))
+            a.fit_score >= VIABLE && (a.start < b.end + ADJACENT && b.start < a.end + ADJACENT || sig::near_duplicate(&words[j], &words[k]))
         });
         if let Some(j) = twin {
             let c = &mut ranked[k];
@@ -875,6 +876,9 @@ pub fn dedupe(feats: &[Feat], ranked: &mut [Candidate]) {
         }
     }
 }
+
+/// Cuts closer than this (seconds) are one moment.
+const ADJACENT: f64 = 10.0;
 
 /// Only the strongest candidates get the AI's look: anything well below the bar would not be offered anyway.
 const RERANK_MIN: u8 = 30;
@@ -1970,6 +1974,12 @@ mod tests {
         assert_eq!(ranked[0].flags, vec!["repeats the moment at 16:40".to_string()]);
         let (keep, _) = finalize(&ranked, 3, 3);
         assert_eq!(keep, vec![1, 2]);
+        // One fight cut in two back-to-back clips: the weaker half is not offered.
+        let f2 = |from: f64, w: &str| Feat { from, to: from + 60.0, said: vec![(from + 5.0, from + 9.0, w.into())], ..Default::default() };
+        let feats = vec![f2(2700.0, "first half of the fight words here and more"), f2(2750.0, "completely other second half different talk entirely")];
+        let mut ranked = vec![Candidate { start: 2714.0, end: 2750.0, fit_score: 55, ..Default::default() }, Candidate { start: 2751.0, end: 2790.0, fit_score: 53, ..Default::default() }];
+        dedupe(&feats, &mut ranked);
+        assert_eq!((ranked[0].fit_score, ranked[1].fit_score), (55, VIABLE - 1));
     }
 
     #[test]
