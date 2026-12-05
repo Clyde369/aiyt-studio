@@ -149,9 +149,34 @@ pub fn speech_words(pieces: &[(f64, f64, String)]) -> Vec<Word> {
 pub fn split_words(segs: &[(f64, f64, String)]) -> Vec<Word> {
     let mut out = vec![];
     for (a, b, text) in segs.iter().filter(|s| !crate::tools::is_cue(&s.2)) {
-        out.extend(spread(text, *a, *b));
+        out.extend(spread(&strip_censor(text), *a, *b));
     }
     out
+}
+
+/// Text without the censor marks of auto-captions ("[ __ ]", "[\h__\h]", and "[h__h]" once the backslashes are gone):
+/// they would show as junk on screen. Spaces are tidied after.
+pub fn strip_censor(t: &str) -> String {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let token = tail.find(']').filter(|j| *j <= 16).map(|j| &tail[1..j]).filter(|inner| {
+            let core = inner.replace("\\h", "").replace(['\u{a0}', ' '], "");
+            let core = core.strip_prefix('h').and_then(|c| c.strip_suffix('h')).filter(|c| c.starts_with('_')).unwrap_or(&core);
+            !core.is_empty() && core.chars().all(|c| c == '_')
+        });
+        match token {
+            Some(inner) => rest = &tail[inner.len() + 2..],
+            None => {
+                out.push('[');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Words of `text` spread over `t0`-`t1` by their length, with a little extra room after a comma or full stop (the
@@ -307,7 +332,7 @@ impl Look {
             preset: preset(style),
             accent: ass_color(&s.style_accent, "&H0000D4FF"),
             banner: ass_color(&s.style_hook_color, "&H00552DFF"),
-            hook: if s.style_hook { hook.trim().to_string() } else { String::new() },
+            hook: if s.style_hook { strip_censor(hook) } else { String::new() },
             margin_v,
             dur,
             payoff: None,
@@ -334,7 +359,14 @@ fn line_h(p: &Preset) -> f64 {
 
 /// The karaoke events for one run of words (speech or one narration line): every word gets its own event showing its
 /// whole chunk with that word lit up (accent colour, a small scale pop); key words carry the emphasis colour.
+#[allow(dead_code)] // the plain form (no stops), for callers that draw one run
 pub fn word_events(words: &[Word], look: &Look, narration: bool) -> Vec<String> {
+    word_events_until(words, look, narration, &[])
+}
+
+/// `word_events`, where each chunk also ends by the first of `stops` after it starts (the other run's captions start
+/// there: speech and narration are never drawn on top of each other).
+pub fn word_events_until(words: &[Word], look: &Look, narration: bool, stops: &[f64]) -> Vec<String> {
     let p = &look.preset;
     let style = if narration { "Narr" } else { "Default" };
     let base = ass_color(if narration { p.narr } else { "#FFFFFF" }, "&H00FFFFFF");
@@ -350,6 +382,9 @@ pub fn word_events(words: &[Word], look: &Look, narration: bool) -> Vec<String> 
         let mut end = (words[last].t1 + 0.35).max(words[last].t0 + 0.25);
         if let Some(n) = next_start {
             end = if n - end < 0.3 { n } else { end.min(n) };
+        }
+        if let Some(stop) = stops.iter().copied().filter(|t| *t > words[first].t0 + 0.01).reduce(f64::min) {
+            end = end.min(stop);
         }
         let end = end.min(look.dur);
         // A line too wide for the safe area (one long word) is set smaller.
@@ -474,9 +509,13 @@ pub fn clip_ass(look: &Look, speech: &[Word], narration: &[Vec<Word>]) -> String
     let p = &look.preset;
     let spans: Vec<(f64, f64)> = narration.iter().filter_map(|l| Some((l.first()?.t0, l.last()?.t1))).collect();
     let heard: Vec<Word> = speech.iter().filter(|w| w.t0 < look.dur && !spans.iter().any(|(a, b)| w.t0 < b + 0.1 && *a - 0.1 < w.t1)).cloned().collect();
-    let mut events = word_events(&heard, look, false);
-    for l in narration {
-        events.extend(word_events(l, look, true));
+    // Each run's captions end where the other run's next caption starts (a speech chunk is held 0.35 s after its last
+    // word, which could otherwise run into a narration line, and the other way round).
+    let narr_starts: Vec<f64> = spans.iter().map(|s| s.0).collect();
+    let mut events = word_events_until(&heard, look, false, &narr_starts);
+    for (k, l) in narration.iter().enumerate() {
+        let others: Vec<f64> = heard.iter().map(|w| w.t0).chain(narr_starts.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, t)| *t)).collect();
+        events.extend(word_events_until(l, look, true, &others));
     }
     events.extend(hook_events(look));
     events.extend(extra_events(look));
@@ -1015,4 +1054,53 @@ fn two_late_lines_never_crash_the_placement() {
     assert_eq!(at.len(), 2);
     assert!(at[0] + 3.8 <= 36.0 - 0.5 + 1e-9, "{at:?}");
     assert!(at[1] >= at[0] + 3.8, "{at:?}"); // after the first; too late to fit, so the caller drops it
+}
+
+/// B13: auto-caption censor marks never reach the screen (captions or hook).
+#[cfg(test)]
+#[test]
+fn censor_marks_are_stripped() {
+    assert_eq!(strip_censor(r"Holy [\h__\h] bro"), "Holy bro");
+    assert_eq!(strip_censor("Holy [__] bro"), "Holy bro");
+    assert_eq!(strip_censor("what the [ __ ] was that"), "what the was that");
+    assert_eq!(strip_censor("Holy [h__h] bro"), "Holy bro");
+    assert_eq!(strip_censor("[__]"), "");
+    assert_eq!(strip_censor("keep [Music] and [a_b] and [h] and [ ]"), "keep [Music] and [a_b] and [h] and [ ]");
+    assert_eq!(strip_censor("open [ bracket"), "open [ bracket");
+    let w = split_words(&[(0.0, 2.0, r"Holy [\h__\h] bro".into())]);
+    assert_eq!(w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["Holy", "bro"]);
+    let mut s = crate::settings::Settings::default();
+    s.style_hook = true;
+    let l = Look::new(&s, "gaming", r"Holy [\h__\h] bro", 420, 10.0);
+    assert_eq!(l.hook, "Holy bro");
+    assert!(!clip_ass(&l, &w, &[]).contains("__"));
+}
+
+/// B7: a speech chunk is held after its last word, but never into a narration line (and narration never into speech).
+#[cfg(test)]
+#[test]
+fn speech_and_narration_captions_never_overlap() {
+    let l = Look::new(&crate::settings::Settings::default(), "gaming", "", 420, 30.0);
+    // Speech ends 0.2 s before narration starts (the regression's rank 5 at 11.50 s); more speech 0.15 s after it ends.
+    let speech: Vec<Word> = [(10.6, 11.0, "watch"), (11.0, 11.3, "this"), (14.15, 14.5, "after")].iter().map(|(a, b, t)| word(*a, *b, t)).collect();
+    let nar = narration_words("He planned this all along", 11.5, 2.5);
+    let ass = clip_ass(&l, &speech, &[nar]);
+    let spans: Vec<(f64, f64, bool)> = ass
+        .lines()
+        .filter(|x| x.starts_with("Dialogue: 1,"))
+        .map(|x| {
+            let f: Vec<&str> = x.splitn(5, ',').collect();
+            let t = |s: &str| {
+                let p: Vec<f64> = s.split(':').map(|v| v.parse().unwrap()).collect();
+                p[0] * 3600.0 + p[1] * 60.0 + p[2]
+            };
+            (t(f[1]), t(f[2]), f[3] == "Narr")
+        })
+        .collect();
+    assert!(spans.iter().any(|s| s.2) && spans.iter().any(|s| !s.2), "{ass}");
+    for a in spans.iter().filter(|s| !s.2) {
+        for b in spans.iter().filter(|s| s.2) {
+            assert!(a.1 <= b.0 + 1e-6 || b.1 <= a.0 + 1e-6, "speech {a:?} overlaps narration {b:?}");
+        }
+    }
 }

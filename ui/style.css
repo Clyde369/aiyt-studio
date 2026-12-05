@@ -571,3 +571,8 @@ input[type=radio] { width: 18px; height: 18px; min-height: 0; padding: 0; flex-s
 .vc-safe .z-top { top: 0; left: 0; right: 0; } .vc-safe .z-bottom { bottom: 0; left: 0; right: 0; } .vc-safe .z-right { right: 0; }
 .vc-pv-note { margin: 0; }
 .vc-edit legend .hint { display: inline; margin: 0 0 0 6px; }
+.vc-warn { border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); background: color-mix(in srgb, var(--warn) 9%, transparent); border-radius: var(--r); padding: var(--s2) var(--s3); font-size: var(--t-sm); line-height: 1.45; }
+.vc-warn b { color: var(--warn); font-weight: 600; } .vc-warn span { color: var(--text-muted); }
+.vc-ed-line input.vc-hook { width: 260px; max-width: 100%; }
+.vc-hookline { margin-top: var(--s2); } .vc-hookline label { flex: 1 1 260px; min-width: 0; }
+.vc-cuts { margin-top: var(--s2); } .vc-cuts .vc-tag { white-space: normal; }

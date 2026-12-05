@@ -3248,6 +3248,13 @@ async fn vod_draft_frames(report_id: String, index: usize) -> Res<Vec<Value>> {
     .await
 }
 
+/// You moved a pick's in/out or its opening shot: what the new range cuts (a beat, the punchline or a hook/payoff line)
+/// and its score, re-scored by the engine when it can (else marked "not re-scored").
+#[tauri::command]
+async fn vod_rescore(report_id: String, index: usize, source_in: f64, source_out: f64) -> Res<Value> {
+    blocking(move || vod_drafts::rescore(&report_id, index, source_in, source_out)).await
+}
+
 /// The optional original analysis, drafted by the AI writer (only when one is set up; otherwise you write it).
 #[tauri::command]
 async fn vod_draft_analysis(report_id: String, index: usize) -> Res<String> {
@@ -4115,7 +4122,7 @@ fn main() {
             get_settings, save_settings, app_info, open_link, yt_channel, yt_connect, yt_disconnect, suggest_niches, research,
             generate, retry_job, list_jobs, save_job_meta, delete_job, open_job_folder, upload, autopilot, fetch_comments,
             brand_convert::brand_concepts, brand_convert::brand_backup, brand_convert::brand_review, brand_convert::brand_apply, brand_convert::brand_rollback,
-            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, vod_drafts_get, vod_draft_set, vod_draft_frames, vod_draft_analysis, vod_drafts_export, vod_queue_list, vod_queue_add, vod_queue_start, vod_queue_cancel, vod_queue_remove, vod_make_many, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
+            reply_comment, skip_comment, find_clips, channel_clips, twitch_clips, make_clips, vod_analyze, vod_make, vod_report, vod_preview, vod_trim, vod_drafts_get, vod_draft_set, vod_draft_frames, vod_rescore, vod_draft_analysis, vod_drafts_export, vod_queue_list, vod_queue_add, vod_queue_start, vod_queue_cancel, vod_queue_remove, vod_make_many, rebrand, brand_art, apply_brand, cancel_task, usage_summary, list_models, channel_ideas, analytics, preview_voice, kokoro_voices, piper_voices, gpu_status, setup_gpu_voice, trends_now, trend_picks, watch_video, studio_insights, auto_status, auto_run_now, autopilot_status, autopilot_set, autopilot_channel, flow_plan, flow_add, flow_list, flow_chunk, flow_make, smart_picks, dismiss_pick, check_growth, monetization, published_status, list_channels, sync_channels, switch_channel, pending_kit, niche_finder, launch_channel, quick_batch, flux_status, setup_flux, check_update, upload_status, stop_job, reupload, write_package, upload_timers, factory_status, factory_limits, factory_balance, flow_approve, downloads_scan, downloads_read, news_list, news_check, news_seen, news_dismiss, news_make, mission_get, mission_set, notify,
             story_status, story_prefs, setup_story_tools, story_research, story_new, story_make, story_delete, story_extend,
             formula_get, formula_analyse, formula_make, formula_auto, forecast, live_stats, queue_state, queue_remove, channels_overview,
             director_status, director_brief, director_discover, director_add, director_competitor, director_ask, director_set, set_auto_publish, director_make,

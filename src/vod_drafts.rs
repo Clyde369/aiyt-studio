@@ -34,6 +34,9 @@ pub const TEASER_MAX: f64 = 3.0;
 pub const CAPTION_MAX: usize = 120;
 pub const CAPTIONS_MAX: usize = 300;
 pub const ANALYSIS_MAX: usize = 600;
+/// Your hook text: at most this many words and characters (the engine's limit), no caption codes.
+pub const HOOK_WORDS: usize = 7;
+pub const HOOK_CHARS: usize = 60;
 /// .srt lines wrap at this many characters (two balanced lines when it fits).
 pub const SRT_WIDTH: usize = 42;
 /// Frame thumbnails for choosing the opening shot: at most this many, this tall.
@@ -46,6 +49,11 @@ const FRAME_H: u32 = 216;
 pub struct Shot {
     pub at: f64,
     pub len: f64,
+    /// "action" (opens in order at the in point) | "reaction" (a shot from inside the clip first) | "teaser"; set on save.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 /// One caption line (seconds of the source). `low`: Whisper was unsure of it (kept as it was flagged, never rewritten).
@@ -55,20 +63,28 @@ pub struct Line {
     pub t0: f64,
     pub t1: f64,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conf: Option<f64>,
     pub low: bool,
 }
 
-/// Your edit of one pick before it is rendered. `teaser`: the opening shot may come from outside the clip (never showing
-/// the punchline). layout: "gameplay" (the whole frame) | "facecam" (gameplay over the facecam).
+/// Your edit of one pick before it is rendered. `teaser` (useTeaser): the opening shot may come from outside the clip
+/// (never showing the punchline). layout: "gameplay" (the whole frame) | "facecam" (gameplay over the facecam). hook: your
+/// hook text ("" = the automatic one). Saved in drafts.json in the engine's format (vod::Draft: keyed by the pick's
+/// window start, the same field names), so Make and Build read the same draft; `analysis` is this page's own field.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Draft {
     pub source_in: f64,
     pub source_out: f64,
     pub first_shot: Shot,
+    #[serde(rename = "useTeaser")]
     pub teaser: bool,
     pub layout: String,
     pub captions: Vec<Line>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hook: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub analysis: String,
 }
 
@@ -152,7 +168,7 @@ pub fn validate(d: &Draft, c: &Ctx) -> Result<Draft> {
     }
     let mut caps = vec![];
     for (k, l) in d.captions.iter().enumerate() {
-        let text = one_line(&l.text);
+        let text = one_line(&clip_style::strip_censor(&l.text));
         if text.is_empty() {
             continue; // a line you emptied is gone; nothing is written in its place
         }
@@ -166,15 +182,55 @@ pub fn validate(d: &Draft, c: &Ctx) -> Result<Draft> {
         if t0 < d.source_in - 0.01 || t1 > d.source_out + 0.01 {
             bail!("caption line {} ({}) is outside the clip", k + 1, vod::hms(t0));
         }
-        caps.push(Line { t0, t1, text, low: l.low });
+        caps.push(Line { t0, t1, text, conf: l.conf, low: l.low });
     }
     caps.sort_by(|a, b| a.t0.total_cmp(&b.t0));
-    d.captions = caps;
+    d.captions = no_overlap(caps);
+    let hook = one_line(&clip_style::strip_censor(&d.hook));
+    if hook.contains(['{', '}', '\\']) {
+        bail!("the hook can't contain {{ }} or \\ (they are caption codes)");
+    }
+    if hook.split_whitespace().count() > HOOK_WORDS || hook.chars().count() > HOOK_CHARS {
+        bail!("the hook is at most {HOOK_WORDS} words ({HOOK_CHARS} characters)");
+    }
+    d.hook = hook;
+    let lead = d.lead();
+    d.first_shot.kind = (if d.teaser { "teaser" } else if lead > 0.0 { "reaction" } else { "action" }).into();
+    if d.first_shot.reason.trim().is_empty() {
+        d.first_shot.reason = format!("Chosen by you at {}", vod::hms(d.first_shot.at));
+    }
     d.analysis = d.analysis.trim().to_string();
     if d.analysis.chars().count() > ANALYSIS_MAX {
         bail!("the analysis is over {ANALYSIS_MAX} characters");
     }
     Ok(d)
+}
+
+/// Caption lines (in time order) that never overlap, so the burned-in captions are never drawn on top of each other: a
+/// line that starts before the one before it ends cuts that one short when it keeps at least MIN_SHOWN on screen;
+/// otherwise the two are merged into one line (both texts, the wider span; unclear if either was).
+pub fn no_overlap(lines: Vec<Line>) -> Vec<Line> {
+    const MIN_SHOWN: f64 = 0.3;
+    let mut out: Vec<Line> = vec![];
+    for l in lines {
+        match out.last_mut() {
+            Some(p) if l.t0 < p.t1 - 0.001 && l.t0 - p.t0 >= MIN_SHOWN => {
+                p.t1 = l.t0;
+                out.push(l);
+            }
+            Some(p) if l.t0 < p.t1 - 0.001 => {
+                p.text = format!("{} {}", p.text, l.text);
+                p.t1 = p.t1.max(l.t1);
+                p.low |= l.low;
+                p.conf = match (p.conf, l.conf) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            _ => out.push(l),
+        }
+    }
+    out
 }
 
 // ---------- SRT ----------
@@ -265,11 +321,75 @@ pub fn ctx_of(r: &Value, c: &Value) -> Ctx {
     }
 }
 
+/// A pick's draft as the analysis suggests it (before you change anything): its in/out, opening shot (at the in point
+/// when a suggested one does not fit, or the source is a link), transcript lines and the gameplay layout.
+pub fn default_draft(c: &Value, local: bool) -> Draft {
+    let f = |v: &Value| v.as_f64().filter(|x| x.is_finite());
+    let (a, b) = (f(&c["start"]).unwrap_or(0.0), f(&c["end"]).unwrap_or(0.0));
+    let fs = &c["firstShot"];
+    let teaser = local && fs["kind"] == "teaser";
+    let len = f(&fs["len"]).unwrap_or(1.5).clamp(SHOT_MIN, if teaser { TEASER_MAX } else { SHOT_MAX });
+    let mut at = f(&fs["at"]).filter(|_| local).unwrap_or(a);
+    if !teaser && (at < a || at + len > b) {
+        at = a;
+    }
+    let captions = c["lines"].as_array().map(|ls| ls.iter().filter_map(|l| serde_json::from_value::<Line>(l.clone()).ok()).filter(|l| l.t1 > a && l.t0 < b).map(|l| Line { t0: l.t0.max(a), t1: l.t1.min(b), ..l }).collect()).unwrap_or_default();
+    Draft { source_in: a, source_out: b, first_shot: Shot { at, len, ..Default::default() }, teaser, layout: "gameplay".into(), captions, ..Default::default() }
+}
+
+/// A saved entry (this page's, or the engine's, whose fields may be missing or null) over the pick's default draft.
+fn from_saved(v: &Value, c: &Value, local: bool) -> Draft {
+    let mut d = default_draft(c, local);
+    let num = |k: &str| v[k].as_f64().filter(|x| x.is_finite());
+    if let Some(x) = num("sourceIn") {
+        d.source_in = x;
+    }
+    if let Some(x) = num("sourceOut") {
+        d.source_out = x;
+    }
+    if v["firstShot"].is_object() {
+        if let Ok(s) = serde_json::from_value::<Shot>(v["firstShot"].clone()) {
+            d.teaser = s.kind == "teaser";
+            d.first_shot = s;
+        }
+    }
+    if let Some(t) = v["useTeaser"].as_bool() {
+        d.teaser = t;
+    }
+    if let Some(l) = v["layout"].as_str() {
+        d.layout = l.into();
+    }
+    if let Some(caps) = v["captions"].as_array() {
+        d.captions = caps.iter().filter_map(|l| serde_json::from_value(l.clone()).ok()).collect();
+    }
+    d.hook = v["hook"].as_str().unwrap_or("").into();
+    d.analysis = v["analysis"].as_str().unwrap_or("").into();
+    // No opening saved (the engine's trim keeps only in/out): one at the old in point, or now outside, moves to the new one.
+    let fs = &mut d.first_shot;
+    if !v["firstShot"].is_object() && !d.teaser && ((fs.at - c["start"].as_f64().unwrap_or(fs.at)).abs() < 0.05 || fs.at < d.source_in || fs.at + fs.len > d.source_out) {
+        fs.at = d.source_in;
+    }
+    d
+}
+
+/// The drafts.json key of each pick: its window's start, as the engine keys them (so a re-score keeps them); the pick's
+/// index when there is no window list.
+fn keys(id: &str, n: usize) -> Vec<String> {
+    let wins: Vec<Value> = source_dir(id).ok().and_then(|d| read(&d.join("windows.json"))).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    (0..n).map(|i| wins.get(i).and_then(|w| w["from"].as_f64()).map_or_else(|| i.to_string(), |f| format!("{f:.0}"))).collect()
+}
+
+fn raw_drafts(id: &str) -> serde_json::Map<String, Value> {
+    source_dir(id).ok().and_then(|d| read(&d.join("drafts.json"))).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
 /// Every saved draft of a report, by pick index.
 pub fn all(id: &str) -> BTreeMap<usize, Draft> {
-    let Ok(dir) = source_dir(id) else { return BTreeMap::new() };
-    let raw: BTreeMap<String, Draft> = read(&dir.join("drafts.json")).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    raw.into_iter().filter_map(|(k, d)| Some((k.parse().ok()?, d))).collect()
+    let Ok(r) = report(id) else { return BTreeMap::new() };
+    let cands = r["candidates"].as_array().cloned().unwrap_or_default();
+    let raw = raw_drafts(id);
+    let local = local_video(&r).is_some();
+    keys(id, cands.len()).into_iter().enumerate().filter_map(|(i, k)| Some((i, from_saved(raw.get(&k)?, &cands[i], local)))).collect()
 }
 
 /// The saved draft of one pick (the build side reads it here).
@@ -277,16 +397,89 @@ pub fn get(id: &str, index: usize) -> Option<Draft> {
     all(id).remove(&index)
 }
 
-/// Checks and saves a pick's draft; returns it as saved.
+/// Checks and saves a pick's draft; returns it as saved. Fields the engine keeps in the same entry (a title) stay.
 pub fn set(id: &str, index: usize, d: &Draft) -> Result<Draft> {
     let r = report(id)?;
     let c = candidate(&r, index)?;
     let d = validate(d, &ctx_of(&r, c))?;
-    let mut drafts = all(id);
-    drafts.insert(index, d.clone());
-    let out: BTreeMap<String, &Draft> = drafts.iter().map(|(k, v)| (k.to_string(), v)).collect();
-    fs::write(source_dir(id)?.join("drafts.json"), serde_json::to_string_pretty(&out)?)?;
+    let key = keys(id, r["candidates"].as_array().map_or(0, Vec::len)).swap_remove(index);
+    let mut raw = raw_drafts(id);
+    let entry = raw.entry(key).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    let obj = entry.as_object_mut().unwrap();
+    for k in ["hook", "analysis"] {
+        obj.remove(k); // cleared fields are not written, so an old value must not stay
+    }
+    if let Value::Object(mine) = serde_json::to_value(&d)? {
+        obj.extend(mine);
+    }
+    fs::write(source_dir(id)?.join("drafts.json"), serde_json::to_string_pretty(&raw)?)?;
     Ok(d)
+}
+
+// ---------- re-score after an edit ----------
+
+/// What an edited range cuts that the analysis found (B14): a beat (setup, reveal, reaction) outside the new in/out, or
+/// a line that carries the moment (the punchline, or a line marked hook / payoff) cut off or cut in the middle.
+pub fn cut_warnings(c: &Value, a: f64, b: f64) -> Vec<String> {
+    let out_of = |t: f64| t < a - 0.05 || t > b + 0.05;
+    let quote = |t: &str| {
+        let t = one_line(t);
+        if t.chars().count() > 40 { format!("{}…", t.chars().take(39).collect::<String>()) } else { t }
+    };
+    let mut w: Vec<String> = vec![];
+    for (k, label) in [("setup", "setup"), ("reveal", "reveal (punchline)"), ("reaction", "reaction")] {
+        if let Some(t) = c["beats"][k].as_f64().filter(|t| out_of(*t)) {
+            w.push(format!("cuts the {label} at {}", vod::hms(t)));
+        }
+    }
+    let lines: Vec<&Value> = c["lines"].as_array().map(|l| l.iter().collect()).unwrap_or_default();
+    let punch = c["punchline"].as_array().and_then(|p| Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?)));
+    let mut key_lines: Vec<(f64, f64, String, &str)> = vec![];
+    if let Some((p0, p1)) = punch {
+        let text = lines.iter().find(|l| l["t0"].as_f64().is_some_and(|t| (t - p0).abs() < 0.05)).and_then(|l| l["text"].as_str()).unwrap_or("");
+        key_lines.push((p0, p1, text.into(), "punchline"));
+    }
+    for l in &lines {
+        let role = l["role"].as_str().or(l["mark"].as_str()).unwrap_or("");
+        if let ("hook" | "payoff", Some(t0), Some(t1)) = (role, l["t0"].as_f64(), l["t1"].as_f64()) {
+            if !key_lines.iter().any(|k| (k.0 - t0).abs() < 0.05) {
+                key_lines.push((t0, t1, l["text"].as_str().unwrap_or("").into(), role));
+            }
+        }
+    }
+    for (t0, t1, text, role) in key_lines {
+        let said = if text.is_empty() { String::new() } else { format!(" \"{}\"", quote(&text)) };
+        if t1 <= a + 0.05 || t0 >= b - 0.05 {
+            w.push(format!("cuts the {role} line{said} ({})", vod::hms(t0)));
+        } else if t0 < a - 0.05 || t1 > b + 0.05 {
+            w.push(format!("cuts the {role} line{said} in the middle"));
+        }
+    }
+    w
+}
+
+/// The engine's re-score of an edited range (Agent E's function plugs in here once merged: it returns the pick's new
+/// editorial score, evidence and reasons for in/out). None = this build has no re-score, so the old score stays, marked.
+fn engine_rescore(_id: &str, _index: usize, _a: f64, _b: f64) -> Option<Value> {
+    None
+}
+
+/// vod_rescore: the warnings for an edited in/out, and the score for it (re-scored by the engine when it can, else the
+/// analysed score marked "not re-scored").
+pub fn rescore(id: &str, index: usize, a: f64, b: f64) -> Result<Value> {
+    if !(a.is_finite() && b.is_finite()) || b <= a {
+        bail!("the clip needs an in point before its out point");
+    }
+    let r = report(id)?;
+    let c = candidate(&r, index)?;
+    let warnings = cut_warnings(c, a, b);
+    Ok(match engine_rescore(id, index, a, b) {
+        Some(v) => json!({"warnings": warnings, "rescored": true, "editorial": v["editorial"], "reasons": v["reasons"], "note": ""}),
+        None => json!({"warnings": warnings, "rescored": false, "editorial": c["editorial"], "note": "not re-scored: the score is the analysed range's"}),
+    })
 }
 
 /// Where exports go unless you choose a folder: "AIYT Drafts" next to the app's output folder (~/Movies on a Mac).
@@ -513,6 +706,9 @@ fn export_one(s: &Settings, id: &str, index: usize, folder: &Path, linked: &[Str
     let mut script = vod::fallback_moment(&cand, &win, &title);
     let credit = vod::credit(&src, &title, &channel);
     let about = if d.analysis.is_empty() { String::new() } else { format!("{}\n\n", d.analysis) };
+    let auto_hook = clip_style::strip_censor(script["hook"].as_str().unwrap_or(""));
+    script["hook"] = json!(if d.hook.is_empty() { auto_hook } else { d.hook.clone() });
+    script["title"] = json!(clip_style::strip_censor(script["title"].as_str().unwrap_or("")));
     script["start"] = json!(d.source_in - lead);
     script["end"] = json!(d.source_out);
     script["description"] = json!(format!("{about}{}{credit}", script["description"].as_str().unwrap_or("")));
@@ -575,10 +771,11 @@ mod tests {
         Draft {
             source_in: 106.0,
             source_out: 143.0,
-            first_shot: Shot { at: 106.0, len: 1.5 },
+            first_shot: Shot { at: 106.0, len: 1.5, ..Default::default() },
             teaser: false,
             layout: "gameplay".into(),
-            captions: vec![Line { t0: 120.0, t1: 122.5, text: "  look at  that\ntan ".into(), low: false }, Line { t0: 110.0, t1: 112.0, text: "first".into(), low: true }],
+            captions: vec![Line { t0: 120.0, t1: 122.5, text: "  look at  that\ntan ".into(), low: false, conf: None }, Line { t0: 110.0, t1: 112.0, text: "first".into(), low: true, conf: None }],
+            hook: String::new(),
             analysis: "".into(),
         }
     }
@@ -610,28 +807,28 @@ mod tests {
     #[test]
     fn the_opening_shot_is_inside_the_clip_or_a_truthful_teaser() {
         let mut d = draft();
-        d.first_shot = Shot { at: 100.0, len: 1.5 };
+        d.first_shot = Shot { at: 100.0, len: 1.5, ..Default::default() };
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("inside the clip"));
-        d.first_shot = Shot { at: 141.0, len: 3.0 };
+        d.first_shot = Shot { at: 141.0, len: 3.0, ..Default::default() };
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("inside the clip"), "it must end inside the clip too");
-        d.first_shot = Shot { at: 125.0, len: 2.0 };
+        d.first_shot = Shot { at: 125.0, len: 2.0, ..Default::default() };
         assert_eq!(validate(&d, &ctx()).unwrap().lead(), 2.0, "a shot from inside plays first");
         d.teaser = true;
-        d.first_shot = Shot { at: 129.0, len: 2.0 };
+        d.first_shot = Shot { at: 129.0, len: 2.0, ..Default::default() };
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("punchline"));
-        d.first_shot = Shot { at: 131.0, len: 2.0 };
+        d.first_shot = Shot { at: 131.0, len: 2.0, ..Default::default() };
         assert!(validate(&d, &ctx()).is_ok(), "the reaction after the punchline may tease");
-        d.first_shot = Shot { at: 50.0, len: 4.0 };
+        d.first_shot = Shot { at: 50.0, len: 4.0, ..Default::default() };
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("at most 3"));
-        d.first_shot = Shot { at: 50.0, len: 0.2 };
+        d.first_shot = Shot { at: 50.0, len: 0.2, ..Default::default() };
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("0.5-5"));
-        d.first_shot = Shot { at: 50.0, len: 2.0 };
+        d.first_shot = Shot { at: 50.0, len: 2.0, ..Default::default() };
         assert!(validate(&d, &Ctx { local: false, ..ctx() }).unwrap_err().to_string().contains("needs the video file"));
-        d.first_shot = Shot { at: 106.0, len: 2.0 };
+        d.first_shot = Shot { at: 106.0, len: 2.0, ..Default::default() };
         assert!(validate(&d, &Ctx { local: false, ..ctx() }).is_ok(), "a link's clip may simply start with its shot");
         // The cap counts the opening shot.
         let mut d = draft();
-        (d.source_in, d.source_out, d.teaser, d.first_shot) = (100.0, 189.0, true, Shot { at: 50.0, len: 2.0 });
+        (d.source_in, d.source_out, d.teaser, d.first_shot) = (100.0, 189.0, true, Shot { at: 50.0, len: 2.0, ..Default::default() });
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("over the 90 s cap"));
     }
 
@@ -653,21 +850,21 @@ mod tests {
     #[test]
     fn captions_are_checked_never_written() {
         let mut d = draft();
-        d.captions.push(Line { t0: 130.0, t1: 131.0, text: "   ".into(), low: true });
+        d.captions.push(Line { t0: 130.0, t1: 131.0, text: "   ".into(), low: true, conf: None });
         assert_eq!(validate(&d, &ctx()).unwrap().captions.len(), 2, "an emptied line is dropped, nothing put in its place");
-        d.captions.push(Line { t0: 130.0, t1: 131.0, text: "x".repeat(CAPTION_MAX + 1), low: false });
+        d.captions.push(Line { t0: 130.0, t1: 131.0, text: "x".repeat(CAPTION_MAX + 1), low: false, conf: None });
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("over 120 characters"));
         d.captions.pop();
-        d.captions.push(Line { t0: 131.0, t1: 130.0, text: "back".into(), low: false });
+        d.captions.push(Line { t0: 131.0, t1: 130.0, text: "back".into(), low: false, conf: None });
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("ends before it starts"));
         d.captions.pop();
-        d.captions.push(Line { t0: 140.0, t1: 150.0, text: "late".into(), low: false });
+        d.captions.push(Line { t0: 140.0, t1: 150.0, text: "late".into(), low: false, conf: None });
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("outside the clip"));
         d.captions.pop();
         d.analysis = "a".repeat(ANALYSIS_MAX + 1);
         assert!(validate(&d, &ctx()).unwrap_err().to_string().contains("analysis"));
         let mut many = draft();
-        many.captions = vec![Line { t0: 110.0, t1: 111.0, text: "a".into(), low: false }; CAPTIONS_MAX + 1];
+        many.captions = vec![Line { t0: 110.0, t1: 111.0, text: "a".into(), low: false, conf: None }; CAPTIONS_MAX + 1];
         assert!(validate(&many, &ctx()).is_err());
     }
 
@@ -681,10 +878,10 @@ mod tests {
         let s = srt(&d);
         assert_eq!(s, "1\n00:00:04,000 --> 00:00:06,000\nfirst\n\n2\n00:00:14,000 --> 00:00:16,500\nlook at that tan\n\n");
         // The opening shot plays first: every line moves later by its length.
-        (d.teaser, d.first_shot) = (true, Shot { at: 50.0, len: 2.0 });
+        (d.teaser, d.first_shot) = (true, Shot { at: 50.0, len: 2.0, ..Default::default() });
         assert!(srt(&d).starts_with("1\n00:00:06,000 --> 00:00:08,000\nfirst\n"), "{}", srt(&d));
         // Lines are clamped to the short.
-        d.captions = vec![Line { t0: 106.0, t1: 143.0, text: "whole".into(), low: false }];
+        d.captions = vec![Line { t0: 106.0, t1: 143.0, text: "whole".into(), low: false, conf: None }];
         assert!(srt(&d).contains("00:00:02,000 --> 00:00:39,000"), "{}", srt(&d));
     }
 
@@ -720,6 +917,106 @@ mod tests {
     }
 
     #[test]
+    fn hook_text_is_short_and_has_no_caption_codes() {
+        let with = |h: &str| validate(&Draft { hook: h.into(), ..draft() }, &ctx());
+        assert_eq!(with("  Wait   for the tan ").unwrap().hook, "Wait for the tan");
+        assert_eq!(with("").unwrap().hook, "", "empty = the automatic hook");
+        assert!(with("one two three four five six seven eight").unwrap_err().to_string().contains("at most 7 words"));
+        assert!(with(&"x".repeat(61)).unwrap_err().to_string().contains("at most 7 words"));
+        for bad in [r"{\an8}hi", "a } b", r"back\slash", r"\N new line"] {
+            assert!(with(bad).unwrap_err().to_string().contains("caption codes"), "{bad}");
+        }
+        assert_eq!(with(r"Holy [\h__\h] bro").unwrap().hook, "Holy bro", "censor marks go before the check");
+    }
+
+    #[test]
+    fn censor_marks_leave_captions() {
+        let mut d = draft();
+        d.captions = vec![
+            Line { t0: 110.0, t1: 112.0, text: r"Holy [\h__\h] bro".into(), conf: None, low: false },
+            Line { t0: 113.0, t1: 114.0, text: "[__]".into(), conf: None, low: true },
+        ];
+        let v = validate(&d, &ctx()).unwrap();
+        assert_eq!(v.captions.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Holy bro"], "a line that was only a mark is gone");
+        assert!(!srt(&v).contains("__"));
+    }
+
+    #[test]
+    fn caption_lines_never_overlap() {
+        let l = |t0: f64, t1: f64, text: &str| Line { t0, t1, text: text.into(), conf: Some(0.9), low: false };
+        // Shift: the earlier line ends where the next starts.
+        let out = no_overlap(vec![l(110.0, 113.0, "first"), l(112.0, 114.0, "second")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].t1, out[1].t0), (112.0, 112.0));
+        // Merge: the next starts almost with it (it would show for under 0.3 s).
+        let mut low = l(110.1, 112.0, "same time");
+        (low.low, low.conf) = (true, Some(0.4));
+        let out = no_overlap(vec![l(110.0, 111.5, "both"), low, l(112.0, 113.0, "after")]);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!((out[0].text.as_str(), out[0].t1, out[0].low, out[0].conf), ("both same time", 112.0, true, Some(0.4)));
+        // Through validate and the .srt: in order, never overlapping.
+        let mut d = draft();
+        d.captions = vec![l(120.0, 124.0, "c"), l(110.0, 115.0, "a"), l(114.0, 118.0, "b")];
+        let v = validate(&d, &ctx()).unwrap();
+        assert!(v.captions.windows(2).all(|w| w[0].t1 <= w[1].t0), "{:?}", v.captions);
+        let cl = clip_lines(&v);
+        assert!(cl.windows(2).all(|w| w[0].1 <= w[1].0), "{cl:?}");
+    }
+
+    #[test]
+    fn an_edit_that_cuts_the_story_is_flagged() {
+        let c = json!({"start": 100.0, "end": 140.0, "beats": {"setup": 104.0, "reveal": 120.0, "reaction": 123.0}, "punchline": [119.5, 121.5],
+            "lines": [{"t0": 101.0, "t1": 103.0, "text": "get in the bed", "role": "hook"}, {"t0": 119.5, "t1": 121.5, "text": "So it's a deep tan."}]});
+        assert!(cut_warnings(&c, 100.0, 140.0).is_empty(), "the analysed range cuts nothing");
+        let w = cut_warnings(&c, 105.0, 140.0);
+        assert!(w.iter().any(|x| x.starts_with("cuts the setup at 1:44")), "{w:?}");
+        assert!(w.iter().any(|x| x.contains("hook line \"get in the bed\"")), "{w:?}");
+        let w = cut_warnings(&c, 100.0, 121.0);
+        assert!(w.iter().any(|x| x.contains("reaction at 2:03")), "{w:?}");
+        assert!(w.iter().any(|x| x == "cuts the punchline line \"So it's a deep tan.\" in the middle"), "{w:?}");
+        let w = cut_warnings(&c, 100.0, 118.0);
+        assert!(w.iter().any(|x| x.contains("reveal (punchline)")) && w.iter().any(|x| x.starts_with("cuts the punchline line") && !x.contains("middle")), "{w:?}");
+        // Without beats or lines (an older report): nothing to warn about.
+        assert!(cut_warnings(&json!({"start": 1.0, "end": 9.0}), 2.0, 8.0).is_empty());
+    }
+
+    #[test]
+    fn drafts_share_the_engines_file() {
+        let _ = crate::settings::OUT_DIR.set(std::env::temp_dir().join("aiyt-drafts-unit"));
+        let id = "vod-file-unit-shared";
+        let dir = out_dir().join("_sources").join(id);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cand = |s: f64| json!({"start": s, "end": s + 30.0, "beats": {"reveal": s + 20.0}, "firstShot": {"at": s + 22.0, "len": 1.5, "kind": "reaction"},
+            "lines": [{"t0": s + 2.0, "t1": s + 4.0, "text": "hi", "conf": 0.9, "low": false}]});
+        fs::write(dir.join("report.json"), json!({"id": id, "source": {"kind": "url", "pathOrUrl": "https://youtu.be/x", "rights": "own"}, "duration": 4000.0, "candidates": [cand(1000.0), cand(2000.0)]}).to_string()).unwrap();
+        fs::write(dir.join("windows.json"), json!([{"from": 995.0, "to": 1040.0}, {"from": 1995.2, "to": 2040.0}]).to_string()).unwrap();
+        // What the engine's trim writes: only in/out, the rest null, keyed by the window start; plus its own title.
+        fs::write(dir.join("drafts.json"), json!({"1995": {"sourceIn": 2001.0, "sourceOut": 2029.0, "firstShot": null, "useTeaser": null, "layout": null, "captions": null, "hook": null, "title": "Mine"}}).to_string()).unwrap();
+        let all = all(id);
+        assert_eq!(all.keys().copied().collect::<Vec<_>>(), [1], "keyed by window start, read back by index");
+        let d = &all[&1];
+        assert_eq!((d.source_in, d.source_out, d.layout.as_str(), d.captions.len()), (2001.0, 2029.0, "gameplay", 1), "missing fields come from the pick");
+        assert_eq!(d.first_shot.at, 2001.0, "a link opens at its in point");
+        let saved = set(id, 1, &Draft { hook: "Deep tan".into(), ..d.clone() }).unwrap();
+        assert_eq!(saved.first_shot.kind, "action");
+        let raw: Value = serde_json::from_str(&fs::read_to_string(dir.join("drafts.json")).unwrap()).unwrap();
+        let e = &raw["1995"];
+        assert_eq!((e["title"].as_str(), e["hook"].as_str(), e["useTeaser"].as_bool(), e["firstShot"]["kind"].as_str()), (Some("Mine"), Some("Deep tan"), Some(false), Some("action")), "{raw}");
+        assert_eq!(e["captions"][0]["conf"], 0.9, "the engine's confidence is kept");
+        assert!(e.get("teaser").is_none());
+        set(id, 1, &Draft { hook: String::new(), ..saved }).unwrap();
+        let raw: Value = serde_json::from_str(&fs::read_to_string(dir.join("drafts.json")).unwrap()).unwrap();
+        assert!(raw["1995"].get("hook").is_none(), "a cleared hook is gone");
+        set(id, 0, &default_draft(&cand(1000.0), false)).unwrap();
+        assert!(fs::read_to_string(dir.join("drafts.json")).unwrap().contains("\"995\""));
+        let r = rescore(id, 1, 2001.0, 2015.0).unwrap();
+        assert_eq!((r["rescored"].as_bool(), r["note"].as_str().unwrap().starts_with("not re-scored")), (Some(false), true));
+        assert!(r["warnings"][0].as_str().unwrap().contains("reveal"), "{r}");
+        assert!(rescore(id, 1, 20.0, 10.0).is_err());
+    }
+
+    #[test]
     fn slugs_are_plain_file_names() {
         assert_eq!(slug("GTA 6: Heist / Night? 1:00:02"), "gta-6-heist-night-1-00-02");
         assert_eq!(slug("///"), "clip");
@@ -750,13 +1047,14 @@ fn vod_draft_export_live() {
     let d = Draft {
         source_in: 10.0,
         source_out: 35.0,
-        first_shot: Shot { at: 27.0, len: 1.5 },
+        first_shot: Shot { at: 27.0, len: 1.5, ..Default::default() },
         teaser: true,
         layout: "facecam".into(),
-        captions: vec![Line { t0: 12.0, t1: 14.0, text: "here we go, my edit".into(), low: false }, Line { t0: 20.0, t1: 23.0, text: "typed by me".into(), low: true }],
+        captions: vec![Line { t0: 12.0, t1: 14.0, text: "here we go, my edit".into(), low: false, conf: None }, Line { t0: 20.0, t1: 23.0, text: "typed by me".into(), low: true, conf: None }, Line { t0: 22.0, t1: 24.0, text: r"no [\h__\h] way".into(), low: false, conf: None }],
+        hook: "Wait for it".into(),
         analysis: "The timing is the whole joke.".into(),
     };
-    assert!(set("vod-file-test", 0, &Draft { first_shot: Shot { at: 24.5, len: 1.5 }, ..d.clone() }).is_err(), "a teaser over the punchline is refused");
+    assert!(set("vod-file-test", 0, &Draft { first_shot: Shot { at: 24.5, len: 1.5, ..Default::default() }, ..d.clone() }).is_err(), "a teaser over the punchline is refused");
     set("vod-file-test", 0, &d).unwrap();
     let frames = frames("vod-file-test", 0).unwrap();
     assert!(frames.len() >= 5 && frames.iter().all(|f| Path::new(f["path"].as_str().unwrap()).is_file()), "{frames:?}");
@@ -772,6 +1070,9 @@ fn vod_draft_export_live() {
     assert!((dur - 26.5).abs() < 0.6, "teaser 1.5 s + clip 25 s: {dur}");
     let srt = fs::read_to_string(mp4.with_extension("srt")).unwrap();
     assert!(srt.starts_with("1\n00:00:03,500 --> 00:00:05,500\nhere we go, my edit\n"), "{srt}");
+    // B7 / B13: the overlapping line cut the one before it short; the censor mark is gone.
+    assert!(srt.contains("2\n00:00:11,500 --> 00:00:13,500\ntyped by me\n\n3\n00:00:13,500 --> 00:00:15,500\nno way\n"), "{srt}");
+    assert!(!srt.contains("__"), "{srt}");
     assert!(fs::read_to_string(mp4.with_extension("txt")).unwrap().contains("The timing is the whole joke."));
     assert!(fs::read_dir(tmp.join("out")).unwrap().filter_map(|e| e.ok()).all(|e| e.file_name() == "_sources"), "the job folder is gone");
     media::ffmpeg(&out, &["-ss", "4", "-i", &mp4.to_string_lossy(), "-frames:v", "1", "frame-4s.jpg"]).unwrap();
@@ -800,8 +1101,8 @@ fn vod_draft_export_real() {
     let c = json!({"start": a, "end": b, "beats": {"reveal": reveal}, "layouts": ["gameplay"]});
     fs::write(dir.join("report.json"), json!({"id": "vod-file-real", "source": {"kind": "file", "pathOrUrl": src, "rights": "own", "channelId": "c1"}, "duration": dur, "candidates": [c]}).to_string()).unwrap();
     fs::write(dir.join("vod.json"), json!({"title": "Tanning bed", "channel": "Me", "duration": dur}).to_string()).unwrap();
-    let captions: Vec<Line> = said.iter().filter(|l| l.0 >= a && l.1 <= b).map(|l| Line { t0: l.0, t1: l.1, text: l.2.clone(), low: l.2.contains('-') }).collect();
-    let d = Draft { source_in: a, source_out: b, first_shot: Shot { at: reveal + 3.0, len: 2.0 }, teaser: true, layout: "gameplay".into(), captions, analysis: String::new() };
+    let captions: Vec<Line> = said.iter().filter(|l| l.0 >= a && l.1 <= b).map(|l| Line { t0: l.0, t1: l.1, text: l.2.clone(), low: l.2.contains('-'), conf: None }).collect();
+    let d = Draft { source_in: a, source_out: b, first_shot: Shot { at: reveal + 3.0, len: 2.0, ..Default::default() }, teaser: true, layout: "gameplay".into(), captions, hook: String::new(), analysis: String::new() };
     set("vod-file-real", 0, &d).unwrap();
     let out = tmp.join("exports");
     let started = std::time::Instant::now();
