@@ -1717,10 +1717,24 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
             } else {
                 vec![]
             };
+            // The first sift of every window (loudness, laughter, words; chat left out so it only ever adds) nominates too:
+            // the old ranker's strongest windows stay in the running.
+            let quiet_chat = vec![0.0; secs];
+            let (_, nochat) = combine(&sound.loud, &quiet_chat, &text_cues(&said, secs));
+            let g0 = sig::Sig { hype: vec![], ..g.clone() };
+            let sift = sig::mix(&sig::Mix { loud: &nochat[0], chat: &nochat[1], text: &nochat[2], sig: &g0 });
+            let mut sift_ps = vec![0.0; secs];
+            for w in sig::nms(&windows(&sift, (len.1 + 15.0) as usize, HOP), LOOK / 2, total, len.1) {
+                if let Some(x) = sift_ps.get_mut(w.peak as usize) {
+                    *x = (0.5 + w.score).min(1.0);
+                }
+            }
             let words_ps = ed::word_signal(&lines, secs);
             let visual_ps = ed::visual_signal(&all_scenes, secs);
             // Chat only adds: the moments are found without it, then chat corroborates them or adds its own.
-            let noms = ed::nominate(&ed::Signals { audio: &audio_ps, chat: &[], words: &words_ps, visual: &visual_ps, crowd: &crowd_ps, markers: &markers }, total);
+            let mut noms = ed::nominate(&ed::Signals { audio: &audio_ps, chat: &[], words: &words_ps, visual: &visual_ps, crowd: &crowd_ps, markers: &markers }, total);
+            noms.extend(ed::nominate(&ed::Signals { audio: &sift_ps, ..Default::default() }, total).into_iter().map(|n| ed::Nom { why: "the first sift's strongest window".into(), ..n }));
+            noms.sort_by(|a, b| a.t.total_cmp(&b.t));
             let chat_noms = ed::nominate(&ed::Signals { chat: &chat_ps, ..Default::default() }, total);
             let clusters = ed::merge(&noms, total);
             let mut kinds: Vec<String> = noms.iter().chain(&chat_noms).map(|n| n.kind.clone()).collect();
@@ -1786,7 +1800,7 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
             wsig.arcs = sig::arcs(&said_w);
         }
         let mut f = Feat { from: w.from, to: w.to, peak: w.peak, excite: comb[r.clone()].to_vec(), loud: parts[0][r.clone()].to_vec(), chat: parts[1][r].to_vec(), said: said_w, heard: has_words, sig: wsig, ..Default::default() };
-        let mut seen: Vec<(f64, vod_vision::Seen)> = cached_look(&dir, w.from).unwrap_or_default();
+        let mut seen: Vec<(f64, vod_vision::Seen)> = cached_look(&dir, w.from, w.to).unwrap_or_default();
         if !seen.is_empty() {
             f.scenes = if file.is_some() { all_scenes.iter().copied().filter(|t| *t >= w.from && *t <= w.to).collect() } else { scenes(&dir, "", 0.0, w.to - w.from, w.from) };
             f.video = true;
@@ -1836,7 +1850,9 @@ pub fn analyze_tuned(s: &Settings, src: &VodSource, o: &VodOpts, tune: &Tune, lo
         boxes[k] = all.iter().filter(|l| l.conf >= 0.4).map(|l| l.bbox).collect();
         let changes: Vec<Option<f64>> = seen.iter().enumerate().map(|(i, x)| if i == 0 { None } else { vod_vision::distance(&seen[i - 1].1.print, &x.1.print) }).collect();
         // Skill and upgrade screens: still pictures full of text in the middle.
-        let still_ui = vod_vision::static_ui(&seen.iter().zip(&changes).map(|(x, c)| (*c, vod_vision::central_text(&x.1.lines))).collect::<Vec<_>>());
+        // (A result or death screen, "You Died!" / "MISSION PASSED", is the payoff, never a menu.)
+        let result_screen = |x: &vod_vision::Seen| x.lines.iter().any(|l| l.conf >= 0.4 && hud_kind(&l.text).is_some_and(lands));
+        let still_ui: Vec<bool> = vod_vision::static_ui(&seen.iter().zip(&changes).map(|(x, c)| (*c, vod_vision::central_text(&x.1.lines))).collect::<Vec<_>>()).into_iter().zip(seen.iter()).map(|(u, x)| u && !result_screen(&x.1)).collect();
         for (_, (t, _)) in seen.iter().enumerate().filter(|(i, _)| still_ui[*i]) {
             f.hud.push(Hud { t: *t, kind: "menu".into(), text: "a still screen full of text (skill, upgrade or menu)".into() });
         }
@@ -1994,10 +2010,10 @@ fn editorial_candidate(f: &Feat, m: &ed::Moment, e: &ed::Edit, len: (f64, f64), 
 /// Frames every STEP seconds of [from, to] of `pic` (`off` = where `pic` starts in the source), looked at with Apple
 /// Vision (else the OS's own OCR): (source time, what was seen). Cached per window, frames deleted after.
 fn look_at(dir: &Path, pic: &str, from: f64, to: f64, off: f64) -> Result<Vec<(f64, vod_vision::Seen)>> {
-    if let Some(seen) = cached_look(dir, from) {
+    if let Some(seen) = cached_look(dir, from, to) {
         return Ok(seen);
     }
-    let cache = dir.join(format!("vision-{from:.0}.json"));
+    let cache = dir.join(format!("vision-{from:.0}-{to:.0}.json"));
     let stem = format!("frame-{from:.0}-");
     let n = (((to - from - 1.0) / ed::STEP).ceil() as usize).clamp(1, 60);
     let pattern = format!("{stem}%02d.jpg");
@@ -2034,9 +2050,10 @@ fn look_at(dir: &Path, pic: &str, from: f64, to: f64, off: f64) -> Result<Vec<(f
     Ok(times.into_iter().zip(out).collect())
 }
 
-/// What was seen around the moment starting at `from`, if it was looked at before.
-fn cached_look(dir: &Path, from: f64) -> Option<Vec<(f64, vod_vision::Seen)>> {
-    let v = read_json::<Value>(&dir.join(format!("vision-{from:.0}.json")))?;
+/// What was seen around the moment [from, to], if it was looked at before.
+/// (Keyed by the whole stretch: a stretch that grew is looked at again, never half from an older look.)
+fn cached_look(dir: &Path, from: f64, to: f64) -> Option<Vec<(f64, vod_vision::Seen)>> {
+    let v = read_json::<Value>(&dir.join(format!("vision-{from:.0}-{to:.0}.json")))?;
     let times: Vec<f64> = serde_json::from_value(v["times"].clone()).ok()?;
     let seen = vod_vision::parse(v["out"].as_str().unwrap_or(""));
     (times.len() == seen.len()).then(|| times.into_iter().zip(seen).collect())
@@ -4013,6 +4030,11 @@ fn vod_tanning_bench() {
     assert!(pass);
 }
 
+#[cfg(test)]
+fn out_dir_link(out: &Path) -> PathBuf {
+    out.join("out").join(".aiyt-tools").join("ggml-base.bin")
+}
+
 /// Comparison harness: one local file through analyze, timed per log line, signals only (no AI look).
 /// `AIYT_RUN_FILE=… AIYT_RUN_OUT=… cargo test vod_file_run -- --ignored --nocapture`
 #[cfg(test)]
@@ -4021,7 +4043,12 @@ fn vod_tanning_bench() {
 fn vod_file_run() {
     let file = PathBuf::from(std::env::var("AIYT_RUN_FILE").expect("AIYT_RUN_FILE"));
     let out = PathBuf::from(std::env::var("AIYT_RUN_OUT").expect("AIYT_RUN_OUT"));
-    let _ = fs::remove_dir_all(&out);
+    // AIYT_RUN_KEEP=1 keeps what earlier runs heard and saw (Whisper, the sound pass, frames looked at).
+    if std::env::var("AIYT_RUN_KEEP").is_err() {
+        let _ = fs::remove_dir_all(&out);
+    }
+    let _ = fs::remove_dir_all(out.join("cfg"));
+    let _ = fs::remove_file(out_dir_link(&out));
     let _ = crate::settings::OUT_DIR.set(out.join("out"));
     let _ = crate::settings::CONFIG_DIR.set(out.join("cfg"));
     fs::create_dir_all(out_dir().join(".aiyt-tools")).unwrap();

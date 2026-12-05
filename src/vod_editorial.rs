@@ -187,7 +187,10 @@ pub struct Nom {
 /// The strongest local peaks of a per-second signal: at least `min`, `gap` seconds apart, at most `k`.
 pub fn peaks(v: &[f64], min: f64, gap: f64, k: usize) -> Vec<(usize, f64)> {
     let mut idx: Vec<usize> = (0..v.len()).filter(|i| v[*i] >= min).collect();
-    idx.sort_by(|a, b| v[*b].total_cmp(&v[*a]).then(a.cmp(b)));
+    // Equal peaks: the one with more going on around it (±5 s) first, never simply the earliest (a long VOD's second
+    // half would never be looked at).
+    let near = |i: usize| v[i.saturating_sub(5)..(i + 6).min(v.len())].iter().sum::<f64>();
+    idx.sort_by(|a, b| v[*b].total_cmp(&v[*a]).then(near(*b).total_cmp(&near(*a))).then(a.cmp(b)));
     let mut out: Vec<(usize, f64)> = vec![];
     for i in idx {
         if out.len() >= k {
@@ -224,6 +227,10 @@ pub fn word_signal(lines: &[Line], secs: usize) -> Vec<f64> {
         if sets_up(&l.text) && lines[k + 1..].iter().take_while(|n| n.t0 <= l.t1 + 8.0).any(|n| reacts(&n.text) >= 0.6 || reveals(&n.text)) {
             v = v.max(0.7);
         }
+        // A burst of reacting lines ("Get the water! Get the water!", "NO NO NO!") is a moment by itself.
+        if reacts(&l.text) >= 0.6 && lines[k..].iter().take_while(|n| n.t0 <= l.t0 + 6.0).filter(|n| reacts(&n.text) >= 0.6).count() >= 3 {
+            v = v.max(0.85);
+        }
         if v > 0.0 {
             let i = (l.t0.max(0.0) as usize).min(secs.saturating_sub(1));
             if i < secs {
@@ -252,7 +259,7 @@ pub fn visual_signal(scenes: &[f64], secs: usize) -> Vec<f64> {
 
 /// Every nomination: each signal's strongest peaks (a long VOD gets more), and every marker.
 pub fn nominate(s: &Signals, total: f64) -> Vec<Nom> {
-    let k = (6.0 + total / 300.0).min(30.0) as usize;
+    let k = (8.0 + total / 120.0).min(100.0) as usize;
     let mut out = vec![];
     let mut add = |v: &[f64], kind: &str, min: f64, why: &dyn Fn(f64) -> String| {
         for (i, x) in peaks(v, min, 30.0, k) {
@@ -1097,7 +1104,10 @@ pub fn edit_at(m: &Moment, ctx: &Ctx, range: Option<(f64, f64)>) -> Edit {
     let rev_s = reveal.as_ref().map(|r| r.strength).unwrap_or(0.0);
     let react_s = reaction.map(|x| x.1).unwrap_or(0.0);
     let ends_after = reaction.is_some_and(|(t, _)| sout >= t + 0.5 && sout <= t + 9.0) || (reaction.is_none() && reveal_end.is_some_and(|t| sout >= t + 1.0));
-    let mut payoff = 10.0 * rev_s + 12.0 * react_s + 5.0 * chat_lift + if ends_after { 3.0 } else { 0.0 };
+    // The picture corroborates the payoff: a game result on screen in the clip ("You Died!", "MISSION PASSED"), else a
+    // big picture change at the reveal.
+    let shown = if hud_in.iter().any(|h| lands(&h.kind)) { 6.0 } else if change >= 0.5 && reveal.is_some() { 2.0 } else { 0.0 };
+    let mut payoff = 10.0 * rev_s + 12.0 * react_s + 5.0 * chat_lift + shown + if ends_after { 3.0 } else { 0.0 };
     // Loud is explained by words that react or reveal, the screen, chat or the crowd; unrelated chatter does not count.
     let explained = punch_line.is_some() || !cues.is_empty() || !hud_in.is_empty() || chat_lift > 0.0 || m.crowd >= 0.5;
     let unexplained = !explained && react_snd >= 0.4;
@@ -1455,6 +1465,19 @@ mod tests {
         let mut silent = vec![l(0.0, 30.0, "four words said here")];
         tighten(&mut silent, &[]);
         assert_eq!(silent[0].t1, ((4.0 / 2.2 + 1.5) * 100.0f64).round() / 100.0);
+    }
+
+    #[test]
+    fn equal_peaks_are_not_taken_earliest_first_and_bursts_count() {
+        let mut v = vec![0.0; 3600];
+        v[100] = 0.6;
+        v[3000] = 0.6;
+        v[3003] = 0.6;
+        v[2998] = 0.5;
+        assert_eq!(peaks(&v, 0.5, 30.0, 1), vec![(3000, 0.6)]);
+        let panic = vec![l(10.0, 11.0, "Get the water!"), l(11.0, 12.0, "Get the water!"), l(12.0, 13.0, "Oh no!"), l(40.0, 41.0, "Nice!")];
+        let w = word_signal(&panic, 60);
+        assert!(w[10] >= 0.85 && w[40] < 0.5, "{} {}", w[10], w[40]);
     }
 
     #[test]
