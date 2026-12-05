@@ -632,7 +632,7 @@ fn viral(f: &Feat, start: f64, end: f64, said: &[&(f64, f64, String)]) -> (f64, 
     if n >= 2 || (n == 1 && likes >= 10) {
         chips.push("comments point here");
         let quote = best.map(|p| format!(", e.g. \"{}\"", p.text.chars().take(70).collect::<String>())).unwrap_or_default();
-        why.push(format!("{n} timestamped comment{} point here ({likes} likes){quote}", if n == 1 { "" } else { "s" }));
+        why.push(format!("{n} timestamped comment{} here ({likes} like{}){quote}", if n == 1 { " points" } else { "s point" }, if likes == 1 { "" } else { "s" }));
     }
     let crowd = if g.heat.is_empty() { cm } else { 0.7 * heat + 0.3 * cm };
     // Reactions: chat laughing, laughter in the room, laughter in the captions.
