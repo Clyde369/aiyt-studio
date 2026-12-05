@@ -562,7 +562,7 @@ pub fn place_lines(wants: &[(f64, f64)], speech: &[Word], energy: &[f64], dur: f
     let mut out: Vec<f64> = vec![];
     let mut busy_until = f64::MIN;
     for &(want, len) in wants {
-        let latest = (dur - len - 0.2).max(0.0);
+        let latest = (dur - len - 0.5).max(0.0);
         let mut best: Option<(f64, f64)> = None;
         for k in -30..=30 {
             let t = want + k as f64 * 0.05;

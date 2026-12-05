@@ -1772,7 +1772,7 @@ fn cut(s: &Settings, id: &str, dir: &Path, script: &Value, st: &JobState, log: &
 
 /// A narration line starting at `at` (clip seconds) and lasting `len` ends before the clip does.
 fn line_fits(at: f64, len: f64, dur: f64) -> bool {
-    at >= 0.0 && at + len <= dur - 0.05
+    at >= 0.0 && at + len <= dur - 0.3
 }
 
 /// yt-dlp's comments file names the people who wrote them: removed as soon as their timestamps are read, and on drop
